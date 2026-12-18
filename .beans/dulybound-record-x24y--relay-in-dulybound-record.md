@@ -12,7 +12,7 @@ parent: dulybound-record-tj1d
 - [x] Message format: signed, sealed to the reader, size limit, expiry (spec in docs/)
 - [x] App: send, receive since cursor with wait, per-identity limits
 - [x] record-dev runs one too
-- [ ] Staging app
+- [x] Staging app
 
 2026-12-18: no step of a deal goes through the relay (the approval request is gone). Messages are sealed to a key the reader publishes as a signed statement left at the relay (architecture.md, open question 4); the relay serves those statements.
 

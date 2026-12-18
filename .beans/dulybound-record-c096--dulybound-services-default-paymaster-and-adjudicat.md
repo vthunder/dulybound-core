@@ -1,11 +1,11 @@
 ---
 # dulybound-record-c096
 title: 'dulybound-services: default paymaster and adjudicator (new repo)'
-status: todo
+status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-18T19:12:25Z
-updated_at: 2026-12-18T21:33:07Z
+updated_at: 2026-12-18T22:23:50Z
 parent: dulybound-record-tj1d
 ---
 
