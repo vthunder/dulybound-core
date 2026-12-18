@@ -6,6 +6,7 @@
 //! each state of the tree and independent countersigners sign it too
 //! ([`keys`]); a [`Receipt`] proves one line is in a signed state.
 
+pub mod deal;
 pub mod keys;
 pub mod line;
 pub mod receipt;

@@ -11,6 +11,7 @@ base64.workspace = true
 hmac.workspace = true
 ml-dsa.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 signed_note.workspace = true
 thiserror.workspace = true
@@ -19,5 +20,4 @@ tlog_core.workspace = true
 tlog_cosignature.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 rand.workspace = true

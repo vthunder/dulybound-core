@@ -1,0 +1,890 @@
+//! A deal: its entries, its state, and what may be written next
+//! (docs/entries.md).
+//!
+//! A deal is the list of its entries in the log's order, each with the time
+//! of its line. [`Deal`] is the state those entries leave, [`Deal::admit`]
+//! says whether one more entry fits at a given time, and [`Deal::apply`]
+//! takes it. The log refuses what `admit` refuses, so every entry in a deal
+//! counts and anyone can replay a deal and get the same state.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+/// How long past a review deadline a paymaster waits before charging on
+/// silence, for a stamped dispute to reach the log.
+pub const SILENCE_GRACE_MS: u64 = 5 * 60 * 1000;
+/// How long a stamped dispute's place is held for the dispute itself.
+pub const HOLD_MS: u64 = 48 * 3600 * 1000;
+/// How long after a failed charge a debt may be declared.
+pub const UNPAID_AFTER_MS: u64 = 7 * 24 * 3600 * 1000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Proposal,
+    Acceptance,
+    Delivery,
+    Acknowledgement,
+    Changes,
+    Dispute,
+    Response,
+    ReplaceAdjudicator,
+    Handoff,
+    Receipt,
+    Approved,
+    Ended,
+    Paid,
+    Failed,
+    Unpaid,
+    Settled,
+    Refunded,
+    Adjudicator,
+    Opened,
+    Ruling,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Entry {
+    pub v: u32,
+    /// Absent on a proposal: the deal's id is the proposal's hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deal: Option<String>,
+    pub kind: Kind,
+    /// The identity that signs.
+    pub by: String,
+    #[serde(default)]
+    pub body: Value,
+}
+
+/// Why an entry does not fit. `rule` is stable; `detail` is for people.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{rule}: {detail}")]
+pub struct Refusal {
+    pub rule: &'static str,
+    pub detail: String,
+}
+
+fn refuse<T>(rule: &'static str, detail: impl Into<String>) -> Result<T, Refusal> {
+    Err(Refusal { rule, detail: detail.into() })
+}
+
+/// Canonical JSON (RFC 8785) for what we write: sorted keys, no whitespace,
+/// an integral float as an integer. The same function deals use today.
+#[must_use]
+pub fn canonical(v: &Value) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<_> = m.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", serde_json::to_string(k).expect("a string"), canonical(&m[*k]))).collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
+        Value::Number(n) => match n.as_f64() {
+            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
+            _ => n.to_string(),
+        },
+        other => serde_json::to_string(other).expect("a JSON value"),
+    }
+}
+
+impl Entry {
+    /// The entry's bytes: canonical JSON. These are what is signed.
+    #[must_use]
+    pub fn bytes(&self) -> Vec<u8> {
+        canonical(&serde_json::to_value(self).expect("an entry is JSON")).into_bytes()
+    }
+
+    /// A proposal's hash, which is its deal's id as 32 bytes.
+    #[must_use]
+    pub fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.bytes()).into()
+    }
+
+    fn str(&self, path: &str) -> Option<&str> {
+        self.body.pointer(path).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+}
+
+/// A deal's id as text: `agr_` and the base64url of the proposal's hash.
+#[must_use]
+pub fn deal_id(digest: &[u8; 32]) -> String {
+    use base64::prelude::*;
+    format!("agr_{}", BASE64_URL_SAFE_NO_PAD.encode(digest))
+}
+
+/// The 32 bytes of a deal id as text.
+#[must_use]
+pub fn deal_digest(id: &str) -> Option<[u8; 32]> {
+    use base64::prelude::*;
+    BASE64_URL_SAFE_NO_PAD.decode(id.strip_prefix("agr_")?).ok()?.try_into().ok()
+}
+
+/// What the proposal fixes for the life of the deal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Terms {
+    pub proposer: String,
+    pub acceptor: String,
+    pub payer: String,
+    pub payee: String,
+    pub paymaster: String,
+    pub deliver_secs: u64,
+    pub review_secs: u64,
+    pub max_revisions: u64,
+    /// UNIX seconds.
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Accepted {
+    Acknowledged,
+    Silence,
+    Ruled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Payee,
+    Payer,
+    Split,
+}
+
+/// Where a deal stands, from its entries alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum Phase {
+    Proposed,
+    Accepted,
+    /// Awaiting a delivery, since `since_ms` (the approval, or the latest
+    /// request for changes).
+    Awaiting { since_ms: u64 },
+    /// A delivery is under review.
+    Review { delivered_ms: u64 },
+    /// The payer acknowledged the delivery.
+    Acknowledged,
+    Disputed { at_ms: u64, by: String, opened: bool },
+    Ruled { outcome: Outcome },
+    Ended,
+}
+
+/// A place a gate's stamped line holds in the deal for a dispute.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hold {
+    pub time_ms: u64,
+    /// The stamped line's hash: the dispute that fills the hold has it.
+    pub hash: [u8; 32],
+    pub filled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Deal {
+    pub terms: Terms,
+    /// The adjudicator the deal currently names.
+    pub adjudicator: String,
+    pub phase: Phase,
+    /// How many times changes were asked for.
+    pub revisions: u64,
+    /// How many entries the deal has.
+    pub entries: u64,
+    pub paid: Option<Accepted>,
+    pub failed_ms: Option<u64>,
+    pub unpaid: bool,
+    pub settled: bool,
+    pub refunded: bool,
+    /// The numbers of handoffs, with who made each.
+    pub handoffs: Vec<(u64, String)>,
+    /// Each party's latest nomination of another adjudicator.
+    pub nominations: Vec<(String, String)>,
+    pub holds: Vec<Hold>,
+}
+
+/// A deal as it stands at a moment, for whoever acts next.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Status {
+    Proposed { expires_ms: u64 },
+    Expired,
+    Accepted,
+    Awaiting { deliver_by_ms: u64 },
+    /// The delivery deadline passed with no delivery; `ended` is due.
+    Missed,
+    Review { review_by_ms: u64 },
+    /// The review deadline passed in silence; the charge is due once
+    /// `chargeable_ms` has come and no stamped dispute is held.
+    Silent { chargeable_ms: u64 },
+    /// A stamped dispute holds the deal until `until_ms`.
+    Held { until_ms: u64 },
+    Acknowledged,
+    Disputed { opened: bool },
+    Ruled { outcome: Outcome },
+    Paid { accepted: Accepted },
+    Ended,
+}
+
+impl Deal {
+    /// Opens a deal from its proposal, placed at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// If the entry is not a proposal the rules allow.
+    pub fn open(e: &Entry, now_ms: u64) -> Result<Self, Refusal> {
+        if e.kind != Kind::Proposal {
+            return refuse("no_deal", "a deal starts with a proposal");
+        }
+        if e.v != 1 {
+            return refuse("bad_entry", "v must be 1");
+        }
+        if e.deal.is_some() {
+            return refuse("bad_entry", "a proposal has no deal member: its hash is the deal's id");
+        }
+        let need = |path: &str| e.str(path).map(str::to_owned).ok_or_else(|| Refusal { rule: "bad_proposal", detail: format!("the proposal has no {}", path.trim_start_matches('/').replace('/', ".")) });
+        let (proposer, acceptor) = (need("/parties/proposer")?, need("/parties/acceptor")?);
+        let (payer, payee) = (need("/roles/payer")?, need("/roles/payee")?);
+        let (adjudicator, paymaster) = (need("/adjudicator")?, need("/paymaster")?);
+        need("/payment")?;
+        if proposer == acceptor {
+            return refuse("bad_proposal", "the proposer and the acceptor are the same");
+        }
+        if payer == payee || ![&proposer, &acceptor].contains(&&payer) || ![&proposer, &acceptor].contains(&&payee) {
+            return refuse("bad_proposal", "the payer and the payee must be the two parties");
+        }
+        if [&payer, &payee].contains(&&adjudicator) || [&payer, &payee].contains(&&paymaster) {
+            return refuse("bad_proposal", "a party cannot be its own deal's paymaster or adjudicator");
+        }
+        if e.by != proposer {
+            return refuse("wrong_writer", "a proposal is written by its proposer");
+        }
+        match e.str("/mode") {
+            Some("commitment") if e.str("/commitment").is_some() => {}
+            Some("public") if e.body.get("terms").is_some_and(Value::is_object) => {}
+            _ => return refuse("bad_proposal", "mode is \"commitment\" with a commitment, or \"public\" with the terms"),
+        }
+        let num = |path: &str| e.body.pointer(path).and_then(Value::as_u64).ok_or_else(|| Refusal { rule: "bad_proposal", detail: format!("the proposal has no {}", path.trim_start_matches('/').replace('/', ".")) });
+        let (deliver_secs, review_secs, max_revisions) = (num("/schedule/deliver_secs")?, num("/schedule/review_secs")?, num("/schedule/max_revisions")?);
+        if deliver_secs == 0 || review_secs == 0 || max_revisions > 10 {
+            return refuse("bad_schedule", "deliver_secs and review_secs are above 0; max_revisions is 0 to 10");
+        }
+        let expires_at = num("/expires_at")?;
+        if now_ms > expires_at.saturating_mul(1000) {
+            return refuse("expired", "the proposal had already expired");
+        }
+        Ok(Self {
+            terms: Terms { proposer, acceptor, payer, payee, paymaster, deliver_secs, review_secs, max_revisions, expires_at },
+            adjudicator,
+            phase: Phase::Proposed,
+            revisions: 0,
+            entries: 1,
+            paid: None,
+            failed_ms: None,
+            unpaid: false,
+            settled: false,
+            refunded: false,
+            handoffs: Vec::new(),
+            nominations: Vec::new(),
+            holds: Vec::new(),
+        })
+    }
+
+    fn is_party(&self, who: &str) -> bool {
+        who == self.terms.payer || who == self.terms.payee
+    }
+
+    fn other(&self, who: &str) -> &str {
+        if who == self.terms.payer { &self.terms.payee } else { &self.terms.payer }
+    }
+
+    /// The deadline of the phase the deal is in, if it has one.
+    #[must_use]
+    pub fn deadline_ms(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Proposed => Some(self.terms.expires_at.saturating_mul(1000)),
+            Phase::Awaiting { since_ms } => Some(since_ms + self.terms.deliver_secs * 1000),
+            Phase::Review { delivered_ms } => Some(delivered_ms + self.terms.review_secs * 1000),
+            _ => None,
+        }
+    }
+
+    /// An unfilled hold that still stands at `now_ms`.
+    fn standing_hold(&self, now_ms: u64) -> Option<&Hold> {
+        self.holds.iter().find(|h| !h.filled && now_ms <= h.time_ms + HOLD_MS)
+    }
+
+    /// Whether `e` fits the deal as it stands, at `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// Says which rule it breaks.
+    pub fn admit(&self, e: &Entry, now_ms: u64) -> Result<(), Refusal> {
+        use Kind::{Acceptance, Acknowledgement, Adjudicator, Approved, Changes, Delivery, Dispute, Ended, Failed, Handoff, Opened, Paid, Proposal, Receipt, Refunded, ReplaceAdjudicator, Response, Ruling, Settled, Unpaid};
+        if e.v != 1 {
+            return refuse("bad_entry", "v must be 1");
+        }
+        let by = |who: &str, what: &str| if e.by == who { Ok(()) } else { refuse("wrong_writer", format!("{what} is written by {who}")) };
+        let party = |what: &str| if self.is_party(&e.by) { Ok(()) } else { refuse("wrong_writer", format!("{what} is written by a party to the deal")) };
+        let in_time = |what: &str| match self.deadline_ms() {
+            Some(d) if now_ms > d => refuse("too_late", format!("{what} came after the deadline")),
+            _ => Ok(()),
+        };
+        let phase = |ok: bool, what: &str| if ok { Ok(()) } else { refuse("wrong_state", format!("{what} does not fit the deal as it stands")) };
+        let settled_up = self.paid.is_some() || matches!(self.phase, Phase::Ended);
+
+        match e.kind {
+            Proposal => refuse("wrong_state", "the deal already has its proposal"),
+            Acceptance => {
+                by(&self.terms.acceptor, "the acceptance")?;
+                phase(self.phase == Phase::Proposed, "an acceptance")?;
+                if now_ms > self.terms.expires_at.saturating_mul(1000) {
+                    return refuse("expired", "the proposal had expired");
+                }
+                Ok(())
+            }
+            Approved => {
+                by(&self.terms.paymaster, "the approval")?;
+                phase(self.phase == Phase::Accepted, "an approval")?;
+                if e.body.get("held").and_then(Value::as_bool).is_none() {
+                    return refuse("bad_entry", "an approval says whether money is held");
+                }
+                Ok(())
+            }
+            Delivery => {
+                by(&self.terms.payee, "a delivery")?;
+                phase(matches!(self.phase, Phase::Awaiting { .. }), "a delivery")?;
+                in_time("the delivery")?;
+                e.str("/commitment").map(|_| ()).ok_or(Refusal { rule: "bad_entry", detail: "a delivery carries the hash of its content".into() })
+            }
+            Acknowledgement => {
+                by(&self.terms.payer, "an acknowledgement")?;
+                phase(matches!(self.phase, Phase::Review { .. }), "an acknowledgement")?;
+                in_time("the acknowledgement")
+            }
+            Changes => {
+                by(&self.terms.payer, "a request for changes")?;
+                phase(matches!(self.phase, Phase::Review { .. }), "a request for changes")?;
+                in_time("the request for changes")?;
+                if self.revisions >= self.terms.max_revisions {
+                    return refuse("no_revisions_left", "the deal allows no more requests for changes");
+                }
+                e.str("/note").map(|_| ()).ok_or(Refusal { rule: "bad_entry", detail: "a request for changes carries the hash of its note".into() })
+            }
+            Dispute => {
+                party("a dispute")?;
+                phase(matches!(self.phase, Phase::Awaiting { .. } | Phase::Review { .. }), "a dispute")?;
+                in_time("the dispute")
+            }
+            Response => {
+                let Phase::Disputed { by: disputer, .. } = &self.phase else { return refuse("wrong_state", "a response answers a dispute") };
+                by(self.other(disputer), "the response")
+            }
+            ReplaceAdjudicator => {
+                party("a nomination")?;
+                phase(matches!(self.phase, Phase::Disputed { .. }), "a nomination of another adjudicator")?;
+                match e.str("/adjudicator") {
+                    Some(a) if !self.is_party(a) && a != self.terms.paymaster => Ok(()),
+                    _ => refuse("bad_entry", "a nomination names an adjudicator who is not a party or the paymaster"),
+                }
+            }
+            Handoff => {
+                party("a handoff")?;
+                phase(matches!(self.phase, Phase::Awaiting { .. } | Phase::Review { .. } | Phase::Disputed { .. }), "a handoff")?;
+                e.str("/commitment").map(|_| ()).ok_or(Refusal { rule: "bad_entry", detail: "a handoff carries the hash of what was handed over".into() })
+            }
+            Receipt => {
+                party("a receipt")?;
+                phase(matches!(self.phase, Phase::Awaiting { .. } | Phase::Review { .. } | Phase::Disputed { .. }), "a receipt")?;
+                let n = e.body.get("handoff").and_then(Value::as_u64);
+                if e.body.get("ok").and_then(Value::as_bool).is_none() {
+                    return refuse("bad_entry", "a receipt says whether what was handed over is in order");
+                }
+                match self.handoffs.iter().find(|(i, _)| Some(*i) == n) {
+                    Some((_, from)) if *from != e.by => Ok(()),
+                    _ => refuse("bad_entry", "a receipt names a handoff the other party made"),
+                }
+            }
+            Ended => {
+                by(&self.terms.paymaster, "the end of a deal")?;
+                match (self.phase.clone(), self.deadline_ms()) {
+                    (Phase::Awaiting { .. }, Some(d)) if now_ms > d && e.str("/reason") == Some("missed") => Ok(()),
+                    (Phase::Awaiting { .. }, _) => refuse("too_early", "a deal ends as missed only after the delivery deadline, with reason \"missed\""),
+                    _ => refuse("wrong_state", "only a deal awaiting delivery ends as missed"),
+                }
+            }
+            Paid => {
+                by(&self.terms.paymaster, "a payment")?;
+                if settled_up {
+                    return refuse("wrong_state", "the deal is already paid or ended");
+                }
+                match (e.str("/accepted"), &self.phase) {
+                    (Some("acknowledged"), Phase::Acknowledged) | (Some("ruled"), Phase::Ruled { .. }) => Ok(()),
+                    (Some("silence"), Phase::Review { .. }) => {
+                        let deadline = self.deadline_ms().unwrap_or(u64::MAX);
+                        if now_ms < deadline.saturating_add(SILENCE_GRACE_MS) {
+                            return refuse("too_early", "silence counts five minutes after the review deadline");
+                        }
+                        if self.standing_hold(now_ms).is_some_and(|h| h.time_ms <= deadline) {
+                            return refuse("held", "a stamped dispute from before the deadline is held for this deal");
+                        }
+                        Ok(())
+                    }
+                    _ => refuse("wrong_state", "a payment says how the delivery was accepted, and the deal must be there"),
+                }
+            }
+            Failed => {
+                by(&self.terms.paymaster, "a failed charge")?;
+                let due = matches!(self.phase, Phase::Acknowledged | Phase::Ruled { .. }) || (matches!(self.phase, Phase::Review { .. }) && self.deadline_ms().is_some_and(|d| now_ms >= d.saturating_add(SILENCE_GRACE_MS)));
+                phase(due && !settled_up && self.failed_ms.is_none(), "a failed charge")
+            }
+            Unpaid => {
+                by(&self.terms.paymaster, "a debt")?;
+                match self.failed_ms {
+                    Some(f) if !self.unpaid && self.paid.is_none() && now_ms >= f + UNPAID_AFTER_MS => Ok(()),
+                    Some(_) if !self.unpaid && self.paid.is_none() => refuse("too_early", "a debt is declared seven days after the charge failed"),
+                    _ => refuse("wrong_state", "a debt follows a failed charge that was never paid"),
+                }
+            }
+            Settled => {
+                by(&self.terms.paymaster, "a settled debt")?;
+                phase(self.unpaid && !self.settled, "a settled debt")
+            }
+            Refunded => {
+                by(&self.terms.paymaster, "a refund")?;
+                phase(matches!(self.phase, Phase::Ruled { outcome: Outcome::Payer | Outcome::Split }) && !self.refunded, "a refund")
+            }
+            Adjudicator => {
+                by(&self.terms.paymaster, "a change of adjudicator")?;
+                phase(matches!(self.phase, Phase::Disputed { .. }), "a change of adjudicator")?;
+                let to = e.str("/to").unwrap_or_default();
+                let named = |who: &str| self.nominations.iter().any(|(p, a)| p == who && a == to);
+                if e.str("/from") != Some(&self.adjudicator) || !named(&self.terms.payer) || !named(&self.terms.payee) {
+                    return refuse("not_agreed", "both parties' latest nominations must name the new adjudicator, and `from` the current one");
+                }
+                Ok(())
+            }
+            Opened => {
+                by(&self.adjudicator, "the opening of a case")?;
+                phase(matches!(self.phase, Phase::Disputed { opened: false, .. }), "the opening of a case")?;
+                match e.body.get("window_secs").and_then(Value::as_u64) {
+                    Some(w) if w > 0 => Ok(()),
+                    _ => refuse("bad_entry", "an opening says how long the other party has to answer"),
+                }
+            }
+            Ruling => {
+                by(&self.adjudicator, "a ruling")?;
+                phase(matches!(self.phase, Phase::Disputed { .. }), "a ruling")?;
+                if !matches!(e.str("/fee"), Some("payer" | "payee")) {
+                    return refuse("bad_entry", "a ruling says which side pays the adjudicator's fee");
+                }
+                match e.str("/outcome") {
+                    Some("payee" | "payer") => Ok(()),
+                    Some("split") if e.body.pointer("/split/payee").is_some() && e.body.pointer("/split/payer").is_some() => Ok(()),
+                    _ => refuse("bad_entry", "a ruling's outcome is payee, payer, or split with both shares"),
+                }
+            }
+        }
+    }
+
+    /// Takes `e` into the deal at `now_ms`, the time of its line.
+    ///
+    /// # Errors
+    ///
+    /// As [`Deal::admit`]; the deal is then unchanged.
+    pub fn apply(&mut self, e: &Entry, now_ms: u64) -> Result<(), Refusal> {
+        self.admit(e, now_ms)?;
+        let n = self.entries;
+        self.entries += 1;
+        match e.kind {
+            Kind::Acceptance => self.phase = Phase::Accepted,
+            Kind::Approved => self.phase = Phase::Awaiting { since_ms: now_ms },
+            Kind::Delivery => self.phase = Phase::Review { delivered_ms: now_ms },
+            Kind::Acknowledgement => self.phase = Phase::Acknowledged,
+            Kind::Changes => {
+                self.revisions += 1;
+                self.phase = Phase::Awaiting { since_ms: now_ms };
+            }
+            Kind::Dispute => self.phase = Phase::Disputed { at_ms: now_ms, by: e.by.clone(), opened: false },
+            Kind::Opened => {
+                if let Phase::Disputed { opened, .. } = &mut self.phase {
+                    *opened = true;
+                }
+            }
+            Kind::ReplaceAdjudicator => {
+                self.nominations.retain(|(p, _)| *p != e.by);
+                self.nominations.push((e.by.clone(), e.str("/adjudicator").unwrap_or_default().to_owned()));
+            }
+            Kind::Adjudicator => {
+                self.adjudicator = e.str("/to").unwrap_or_default().to_owned();
+                self.nominations.clear();
+                // The new adjudicator opens the case afresh.
+                if let Phase::Disputed { opened, .. } = &mut self.phase {
+                    *opened = false;
+                }
+            }
+            Kind::Ruling => {
+                self.phase = Phase::Ruled {
+                    outcome: match e.str("/outcome") {
+                        Some("payer") => Outcome::Payer,
+                        Some("split") => Outcome::Split,
+                        _ => Outcome::Payee,
+                    },
+                };
+            }
+            Kind::Handoff => self.handoffs.push((n, e.by.clone())),
+            Kind::Ended => self.phase = Phase::Ended,
+            Kind::Paid => {
+                self.paid = Some(match e.str("/accepted") {
+                    Some("silence") => Accepted::Silence,
+                    Some("ruled") => Accepted::Ruled,
+                    _ => Accepted::Acknowledged,
+                });
+            }
+            Kind::Failed => self.failed_ms = Some(now_ms),
+            Kind::Unpaid => self.unpaid = true,
+            Kind::Settled => self.settled = true,
+            Kind::Refunded => self.refunded = true,
+            Kind::Proposal | Kind::Response | Kind::Receipt => {}
+        }
+        Ok(())
+    }
+
+    /// Notes a gate's stamped line for this deal: a place held for a dispute.
+    pub fn hold(&mut self, time_ms: u64, hash: [u8; 32]) {
+        self.holds.push(Hold { time_ms, hash, filled: false });
+    }
+
+    /// Fills a hold with its dispute, handed in at `now_ms`. The dispute
+    /// counts from the hold's time, so it must fit the deal as it stood then:
+    /// nothing may have moved the deal on since.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such hold, it lapsed, the deal moved on, or the
+    /// dispute would not have fitted at the hold's time.
+    pub fn fill(&mut self, e: &Entry, hash: &[u8; 32], now_ms: u64) -> Result<u64, Refusal> {
+        let Some(i) = self.holds.iter().position(|h| !h.filled && h.hash == *hash) else { return refuse("no_hold", "no stamped line is held for that dispute") };
+        let at = self.holds[i].time_ms;
+        if now_ms > at + HOLD_MS {
+            return refuse("lapsed", "the stamped line's 48 hours have passed");
+        }
+        if e.kind != Kind::Dispute {
+            return refuse("bad_entry", "a stamped line holds a place for a dispute");
+        }
+        let since = match self.phase {
+            Phase::Awaiting { since_ms } => since_ms,
+            Phase::Review { delivered_ms } => delivered_ms,
+            _ => return refuse("moved_on", "the deal has moved on since the line was stamped"),
+        };
+        if since > at || self.paid.is_some() {
+            return refuse("moved_on", "the deal has moved on since the line was stamped");
+        }
+        self.admit(e, at)?;
+        self.holds[i].filled = true;
+        self.entries += 1;
+        self.phase = Phase::Disputed { at_ms: at, by: e.by.clone(), opened: false };
+        Ok(at)
+    }
+
+    /// The deal as it stands at `now_ms`.
+    #[must_use]
+    pub fn status(&self, now_ms: u64) -> Status {
+        if let Some(accepted) = self.paid {
+            return Status::Paid { accepted };
+        }
+        let past = |d: Option<u64>| d.is_some_and(|d| now_ms > d);
+        match &self.phase {
+            Phase::Proposed if past(self.deadline_ms()) => Status::Expired,
+            Phase::Proposed => Status::Proposed { expires_ms: self.terms.expires_at.saturating_mul(1000) },
+            Phase::Accepted => Status::Accepted,
+            Phase::Awaiting { .. } | Phase::Review { .. } => {
+                let deadline = self.deadline_ms().unwrap_or(u64::MAX);
+                if let Some(h) = self.standing_hold(now_ms).filter(|h| h.time_ms <= deadline) {
+                    return Status::Held { until_ms: h.time_ms + HOLD_MS };
+                }
+                match self.phase {
+                    Phase::Awaiting { .. } if now_ms > deadline => Status::Missed,
+                    Phase::Awaiting { .. } => Status::Awaiting { deliver_by_ms: deadline },
+                    _ if now_ms > deadline => Status::Silent { chargeable_ms: deadline.saturating_add(SILENCE_GRACE_MS) },
+                    _ => Status::Review { review_by_ms: deadline },
+                }
+            }
+            Phase::Acknowledged => Status::Acknowledged,
+            Phase::Disputed { opened, .. } => Status::Disputed { opened: *opened },
+            Phase::Ruled { outcome } => Status::Ruled { outcome: *outcome },
+            Phase::Ended => Status::Ended,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const BUYER: &str = "buyer@example.com";
+    const SELLER: &str = "seller@example.com";
+    const PAY: &str = "paymaster@example.com";
+    const JUDGE: &str = "judge@example.com";
+    /// The proposal is placed at T; it expires an hour later.
+    const T: u64 = 1_800_000_000_000;
+    const MIN: u64 = 60_000;
+
+    fn entry(kind: Kind, by: &str, body: Value) -> Entry {
+        Entry { v: 1, deal: if kind == Kind::Proposal { None } else { Some("agr_x".into()) }, kind, by: by.into(), body }
+    }
+
+    fn proposal() -> Entry {
+        entry(
+            Kind::Proposal,
+            BUYER,
+            json!({
+                "mode": "commitment", "commitment": "sha256:aa",
+                "parties": { "proposer": BUYER, "acceptor": SELLER },
+                "roles": { "payer": BUYER, "payee": SELLER },
+                "adjudicator": JUDGE, "paymaster": PAY, "payment": "on_completion",
+                "schedule": { "deliver_secs": 3600, "review_secs": 1800, "max_revisions": 1 },
+                "expires_at": T / 1000 + 3600,
+            }),
+        )
+    }
+
+    fn e(kind: Kind, by: &str) -> Entry {
+        let body = match kind {
+            Kind::Approved => json!({ "held": false }),
+            Kind::Delivery => json!({ "commitment": "sha256:bb" }),
+            Kind::Changes | Kind::Dispute | Kind::Response => json!({ "note": "sha256:cc" }),
+            Kind::Opened => json!({ "window_secs": 600 }),
+            Kind::Ended => json!({ "reason": "missed" }),
+            _ => json!({}),
+        };
+        entry(kind, by, body)
+    }
+
+    /// Proposed at T, accepted a minute later, approved a minute after that.
+    fn approved() -> Deal {
+        let mut d = Deal::open(&proposal(), T).unwrap();
+        d.apply(&e(Kind::Acceptance, SELLER), T + MIN).unwrap();
+        d.apply(&e(Kind::Approved, PAY), T + 2 * MIN).unwrap();
+        d
+    }
+
+    fn rule(r: Result<(), Refusal>) -> &'static str {
+        r.err().map_or("ok", |r| r.rule)
+    }
+
+    #[test]
+    fn a_deal_that_goes_well() {
+        let mut d = approved();
+        assert_eq!(d.status(T + 3 * MIN), Status::Awaiting { deliver_by_ms: T + 2 * MIN + 3600_000 });
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        assert_eq!(d.status(T + 11 * MIN), Status::Review { review_by_ms: T + 10 * MIN + 1800_000 });
+        d.apply(&e(Kind::Acknowledgement, BUYER), T + 12 * MIN).unwrap();
+        assert_eq!(d.status(T + 12 * MIN), Status::Acknowledged);
+        d.apply(&entry(Kind::Paid, PAY, json!({ "accepted": "acknowledged" })), T + 12 * MIN + 1).unwrap();
+        assert_eq!(d.status(T + 13 * MIN), Status::Paid { accepted: Accepted::Acknowledged });
+        assert_eq!(d.entries, 6);
+        // Paid once.
+        assert_eq!(rule(d.admit(&entry(Kind::Paid, PAY, json!({ "accepted": "acknowledged" })), T + 13 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn a_proposal_must_name_two_parties_in_the_two_roles() {
+        let mut p = proposal();
+        p.body["roles"]["payee"] = json!(BUYER);
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_proposal");
+        let mut p = proposal();
+        p.by = SELLER.into();
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "wrong_writer");
+        let mut p = proposal();
+        p.body["paymaster"] = json!(SELLER);
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_proposal");
+        let mut p = proposal();
+        p.body["schedule"]["max_revisions"] = json!(11);
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_schedule");
+        assert_eq!(Deal::open(&proposal(), T + 3601_000).unwrap_err().rule, "expired");
+    }
+
+    #[test]
+    fn each_entry_has_its_writer_and_its_moment() {
+        let d = Deal::open(&proposal(), T).unwrap();
+        assert_eq!(rule(d.admit(&e(Kind::Acceptance, BUYER), T + 1)), "wrong_writer");
+        assert_eq!(rule(d.admit(&e(Kind::Approved, PAY), T + 1)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Delivery, SELLER), T + 1)), "wrong_state");
+        // An acceptance at the expiry is in time; a millisecond later is not.
+        assert_eq!(rule(d.admit(&e(Kind::Acceptance, SELLER), T + 3600_000)), "ok");
+        assert_eq!(rule(d.admit(&e(Kind::Acceptance, SELLER), T + 3600_001)), "expired");
+        assert_eq!(d.status(T + 3600_001), Status::Expired);
+
+        let d = approved();
+        assert_eq!(rule(d.admit(&e(Kind::Delivery, BUYER), T + 3 * MIN)), "wrong_writer");
+        assert_eq!(rule(d.admit(&e(Kind::Acknowledgement, BUYER), T + 3 * MIN)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Approved, PAY), T + 3 * MIN)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Dispute, JUDGE), T + 3 * MIN)), "wrong_writer");
+    }
+
+    #[test]
+    fn a_late_delivery_is_refused_and_the_deal_ends_as_missed() {
+        let mut d = approved();
+        let deadline = T + 2 * MIN + 3600_000;
+        assert_eq!(rule(d.admit(&e(Kind::Delivery, SELLER), deadline)), "ok");
+        assert_eq!(rule(d.admit(&e(Kind::Delivery, SELLER), deadline + 1)), "too_late");
+        assert_eq!(rule(d.admit(&e(Kind::Dispute, BUYER), deadline + 1)), "too_late");
+        // Not before the deadline, and only by the paymaster.
+        assert_eq!(rule(d.admit(&e(Kind::Ended, PAY), deadline)), "too_early");
+        assert_eq!(rule(d.admit(&e(Kind::Ended, SELLER), deadline + 1)), "wrong_writer");
+        assert_eq!(d.status(deadline + 1), Status::Missed);
+        d.apply(&e(Kind::Ended, PAY), deadline + 1).unwrap();
+        assert_eq!(d.status(deadline + 2), Status::Ended);
+        assert_eq!(rule(d.admit(&entry(Kind::Paid, PAY, json!({ "accepted": "silence" })), deadline + 10 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn changes_start_a_new_round_as_often_as_the_deal_allows() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        d.apply(&e(Kind::Changes, BUYER), T + 20 * MIN).unwrap();
+        // The delivery deadline now counts from the request.
+        assert_eq!(d.status(T + 21 * MIN), Status::Awaiting { deliver_by_ms: T + 20 * MIN + 3600_000 });
+        d.apply(&e(Kind::Delivery, SELLER), T + 30 * MIN).unwrap();
+        // max_revisions is 1: a second request is refused, the review goes on.
+        assert_eq!(rule(d.admit(&e(Kind::Changes, BUYER), T + 31 * MIN)), "no_revisions_left");
+        assert_eq!(d.status(T + 31 * MIN), Status::Review { review_by_ms: T + 30 * MIN + 1800_000 });
+    }
+
+    #[test]
+    fn silence_is_charged_five_minutes_after_the_review_deadline() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        let deadline = T + 10 * MIN + 1800_000;
+        let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
+        assert_eq!(rule(d.admit(&paid, deadline + 1)), "too_early");
+        assert_eq!(d.status(deadline + 1), Status::Silent { chargeable_ms: deadline + SILENCE_GRACE_MS });
+        // Too late to acknowledge, dispute or ask for changes.
+        assert_eq!(rule(d.admit(&e(Kind::Dispute, BUYER), deadline + 1)), "too_late");
+        assert_eq!(rule(d.admit(&e(Kind::Acknowledgement, BUYER), deadline + 1)), "too_late");
+        d.apply(&paid, deadline + SILENCE_GRACE_MS).unwrap();
+        assert_eq!(d.status(deadline + SILENCE_GRACE_MS), Status::Paid { accepted: Accepted::Silence });
+    }
+
+    #[test]
+    fn a_stamped_dispute_stops_the_charge_on_silence_and_counts_from_its_stamp() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        let deadline = T + 10 * MIN + 1800_000;
+        // The gate stamped a line a minute before the deadline; the log placed it after.
+        d.hold(deadline - MIN, [7; 32]);
+        let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
+        assert_eq!(rule(d.admit(&paid, deadline + SILENCE_GRACE_MS)), "held");
+        assert_eq!(d.status(deadline + SILENCE_GRACE_MS), Status::Held { until_ms: deadline - MIN + HOLD_MS });
+
+        // The dispute itself arrives an hour later, by any route.
+        let dispute = e(Kind::Dispute, BUYER);
+        assert_eq!(d.fill(&dispute, &[8; 32], deadline + 60 * MIN).unwrap_err().rule, "no_hold");
+        assert_eq!(d.fill(&dispute, &[7; 32], deadline + 60 * MIN).unwrap(), deadline - MIN);
+        assert_eq!(d.status(deadline + 61 * MIN), Status::Disputed { opened: false });
+        assert_eq!(rule(d.admit(&paid, deadline + 61 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn a_stamped_line_lapses_after_48_hours_and_one_from_after_the_deadline_never_held() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        let deadline = T + 10 * MIN + 1800_000;
+        let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
+
+        // Stamped after the deadline: it holds nothing.
+        let mut late = d.clone();
+        late.hold(deadline + 1, [7; 32]);
+        assert_eq!(rule(late.admit(&paid, deadline + SILENCE_GRACE_MS)), "ok");
+
+        // Stamped in time but never followed by its dispute.
+        d.hold(deadline - MIN, [7; 32]);
+        assert_eq!(d.fill(&e(Kind::Dispute, BUYER), &[7; 32], deadline - MIN + HOLD_MS + 1).unwrap_err().rule, "lapsed");
+        assert_eq!(rule(d.admit(&paid, deadline - MIN + HOLD_MS + 1)), "ok");
+    }
+
+    #[test]
+    fn a_dispute_is_opened_answered_and_ruled_by_the_named_adjudicator() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        // A response needs a dispute to answer.
+        assert_eq!(rule(d.admit(&e(Kind::Response, SELLER), T + 11 * MIN)), "wrong_state");
+        d.apply(&e(Kind::Dispute, BUYER), T + 12 * MIN).unwrap();
+        // Deadlines stop: a day later it is still disputed.
+        assert_eq!(d.status(T + 24 * 60 * MIN), Status::Disputed { opened: false });
+        assert_eq!(rule(d.admit(&e(Kind::Response, BUYER), T + 13 * MIN)), "wrong_writer");
+        assert_eq!(rule(d.admit(&e(Kind::Opened, PAY), T + 13 * MIN)), "wrong_writer");
+        d.apply(&e(Kind::Opened, JUDGE), T + 13 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&e(Kind::Opened, JUDGE), T + 14 * MIN)), "wrong_state");
+        d.apply(&e(Kind::Response, SELLER), T + 15 * MIN).unwrap();
+
+        let ruling = |body| entry(Kind::Ruling, JUDGE, body);
+        assert_eq!(rule(d.admit(&ruling(json!({ "outcome": "split", "fee": "payer" })), T + 20 * MIN)), "bad_entry");
+        assert_eq!(rule(d.admit(&ruling(json!({ "outcome": "payee" })), T + 20 * MIN)), "bad_entry");
+        d.apply(&ruling(json!({ "outcome": "split", "split": { "payee": "6.00", "payer": "4.00" }, "fee": "payer" })), T + 20 * MIN).unwrap();
+        assert_eq!(d.status(T + 21 * MIN), Status::Ruled { outcome: Outcome::Split });
+        d.apply(&entry(Kind::Paid, PAY, json!({ "accepted": "ruled" })), T + 21 * MIN).unwrap();
+        d.apply(&e(Kind::Refunded, PAY), T + 22 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&e(Kind::Refunded, PAY), T + 23 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn the_adjudicator_changes_only_when_both_parties_name_the_same_one() {
+        let mut d = approved();
+        d.apply(&e(Kind::Dispute, SELLER), T + 5 * MIN).unwrap();
+        let name = |by: &str, who: &str| entry(Kind::ReplaceAdjudicator, by, json!({ "adjudicator": who }));
+        let swap = |to: &str| entry(Kind::Adjudicator, PAY, json!({ "from": JUDGE, "to": to }));
+        d.apply(&name(BUYER, "other@example.com"), T + 6 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&swap("other@example.com"), T + 7 * MIN)), "not_agreed");
+        d.apply(&name(SELLER, "third@example.com"), T + 7 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&swap("other@example.com"), T + 8 * MIN)), "not_agreed");
+        // The seller's latest nomination is the one that counts.
+        d.apply(&name(SELLER, "other@example.com"), T + 8 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&name(BUYER, SELLER), T + 8 * MIN)), "bad_entry");
+        d.apply(&swap("other@example.com"), T + 9 * MIN).unwrap();
+        // From then the new one rules, not the old.
+        let ruling = |by: &str| entry(Kind::Ruling, by, json!({ "outcome": "payer", "fee": "payee" }));
+        assert_eq!(rule(d.admit(&ruling(JUDGE), T + 10 * MIN)), "wrong_writer");
+        assert_eq!(rule(d.admit(&ruling("other@example.com"), T + 10 * MIN)), "ok");
+    }
+
+    #[test]
+    fn a_failed_charge_becomes_a_debt_after_seven_days_and_can_be_settled() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        d.apply(&e(Kind::Acknowledgement, BUYER), T + 11 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&e(Kind::Unpaid, PAY), T + 12 * MIN)), "wrong_state");
+        d.apply(&e(Kind::Failed, PAY), T + 12 * MIN).unwrap();
+        assert_eq!(rule(d.admit(&e(Kind::Unpaid, PAY), T + 13 * MIN)), "too_early");
+        assert_eq!(rule(d.admit(&e(Kind::Settled, PAY), T + 13 * MIN)), "wrong_state");
+        d.apply(&e(Kind::Unpaid, PAY), T + 12 * MIN + UNPAID_AFTER_MS).unwrap();
+        d.apply(&e(Kind::Settled, PAY), T + 13 * MIN + UNPAID_AFTER_MS).unwrap();
+        // The charge can still go through late.
+        d.apply(&entry(Kind::Paid, PAY, json!({ "accepted": "acknowledged", "late": true })), T + 14 * MIN + UNPAID_AFTER_MS).unwrap();
+    }
+
+    #[test]
+    fn a_receipt_answers_a_handoff_the_other_party_made() {
+        let mut d = approved();
+        d.apply(&entry(Kind::Handoff, BUYER, json!({ "commitment": "sha256:dd", "manifest": [] })), T + 3 * MIN).unwrap();
+        let receipt = |by: &str, n: u64| entry(Kind::Receipt, by, json!({ "handoff": n, "ok": true }));
+        assert_eq!(rule(d.admit(&receipt(BUYER, 3), T + 4 * MIN)), "bad_entry");
+        assert_eq!(rule(d.admit(&receipt(SELLER, 2), T + 4 * MIN)), "bad_entry");
+        assert_eq!(rule(d.admit(&receipt(SELLER, 3), T + 4 * MIN)), "ok");
+    }
+
+    #[test]
+    fn a_deals_id_is_the_hash_of_its_proposal_in_canonical_json() {
+        let p = proposal();
+        let bytes = String::from_utf8(p.bytes()).unwrap();
+        assert!(bytes.starts_with(r#"{"body":{"adjudicator":"judge@example.com","commitment":"sha256:aa","expires_at":1800003600,"#), "{bytes}");
+        assert!(bytes.ends_with(r#""by":"buyer@example.com","kind":"proposal","v":1}"#), "{bytes}");
+        let id = deal_id(&p.digest());
+        assert_eq!(id.len(), 47);
+        assert_eq!(deal_digest(&id), Some(p.digest()));
+        // Read back from JSON, it is the same entry and the same id.
+        let again: Entry = serde_json::from_slice(&p.bytes()).unwrap();
+        assert_eq!(again, p);
+        assert_eq!(again.digest(), p.digest());
+    }
+}
