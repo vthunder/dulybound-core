@@ -7,6 +7,8 @@
 //! - `GET /v1/deals`: the caller's deals.
 //! - `GET /v1/deals/{id}`: a deal's entries, receipts, key and state.
 //!   `?after=<n>&wait=<secs>` waits for an entry past `n`.
+//! - `GET /v1/entries?after=<cursor>&wait=<secs>`: new entries in every deal
+//!   the caller may read, in the log's order.
 //! - `PUT`, `GET`, `DELETE /v1/deals/{id}/content/{hash}`.
 //!
 //! - `GET /v1/public?after=<place>&wait=<secs>`, `GET /v1/public/{place}`:
@@ -280,17 +282,35 @@ impl Deals {
         if deal_digest(id).is_some_and(|digest| self.holds(&key, &digest, &mut state)) {
             self.store().save_state(id, &state)?;
         }
-        let entries: Vec<Value> = self
-            .store()
-            .entries(id, after)?
-            .into_iter()
-            .map(|e| {
-                let receipt = e.index.and_then(|i| self.sequencer.read(|l| l.receipt(i)).ok());
-                json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "person": e.person, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "private": e.private.as_deref().and_then(|h| serde_json::from_str::<Value>(h).ok()), "receipt": receipt })
-            })
-            .collect();
+        let entries: Vec<Value> = self.store().entries(id, after)?.iter().map(|e| self.item(e)).collect();
         let now = now_ms();
         Ok(Some(json!({ "id": id, "key": BASE64_URL_SAFE_NO_PAD.encode(key), "time_ms": now, "status": state.status(now), "deal": state, "entries": entries })))
+    }
+
+    /// An entry as a deal's members read it.
+    fn item(&self, e: &crate::store::Stored) -> Value {
+        let receipt = e.index.and_then(|i| self.sequencer.read(|l| l.receipt(i)).ok());
+        json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "person": e.person, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "private": e.private.as_deref().and_then(|h| serde_json::from_str::<Value>(h).ok()), "receipt": receipt })
+    }
+
+    /// A page of the entries `who` may read after `after`, and the cursor to
+    /// go on from.
+    fn page_for(&self, who: &Who, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+        let store = self.store();
+        let below = self.settled(&store)?;
+        let found = store.entries_for(&[&who.actor, &who.person], after, below, PAGE)?;
+        drop(store);
+        let next = if found.len() as u64 == PAGE { found.last().and_then(|(_, _, e)| e.index) } else { below.checked_sub(1).max(after) };
+        let entries = found
+            .iter()
+            .map(|(deal, key, e)| {
+                let mut item = self.item(e);
+                item["deal"] = json!(deal);
+                item["key"] = json!(BASE64_URL_SAFE_NO_PAD.encode(key));
+                item
+            })
+            .collect();
+        Ok((entries, next))
     }
 
     /// The place below which feeds may read: every entry before it is in the
@@ -388,7 +408,7 @@ fn refused(r: &Refusal) -> Response {
 pub fn router(deals: Arc<Deals>) -> Router {
     Router::new()
         .route("/v1/time", get(|| async { Json(json!({ "time_ms": now_ms() })) }))
-        .route("/v1/entries", post(write))
+        .route("/v1/entries", post(write).get(entries))
         .route("/v1/public", get(public))
         .route("/v1/public/{place}", get(public_at))
         .route("/v1/retired", post(retire))
@@ -451,6 +471,13 @@ async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(V
             }
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         }
+    }
+}
+
+async fn entries(State(deals): State<Arc<Deals>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Response {
+    match deals.caller(&headers, READ).await {
+        Ok(who) => feed(&deals, &q, || deals.page_for(&who, q.after)).await,
+        Err(r) => r,
     }
 }
 

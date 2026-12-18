@@ -263,6 +263,27 @@ impl Store {
         rows.collect()
     }
 
+    /// Entries after `after` with places below `below`, in the log's order,
+    /// of every deal any of `who` may read, with the deal's key; at most
+    /// `limit`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn entries_for(&self, who: &[&str], after: Option<u64>, below: u64, limit: u64) -> Result<Vec<(String, [u8; 32], Stored)>> {
+        let (one, other) = (who.first().copied().unwrap_or_default(), who.get(1).copied().unwrap_or_default());
+        let mut st = self.db.prepare_cached(
+            "SELECT e.deal, d.key, e.n, e.idx, e.time_ms, e.signed, e.person, e.private FROM entries e JOIN deals d ON d.id = e.deal
+             WHERE e.idx >= ?1 AND e.idx < ?2 AND EXISTS (SELECT 1 FROM members m WHERE m.deal = e.deal AND m.who IN (?3, ?4)) ORDER BY e.idx LIMIT ?5",
+        )?;
+        let rows = st.query_map(params![int(after.map_or(0, |a| a.saturating_add(1))), int(below), one, other, int(limit)], |r| {
+            let key: Vec<u8> = r.get(1)?;
+            let stored = Stored { n: r.get::<_, i64>(2)? as u64, index: r.get::<_, Option<i64>>(3)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(4)?.map(|i| i as u64), signed: r.get(5)?, person: r.get(6)?, private: r.get(7)? };
+            Ok((r.get::<_, String>(0)?, key.try_into().unwrap_or_default(), stored))
+        })?;
+        rows.collect()
+    }
+
     /// # Errors
     ///
     /// If the database cannot be read.

@@ -574,3 +574,74 @@ async fn retiring_an_identity_withdraws_its_public_entries_all_at_once() {
     // Nothing more is taken from the retired identity.
     assert_eq!(w.write(&buyer, &proposal("x3"), Some(&[2; 32])).await.1["error"], "retired");
 }
+
+#[tokio::test]
+async fn a_service_follows_every_deal_that_names_it_from_one_cursor() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let keys: Value = w.http.get(format!("{}/v1/keys", w.url)).send().await.unwrap().json().await.unwrap();
+    let client = record_client::Client::new(&w.url, Some(Trust::new(keys["log"].as_str().unwrap(), &[]).unwrap()));
+    let read = async |who: &Agent, after: Option<u64>, wait: u64| client.entries(&who.presentation(&w.issuer, AUDIENCE), after, wait).await.unwrap();
+
+    assert_eq!(read(&pay, None, 0).await.next, None);
+    // Many deals at once: entries written side by side, most in the same
+    // second, some in the same state of the log.
+    let opened = futures(12, async |i| {
+        let (_, opened) = w.write(&buyer, &proposal(&format!("feed{i}")), Some(&rand::random())).await;
+        let id = opened["deal"].as_str().unwrap().to_owned();
+        assert_eq!(w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.0, 200);
+        id
+    });
+    // The paymaster reads while they are written, and misses none.
+    let follow = async {
+        let (mut seen, mut cursor) = (Vec::new(), None);
+        while seen.len() < 24 {
+            let page = read(&pay, cursor, 5).await;
+            assert!(page.next >= cursor);
+            cursor = page.next;
+            seen.extend(page.entries);
+        }
+        (seen, cursor)
+    };
+    let (ids, (seen, cursor)) = tokio::join!(opened, follow);
+    assert!(seen.windows(2).all(|p| p[0].read.index < p[1].read.index), "in the log's order");
+    for id in &ids {
+        let of: Vec<_> = seen.iter().filter(|e| e.deal == *id).map(|e| (e.read.n, e.read.entry.kind)).collect();
+        assert_eq!(of, [(0, Kind::Proposal), (1, Kind::Acceptance)]);
+    }
+    assert!(seen[0].read.private("/price/amount").is_some());
+    assert!(read(&pay, cursor, 0).await.entries.is_empty());
+
+    // Someone in none of them sees none, and their cursor still moves on.
+    let stranger = read(&Agent::new("someone@elsewhere.test", &["record:write"]), None, 0).await;
+    assert!(stranger.entries.is_empty());
+    assert_eq!(stranger.next, cursor);
+    // A wait ends as soon as there is an entry.
+    let started = std::time::Instant::now();
+    let write = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        w.write(&pay, &w.approval(&pay, &ids[0]).await, None).await
+    };
+    let (page, written) = tokio::join!(read(&seller, cursor, 20), write);
+    assert_eq!((written.0, page.entries.len(), page.entries[0].read.entry.kind), (200, 1, Kind::Approved));
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// Runs `f` for 0 to `n` side by side.
+async fn futures<T>(n: usize, f: impl AsyncFn(usize) -> T) -> Vec<T> {
+    use std::future::Future;
+    let mut running: Vec<_> = (0..n).map(|i| Some(Box::pin(f(i)))).collect();
+    let mut done: Vec<Option<T>> = (0..n).map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        for (slot, out) in running.iter_mut().zip(&mut done) {
+            if let Some(r) = slot {
+                if let std::task::Poll::Ready(v) = r.as_mut().poll(cx) {
+                    (*out, *slot) = (Some(v), None);
+                }
+            }
+        }
+        if done.iter().all(Option::is_some) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+    })
+    .await;
+    done.into_iter().flatten().collect()
+}

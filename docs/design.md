@@ -359,7 +359,6 @@ Where the code is behind this design:
   It does not yet ask for a signed-in identity.
 - **The gate does not serve its copy** yet.
 - **The gate hands lines to the log with a token** the log gave it.
-- **The entries feed** is not built.
 - **A stamped line's hash is of the dispute entry, not its signed form**, so
   the buyer's agent can sign the dispute again when the log takes it. This
   one is a change to the design, not a gap.

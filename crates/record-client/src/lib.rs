@@ -143,6 +143,7 @@ struct RawEntry {
     #[serde(default)]
     person: String,
     index: u64,
+    time_ms: Option<u64>,
     signed: Signed,
     #[serde(default)]
     private: Option<Value>,
@@ -211,6 +212,10 @@ impl View {
     }
 }
 
+fn deal_key(text: &str) -> Result<[u8; 32]> {
+    BASE64_URL_SAFE_NO_PAD.decode(text).ok().and_then(|k| k.try_into().ok()).ok_or_else(|| Error::Unchecked("the deal's key is not 32 bytes".into()))
+}
+
 /// Whether `line` is the line of this entry of the deal whose key is `key`.
 fn holds(line: &line::Line, key: &[u8; 32], signed: &Signed, kind: Kind) -> bool {
     match line.kind {
@@ -225,6 +230,24 @@ fn holds(line: &line::Line, key: &[u8; 32], signed: &Signed, kind: Kind) -> bool
 pub struct PublicPage {
     pub entries: Vec<Item>,
     /// The cursor to read on from.
+    pub next: Option<u64>,
+    /// The record's time when it answered.
+    pub time_ms: u64,
+}
+
+/// An entry from the feed of the caller's deals, checked.
+#[derive(Debug, Clone)]
+pub struct Fed {
+    pub deal: String,
+    pub key: [u8; 32],
+    pub read: Read,
+}
+
+/// A page of the feed of the caller's deals.
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub entries: Vec<Fed>,
+    /// The cursor to read on from. Save it once the entries are saved.
     pub next: Option<u64>,
     /// The record's time when it answered.
     pub time_ms: u64,
@@ -321,32 +344,74 @@ impl Client {
 
     fn check(&self, raw: RawView, first: u64) -> Result<View> {
         let bad = |why: String| Error::Unchecked(why);
-        let key: [u8; 32] = BASE64_URL_SAFE_NO_PAD.decode(&raw.key).ok().and_then(|k| k.try_into().ok()).ok_or_else(|| bad("the deal's key is not 32 bytes".into()))?;
-        let digest = deal_digest(&raw.id).ok_or_else(|| bad("not a deal's id".into()))?;
+        let key = deal_key(&raw.key)?;
         let mut entries = Vec::with_capacity(raw.entries.len());
         for (i, e) in raw.entries.into_iter().enumerate() {
             let n = first + i as u64;
             if e.n != n {
                 return Err(bad(format!("entry {n} is missing")));
             }
-            let entry = e.signed.entry().map_err(|r| bad(format!("entry {n}: {r}")))?;
-            let belongs = if n == 0 { deal_id(&entry.digest()) == raw.id } else { entry.deal.as_deref() == Some(raw.id.as_str()) };
-            if !belongs {
-                return Err(bad(format!("entry {n} belongs to another deal")));
-            }
-            let full = Full::open(&e.signed, e.private.clone()).map_err(|r| bad(format!("entry {n}: {r}")))?;
-            let mut time_ms = 0;
-            if let Some(trust) = &self.trust {
-                let receipt = e.receipt.as_ref().ok_or_else(|| bad(format!("entry {n} has no receipt yet")))?;
-                let checked = trust.verify(receipt).map_err(|err| bad(format!("entry {n}: {err}")))?;
-                if checked.index != e.index || checked.line.tag != entry_tag(&key, &digest, n) || !holds(&checked.line, &key, &e.signed, entry.kind) {
-                    return Err(bad(format!("entry {n}: its line in the log is for something else")));
-                }
-                time_ms = checked.line.time_ms;
-            }
-            entries.push(Read { n, person: e.person, index: e.index, time_ms, entry, private: full.private, signed: e.signed });
+            entries.push(self.check_entry(&raw.id, &key, e)?);
         }
         Ok(View { id: raw.id, key, time_ms: raw.time_ms, deal: raw.deal, entries })
+    }
+
+    /// One entry of `deal`, against its receipt and itself.
+    fn check_entry(&self, deal: &str, key: &[u8; 32], e: RawEntry) -> Result<Read> {
+        let n = e.n;
+        let bad = |why: String| Error::Unchecked(format!("{deal} entry {n}: {why}"));
+        let digest = deal_digest(deal).ok_or_else(|| bad("not a deal's id".into()))?;
+        let full = Full::open(&e.signed, e.private).map_err(|r| bad(r.to_string()))?;
+        let entry = full.entry;
+        let belongs = if n == 0 { deal_id(&entry.digest()) == deal } else { entry.deal.as_deref() == Some(deal) };
+        if !belongs {
+            return Err(bad("belongs to another deal".into()));
+        }
+        let mut time_ms = e.time_ms.unwrap_or(0);
+        if let Some(trust) = &self.trust {
+            let receipt = e.receipt.as_ref().ok_or_else(|| bad("no receipt yet".into()))?;
+            let checked = trust.verify(receipt).map_err(|err| bad(err.to_string()))?;
+            if checked.index != e.index || checked.line.tag != entry_tag(key, &digest, n) || !holds(&checked.line, key, &e.signed, entry.kind) {
+                return Err(bad("its line in the log is for something else".into()));
+            }
+            time_ms = checked.line.time_ms;
+        }
+        Ok(Read { n, person: e.person, index: e.index, time_ms, entry, private: full.private, signed: e.signed })
+    }
+
+    /// New entries in every deal the caller may read, after the cursor
+    /// `after` (from the first for `None`), in the log's order, waiting up
+    /// to `wait_secs` for one. Each is checked as [`Self::deal`] checks them.
+    ///
+    /// # Errors
+    ///
+    /// If the record refuses, or what it sends does not check.
+    pub async fn entries(&self, presentation: &str, after: Option<u64>, wait_secs: u64) -> Result<Page> {
+        #[derive(Deserialize)]
+        struct RawFed {
+            deal: String,
+            key: String,
+            #[serde(flatten)]
+            entry: RawEntry,
+        }
+        #[derive(Deserialize)]
+        struct RawPage {
+            entries: Vec<RawFed>,
+            next: Option<u64>,
+            time_ms: u64,
+        }
+        let mut req = self.http.get(format!("{}/v1/entries", self.url)).header("authorization", Self::auth(presentation)).query(&[("wait", wait_secs)]).timeout(std::time::Duration::from_secs(wait_secs + 30));
+        if let Some(after) = after {
+            req = req.query(&[("after", after)]);
+        }
+        let raw: RawPage = Self::answer(req.send().await).await?;
+        let mut entries = Vec::with_capacity(raw.entries.len());
+        for e in raw.entries {
+            let key = deal_key(&e.key)?;
+            let read = self.check_entry(&e.deal, &key, e.entry)?;
+            entries.push(Fed { deal: e.deal, key, read });
+        }
+        Ok(Page { entries, next: raw.next, time_ms: raw.time_ms })
     }
 
     /// Public entries after the place `after` (from the first for `None`),
