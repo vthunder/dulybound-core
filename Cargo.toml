@@ -6,7 +6,7 @@ members = ["crates/record-core", "crates/record-log", "crates/record-gate", "cra
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/vthunder/dulybound-record"
+repository = "https://github.com/vthunder/dulybound-core"
 
 [workspace.dependencies]
 # Cloudflare's tlog crates (BSD-3-Clause). Several are not on crates.io, so

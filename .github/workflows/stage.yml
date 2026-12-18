@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   build-and-stage:
-    if: github.repository == 'vthunder/dulybound-record'
+    if: github.repository == 'vthunder/dulybound-core'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -37,7 +37,7 @@ jobs:
           - { image: witness, app: record-witness-staging, probe: "https://witness-staging.dulybound.org/" }
           - { image: record-gate, app: record-gate-staging, probe: "https://gate-staging.dulybound.org/healthz" }
     env:
-      IMAGE: ghcr.io/vthunder/dulybound-record/${{ matrix.image }}
+      IMAGE: ghcr.io/vthunder/dulybound-core/${{ matrix.image }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0

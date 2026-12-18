@@ -1,8 +1,12 @@
-# dulybound-record
+# dulybound-core
 
-The record of Dulybound deals: an append-only log that Dulybound keeps and
-anyone holding a deal can check.
+What every Dulybound participant shares, apart from identity (BrowserID):
+the record of deals, and soon the relay that carries messages between
+identities. The record is an append-only log that Dulybound keeps and anyone
+holding a deal can check.
 
+- [docs/architecture.md](docs/architecture.md): core, services and the SDK.
+- [docs/data.md](docs/data.md): what a deal's data is, and who sees it.
 - [docs/design.md](docs/design.md): what it is, and what is built so far.
 - [docs/entries.md](docs/entries.md): what a deal is made of, and the rules
   the log holds every entry to.

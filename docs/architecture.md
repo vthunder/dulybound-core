@@ -192,7 +192,7 @@ it can discriminate by identity but not by content. What limits the harm:
 
 | Repo | Holds |
 |---|---|
-| `dulybound-record` | Record, gate, relay, `record-core`, `record-client` |
+| `dulybound-core` | Record, gate, relay, `record-core`, `record-client`. Was `dulybound-record` until 2026-12-18; bean ids and the signing labels (`dulybound-record/v1/…`) keep the old name |
 | `dulybound-sdk` | The Rust SDK (new) |
 | `dulybound-services` | Default paymaster and adjudicator, on the SDK (new) |
 | `dulybound-index` | The indexer, on the SDK (new) |

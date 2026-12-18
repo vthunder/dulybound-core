@@ -4,7 +4,7 @@
   "description": "Read, check and write the Dulybound record: receipts, a deal's lines, signed entries",
   "type": "module",
   "license": "MIT OR Apache-2.0",
-  "repository": "github:vthunder/dulybound-record",
+  "repository": "github:vthunder/dulybound-core",
   "exports": { ".": "./src/record.mjs" },
   "files": ["src"],
   "engines": { "node": ">=24.7" },
