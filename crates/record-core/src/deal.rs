@@ -51,7 +51,7 @@ pub enum Kind {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Entry {
     pub v: u32,
-    /// Absent on a proposal: the deal's id is the proposal's hash.
+    /// Absent on a proposal: the deal's id is the hash of the proposal's body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deal: Option<String>,
     pub kind: Kind,
@@ -100,10 +100,12 @@ impl Entry {
         canonical(&serde_json::to_value(self).expect("an entry is JSON")).into_bytes()
     }
 
-    /// A proposal's hash, which is its deal's id as 32 bytes.
+    /// For a proposal: the hash of its body in canonical JSON, which is its
+    /// deal's id as 32 bytes. The body names the proposer, so the id binds
+    /// who proposed as well as what.
     #[must_use]
     pub fn digest(&self) -> [u8; 32] {
-        Sha256::digest(self.bytes()).into()
+        Sha256::digest(canonical(&self.body).as_bytes()).into()
     }
 
     fn str(&self, path: &str) -> Option<&str> {

@@ -23,6 +23,8 @@ pub struct Stored {
     pub index: Option<u64>,
     pub time_ms: Option<u64>,
     pub signed: Vec<u8>,
+    /// The person the writer acted for.
+    pub person: String,
 }
 
 /// An entry handed to the log whose line the store has not heard of.
@@ -158,10 +160,10 @@ impl Store {
     ///
     /// If the database cannot be read.
     pub fn entries(&self, deal: &str, after: Option<u64>) -> Result<Vec<Stored>> {
-        let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
+        let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed, person FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
         let from = after.map_or(0, |a| a + 1);
         let rows = st.query_map(params![deal, int(from)], |r| {
-            Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)? })
+            Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)?, person: r.get(4)? })
         })?;
         rows.collect()
     }

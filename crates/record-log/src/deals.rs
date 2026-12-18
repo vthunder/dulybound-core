@@ -2,6 +2,7 @@
 //! (docs/entries.md, "Reading and writing").
 //!
 //! - `POST /v1/entries`: a signed entry, and with a proposal the deal's key.
+//! - `GET /v1/time`: the record's clock, which every deadline is read against.
 //! - `GET /v1/deals`: the caller's deals.
 //! - `GET /v1/deals/{id}`: a deal's entries, receipts, key and state.
 //!   `?after=<n>&wait=<secs>` waits for an entry past `n`.
@@ -244,7 +245,7 @@ impl Deals {
             .into_iter()
             .map(|e| {
                 let receipt = e.index.and_then(|i| self.sequencer.read(|l| l.receipt(i)).ok());
-                json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "receipt": receipt })
+                json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "person": e.person, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "receipt": receipt })
             })
             .collect();
         let now = now_ms();
@@ -270,6 +271,7 @@ fn refused(r: &Refusal) -> Response {
 
 pub fn router(deals: Arc<Deals>) -> Router {
     Router::new()
+        .route("/v1/time", get(|| async { Json(json!({ "time_ms": now_ms() })) }))
         .route("/v1/entries", post(write))
         .route("/v1/deals", get(list))
         .route("/v1/deals/{id}", get(read))

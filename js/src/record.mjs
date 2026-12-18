@@ -84,8 +84,8 @@ export function entryBytes(entry) {
   if (entry.deal != null) e.deal = entry.deal;
   return Buffer.from(canonical(e), "utf8");
 }
-/** A deal's id, from its proposal entry. */
-export const dealId = (proposal) => `agr_${b64u(sha256(entryBytes(proposal)))}`;
+/** A deal's id: the hash of its proposal's body in canonical JSON. */
+export const dealId = (proposal) => `agr_${b64u(sha256(Buffer.from(canonical(proposal.body ?? {}), "utf8")))}`;
 /** The hash of content as entries carry it. */
 export const contentHash = (bytes) => `sha256:${sha256(Buffer.from(bytes)).toString("hex")}`;
 

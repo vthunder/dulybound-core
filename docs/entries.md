@@ -78,7 +78,8 @@ that the held place lapses.
 ```
 
 - `deal` is absent on a `proposal`. A deal's id is `agr_` and the base64url
-  SHA-256 of the proposal entry in canonical JSON (RFC 8785), as today.
+  SHA-256 of the proposal's body in canonical JSON (RFC 8785): the same id
+  the same proposal has today.
 - `by` is the identity that signs.
 - An entry carries no time and no number. The log sets both: the time is
   its line's, the number is its place in the deal.
@@ -191,6 +192,7 @@ presentation for the log's address; under a grant, it needs the scope
 - `GET /v1/deals/{id}`: the deal's entries, receipts, key and state, for
   its parties and the services it names. `?after=<n>&wait=<secs>` holds the
   request until there is an entry past `n`: this replaces polling.
+- `GET /v1/time`: the log's clock.
 - `GET /v1/deals`: the caller's deals, and the deals that name the caller
   as paymaster or adjudicator.
 - `PUT`, `GET` and `DELETE /v1/deals/{id}/content/{hash}`: content, at most
