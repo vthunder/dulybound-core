@@ -79,9 +79,9 @@ pub struct Taken {
 
 /// Who may read a deal, as it stands: its parties, the services it names,
 /// and whoever has written to it or been written for.
-fn members<'a>(state: &'a Deal, entry: &'a Entry, who: &'a Who) -> Vec<&'a str> {
+fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a str> {
     let t = &state.terms;
-    vec![&t.proposer, &t.acceptor, &t.paymaster, &state.adjudicator, &entry.by, &who.person]
+    vec![&t.proposer, &t.acceptor, &t.paymaster, &state.adjudicator, &entry.by, person]
 }
 
 impl Deals {
@@ -200,7 +200,7 @@ impl Deals {
             (None, _) => Deal::open(&full, time_ms),
         }
         .map_err(|e| refusal("unavailable", format!("a placed entry no longer fits: {e}")))?;
-        self.store().placed(&id, n, placed.index, time_ms, &state, &members(&state, &entry, &who)).map_err(|e| down(&e))?;
+        self.store().placed(&id, n, placed.index, time_ms, &state, &members(&state, &entry, &who.person)).map_err(|e| down(&e))?;
         self.changed.notify_waiters();
         Ok(Taken { deal: id, n, index: placed.index, time_ms, line: placed.line.to_bytes().to_vec(), receipt: placed.receipt, state })
     }
@@ -240,8 +240,7 @@ impl Deals {
                 _ => Deal::open(&full, line.time_ms),
             }
             .map_err(|e| anyhow::anyhow!("deal {} entry {}: in the log, but does not fit: {e}", p.deal, p.n))?;
-            let who = Who { actor: full.entry.by.clone(), person: p.person.clone(), scopes: Vec::new() };
-            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &who))?;
+            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &p.person))?;
             tracing::info!(deal = p.deal, n = p.n, index, "an entry placed before a stop is now in its deal");
         }
         Ok(())

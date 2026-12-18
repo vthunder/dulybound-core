@@ -1,0 +1,44 @@
+//! The relay, as a service. Settings come from the environment:
+//!
+//! - `RELAY_AUDIENCE`: the relay's address (`https://relay.dulybound.org`),
+//!   which every BrowserID presentation must name. Required.
+//! - `RELAY_DATA`: a directory for the database (default `./data`).
+//! - `RELAY_BIND`: where to listen (default `127.0.0.1:7897`; `PORT` alone
+//!   means `0.0.0.0:$PORT`).
+//! - `RELAY_ACCEPTED_FALLBACKS`: fallback issuers accepted, separated by
+//!   commas (default `browserid.me`).
+//! - `RELAY_DEV=1` with `RELAY_TRUST_ISSUER=domain=key,...`: development
+//!   only; issuers trusted by a pinned key, no revocation checks.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anyhow::Context;
+use dulybound_identity::live::{Settings, Verify};
+use dulybound_relay::{router, Limits, Relay};
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().init();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let list = |k: &str, d: &str| env(k).unwrap_or_else(|| d.into()).split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    let audience = env("RELAY_AUDIENCE").context("RELAY_AUDIENCE is not set")?;
+    let data = PathBuf::from(env("RELAY_DATA").unwrap_or_else(|| "data".into()));
+    std::fs::create_dir_all(&data)?;
+    let bind = env("RELAY_BIND").or_else(|| env("PORT").map(|p| format!("0.0.0.0:{p}"))).unwrap_or_else(|| "127.0.0.1:7897".into());
+    let settings = Settings {
+        audience: audience.clone(),
+        accepted_fallbacks: list("RELAY_ACCEPTED_FALLBACKS", "browserid.me"),
+        trust_issuers: list("RELAY_TRUST_ISSUER", "").iter().filter_map(|s| s.split_once('=').map(|(d, k)| (d.to_owned(), k.to_owned()))).collect(),
+        dev: matches!(env("RELAY_DEV").as_deref(), Some("1" | "true" | "yes")),
+    };
+    if settings.dev {
+        tracing::warn!("RELAY_DEV is on: pinned issuers, no revocation checks");
+    }
+    let relay = Arc::new(Relay::open(&data.join("relay.sqlite"), Verify::new(&settings)?, Limits::default())?);
+    tracing::info!(audience, waiting = relay.waiting()?, "the relay is open");
+    let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
+    tracing::info!("listening on {bind}");
+    axum::serve(listener, router(relay)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    Ok(())
+}

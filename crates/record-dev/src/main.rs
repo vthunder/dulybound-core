@@ -1,4 +1,4 @@
-//! FOR TESTS ONLY. The record on localhost, with an issuer it makes up at
+//! FOR TESTS ONLY. The record and the relay on localhost, with an issuer it makes up at
 //! start and trusts by key, and a route that hands out a presentation for
 //! any identity asked for. Clients in other languages test against the real
 //! rules and the real signature checks this way.
@@ -7,8 +7,9 @@
 //! a temporary directory, and is built into no image.
 //!
 //! ```text
-//! record-dev [port]        # prints {"url": ..., "audience": ..., "log": <verifier key>} when ready
-//! POST /dev/presentation   {"identity": "a@x.test", "person": "p@x.test", "scopes": ["record:write"]}
+//! record-dev [port]        # prints {"url", "audience", "log": <verifier key>, "issuer", "issuer_key", "relay": {"url", "audience"}} when ready
+//! POST /dev/presentation   {"identity": "a@x.test", "person": "p@x.test", "scopes": ["record:write"],
+//!                           "audience": <the record's, unless given>, "secs": <how long it is good for, 300 unless given>}
 //!                          -> {"presentation": ..., "access_seed": <base64url>}
 //! POST /dev/stamped        {"tag", "hash", "time_ms"}: a line as a gate would hand it in
 //! POST /dev/advance        {"ms"}: moves the record's clock forward, so a deadline passes at once
@@ -24,6 +25,7 @@ use axum::{Json, Router};
 use base64::prelude::*;
 use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatcher, Purpose, ScopeEntry, Warrant};
 use browserid_core::{Assertion, KeyPair, StatusRef};
+use dulybound_relay::{Limits, Relay};
 use record_core::keys::key;
 use record_log::deals::Deals;
 use record_log::http::{router, App};
@@ -50,6 +52,8 @@ struct Ask {
     person: Option<String>,
     #[serde(default)]
     scopes: Vec<String>,
+    audience: Option<String>,
+    secs: Option<i64>,
 }
 
 async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json<Value> {
@@ -57,11 +61,12 @@ async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json
     let person = ask.person.unwrap_or_else(|| ask.identity.clone());
     let owner = dev.people.lock().expect("lock").entry(person.clone()).or_insert_with(KeyPair::generate).clone();
     let access = KeyPair::generate();
+    let audience = ask.audience.unwrap_or_else(|| dev.audience.clone());
     let warrant = Warrant::create_v2(
         &person,
         &ask.identity,
         Binding::Holder { matcher: HolderMatcher::new("ag.k1").expect("a holder") },
-        &dev.audience,
+        &audience,
         ask.scopes.into_iter().map(ScopeEntry::Bare).collect(),
         hour,
         &owner,
@@ -72,7 +77,7 @@ async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json
     let presentation = format!(
         "{}~{}~{}~{}",
         AccessCert::create(ISSUER, &ask.identity, Holder::new("ag.k1").expect("a holder"), &access.public_key(), hour, &dev.issuer, None).expect("an access cert").encoded(),
-        Assertion::create(&dev.audience, chrono::Duration::minutes(5), &access).expect("an assertion").encoded(),
+        Assertion::create(&audience, chrono::Duration::seconds(ask.secs.unwrap_or(300)), &access).expect("an assertion").encoded(),
         warrant.encoded(),
         config.encoded(),
     );
@@ -116,12 +121,18 @@ async fn main() -> anyhow::Result<()> {
     let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/dev", &[7; 32]).map_err(|e| anyhow::anyhow!("{e}"))?)?;
     let log_vkey = log.verifier_key().to_owned();
     let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses: Vec::new() });
-    let verify = Verify::new(&Settings { audience: url.clone(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true })?;
+    let settings = |audience: &str| Settings { audience: audience.to_owned(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true };
+    let verify = Verify::new(&settings(&url))?;
+    let relay_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let relay_url = format!("http://{}", relay_listener.local_addr()?);
+    let relay = Relay::open(&dir.path().join("relay.sqlite"), dulybound_identity::live::Verify::new(&settings(&relay_url))?, Limits { sent_per_hour: 100_000, ..Limits::default() })?;
+    tokio::spawn(async move { axum::serve(relay_listener, dulybound_relay::router(Arc::new(relay))).await });
+    let issuer_key = issuer.public_key().to_typed();
     let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));
     let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: String::new() };
     let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer });
     let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).with_state(dev));
-    println!("{}", json!({ "url": url, "audience": url, "log": log_vkey }));
+    println!("{}", json!({ "url": url, "audience": url, "log": log_vkey, "issuer": ISSUER, "issuer_key": issuer_key, "relay": { "url": relay_url, "audience": relay_url } }));
     axum::serve(listener, routes).await?;
     Ok(())
 }

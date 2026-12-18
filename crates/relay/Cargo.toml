@@ -1,0 +1,27 @@
+[package]
+name = "dulybound-relay"
+description = "The Dulybound relay: carries sealed messages between identities, and the statements they leave for anyone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+dulybound-identity.workspace = true
+relay-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+browserid-core.workspace = true
+chrono.workspace = true
+relay-client.workspace = true
+reqwest.workspace = true
+tempfile.workspace = true

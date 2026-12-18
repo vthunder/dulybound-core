@@ -161,10 +161,9 @@ through it: it goes to the deal's store.
 No step of a deal needs the relay. It carries cards, terms before a deal,
 and whatever parties want to say to each other.
 
-**Sealing.** A message is sealed to the reader's key (ML-KEM-768, as in
-browserid-pay's `seal`, re-specified here). Where the reader's key is found
-is open question 4. If that is not settled in time, the first version sends
-messages signed but not sealed.
+**Sealing.** A message is sealed to the reader's key (ML-KEM-768), which the
+reader leaves at the relay as a signed statement (open question 4). The
+format is in [relay.md](relay.md).
 
 **Censorship.** The relay can refuse or drop messages. It cannot read them, so
 it can discriminate by identity but not by content. What limits the harm:

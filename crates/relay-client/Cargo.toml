@@ -1,0 +1,15 @@
+[package]
+name = "relay-client"
+description = "Send and read messages through the Dulybound relay, checking what comes back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+dulybound-identity.workspace = true
+relay-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

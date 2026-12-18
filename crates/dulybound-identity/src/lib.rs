@@ -12,6 +12,8 @@
 //! has changed keys, what it signed before no longer checks (the record's
 //! evidence lines are meant for that).
 
+pub mod live;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -152,4 +154,13 @@ pub fn mark(presentation: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let assertion = presentation.split('~').nth(1).unwrap_or_default();
     Sha256::digest(assertion.rsplit_once('.').map_or(assertion, |(signed, _)| signed).as_bytes()).into()
+}
+
+/// When a presentation's assertion was made, by its own word.
+#[must_use]
+pub fn made_at_ms(presentation: &str) -> Option<u64> {
+    use base64::prelude::*;
+    let claims = presentation.split('~').nth(1)?.split('.').nth(1)?;
+    let claims: serde_json::Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+    Some(claims.get("iat")?.as_u64()? * 1000)
 }

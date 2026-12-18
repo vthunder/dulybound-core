@@ -110,20 +110,13 @@ pub async fn witness(item: &Item, trust: &Trust, audience: &str, issuers: &Issue
     for signed in &public.entry.carries {
         // A carried entry was placed earlier, at a time its own line has and
         // an outsider cannot find. Its assertion says when it was signed.
-        let at = signed_at_ms(signed).ok_or_else(|| Error::Unchecked("a carried entry does not say when it was signed".into()))?;
+        let at = dulybound_identity::made_at_ms(&signed.presentation).ok_or_else(|| Error::Unchecked("a carried entry does not say when it was signed".into()))?;
         if at > item.time_ms + 300_000 {
             return Err(Error::Unchecked("a carried entry was signed after the one that carries it".into()));
         }
         carried.push(signer(signed, audience, at, issuers).await?);
     }
     Ok(Witnessed { public, signer: who, carried })
-}
-
-/// When a signed entry's assertion was made.
-fn signed_at_ms(signed: &Signed) -> Option<u64> {
-    let claims = signed.presentation.split('~').nth(1)?.split('.').nth(1)?;
-    let claims: Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-    Some(claims.get("iat")?.as_u64()? * 1000)
 }
 
 /// What the record answers when it takes an entry.
