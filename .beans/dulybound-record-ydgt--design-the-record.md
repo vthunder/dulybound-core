@@ -1,0 +1,15 @@
+---
+# dulybound-record-ydgt
+title: Design the record
+status: in-progress
+type: epic
+created_at: 2026-12-18T10:21:27Z
+updated_at: 2026-12-18T10:21:27Z
+---
+
+Clean-slate design for the Dulybound record (docs/design.md), replacing SBO and Avail for Dulybound. Decided by Dan 2026-12-18: transparency log reusing MTC machinery, post-quantum from the start; log holds only hashes; outside paymasters and adjudicators first-class; Dulybound trusted for order; forum not in the record; one demo witness for now.
+
+- [x] Draft 1 of the design
+- [ ] Dan reviews; settle the open questions in the design
+- [ ] Entry spec (kinds, fields, the deal's state machine)
+- [ ] Wire formats pinned against C2SP and MTC versions
