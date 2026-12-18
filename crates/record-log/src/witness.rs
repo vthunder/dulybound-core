@@ -1,0 +1,78 @@
+//! Asking a countersigner to sign a state (C2SP tlog-witness, `add-checkpoint`).
+//!
+//! The log sends the state it signed with a proof that it extends the last
+//! state that countersigner signed; the countersigner answers with its
+//! signature, or with the size it last signed when the log had it wrong.
+
+use record_core::keys::{verifier, Verifier};
+use record_core::Hash;
+use signed_note::{Note, NoteSignature, NoteVerifier};
+use tlog_witness::{parse_add_checkpoint_response, serialize_add_checkpoint_request};
+
+/// A countersigner the log asks: where, and the key its signatures must
+/// verify under.
+#[derive(Clone)]
+pub struct Witness {
+    /// The submission prefix; `add-checkpoint` is appended.
+    pub url: String,
+    pub verifier: Verifier,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WitnessError {
+    #[error("the witness last signed size {0}, not the size sent")]
+    Behind(u64),
+    #[error("the witness refused: {0} {1}")]
+    Refused(u16, String),
+    #[error("no answer from the witness: {0}")]
+    Unreachable(String),
+    #[error("the witness's answer is not valid: {0}")]
+    Invalid(String),
+}
+
+impl Witness {
+    /// # Errors
+    ///
+    /// If `vkey` is not an ML-DSA-44 verifier key.
+    pub fn new(url: &str, vkey: &str) -> Result<Self, signed_note::NoteError> {
+        Ok(Self { url: url.trim_end_matches('/').to_owned(), verifier: verifier(vkey)? })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.verifier.name().as_str()
+    }
+
+    /// Asks for this countersigner's signature on `note`, the state the log
+    /// signed, given the proof that it extends the state of `old_size`.
+    /// The signature returned has been checked.
+    ///
+    /// # Errors
+    ///
+    /// [`WitnessError::Behind`] carries the size the witness last signed: ask
+    /// again with the proof from there.
+    pub async fn countersign(&self, http: &reqwest::Client, old_size: u64, proof: &[Hash], note: &[u8]) -> Result<NoteSignature, WitnessError> {
+        let parsed = Note::from_bytes(note).map_err(|e| WitnessError::Invalid(e.to_string()))?;
+        let body = serialize_add_checkpoint_request(old_size, proof, &parsed).map_err(|e| WitnessError::Invalid(e.to_string()))?;
+        let res = http
+            .post(format!("{}/add-checkpoint", self.url))
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| WitnessError::Unreachable(e.to_string()))?;
+        let status = res.status().as_u16();
+        let text = res.bytes().await.map_err(|e| WitnessError::Unreachable(e.to_string()))?;
+        match status {
+            200 => {}
+            409 => {
+                let size = std::str::from_utf8(&text).ok().and_then(|s| s.trim().parse().ok());
+                return size.map_or_else(|| Err(WitnessError::Invalid("a 409 without a size".into())), |s| Err(WitnessError::Behind(s)));
+            }
+            _ => return Err(WitnessError::Refused(status, String::from_utf8_lossy(&text).trim().to_owned())),
+        }
+        let sigs = parse_add_checkpoint_response(&text).map_err(|e| WitnessError::Invalid(e.to_string()))?;
+        sigs.into_iter()
+            .find(|s| s.id() == self.verifier.key_id() && s.name() == self.verifier.name() && self.verifier.verify(parsed.text(), s.signature()))
+            .ok_or_else(|| WitnessError::Invalid("no valid signature under the witness's key".into()))
+    }
+}

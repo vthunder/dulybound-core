@@ -308,8 +308,9 @@ only test deals, so the record starts with empty databases.
     a commit. They use the same `ml-dsa` crate as browserid-core.
   - The witness is **litewitness** v0.11.0 (Go, BSD-3-Clause), as it comes:
     SQLite, ML-DSA-44 keys through its own key agent, logs registered with
-    `witnessctl`. Whether it serves `sign-subtree` is not known; we do not
-    need it.
+    `witnessctl`. Tried 2026-12-18: it registers a log whose own key is
+    ML-DSA-44 and countersigns our states with ML-DSA-44, so no classical
+    signature is needed anywhere (`crates/record-log/tests/litewitness.rs`).
   - No ready-made mirror to run: Cloudflare's is bound to Workers, and
     torchwood has none. The gate is ours, on the `azul` crates.
 - **SQLite** for the log's working state (one writer by design) and the
@@ -330,13 +331,7 @@ only test deals, so the record starts with empty databases.
    tlog-tiles, tlog-witness, tlog-mirror and tlog-cosignature exactly, copy
    MTC's proof layout for receipts, and pin the versions. The stamp is
    ours: no spec defines one.
-4. **The log's own signature.** Stock witnesses check the log's signature
-   on each state before countersigning, and the usual key type for that is
-   Ed25519. Whether litewitness takes an ML-DSA-44 log key is not known. If
-   not, the log signs each state twice (Ed25519 for the witness to take it
-   in, ML-DSA-44 for verifiers), and verifiers count only the ML-DSA-44
-   signatures. The first spike must answer this.
-5. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
+4. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
    decides who gets in; the rule should be written down.
 
 ## Decided
