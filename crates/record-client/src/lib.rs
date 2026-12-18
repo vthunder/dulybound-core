@@ -63,6 +63,8 @@ pub struct Placed {
 #[derive(Debug, Clone, Deserialize)]
 struct RawEntry {
     n: u64,
+    #[serde(default)]
+    person: String,
     index: u64,
     signed: Signed,
     receipt: Option<Receipt>,
@@ -81,6 +83,8 @@ struct RawView {
 #[derive(Debug, Clone)]
 pub struct Read {
     pub n: u64,
+    /// The person the writer acted for.
+    pub person: String,
     pub index: u64,
     pub time_ms: u64,
     pub entry: Entry,
@@ -148,6 +152,19 @@ impl Client {
         serde_json::from_value(body).map_err(|e| Error::Unchecked(e.to_string()))
     }
 
+    /// The record's clock, in milliseconds: what every deadline is read against.
+    ///
+    /// # Errors
+    ///
+    /// If the record does not answer.
+    pub async fn now_ms(&self) -> Result<u64> {
+        #[derive(Deserialize)]
+        struct Time {
+            time_ms: u64,
+        }
+        Ok(Self::answer::<Time>(self.http.get(format!("{}/v1/time", self.url)).send().await).await?.time_ms)
+    }
+
     fn auth(presentation: &str) -> String {
         format!("BrowserID {presentation}")
     }
@@ -208,7 +225,7 @@ impl Client {
                 }
                 time_ms = checked.line.time_ms;
             }
-            entries.push(Read { n, index: e.index, time_ms, entry, signed: e.signed });
+            entries.push(Read { n, person: e.person, index: e.index, time_ms, entry, signed: e.signed });
         }
         Ok(View { id: raw.id, key, time_ms: raw.time_ms, deal: raw.deal, entries })
     }
