@@ -1,0 +1,442 @@
+//! The log itself: lines in order, the tree over them, and its signed states.
+//!
+//! Lines and the tree's hashes are kept in SQLite; the public form of the log
+//! (C2SP tlog-tiles: hash tiles, entry bundles, and the latest signed state
+//! as `checkpoint`) is written as files under one directory, to be served as
+//! they are.
+//!
+//! A state goes through three steps, so that nothing is published that the
+//! countersigners have not signed:
+//!
+//! 1. [`Log::append`] gives lines their places.
+//! 2. [`Log::sign_state`] writes the tiles for them and signs the new state
+//!    with the log's key.
+//! 3. [`Log::publish`] takes the countersignatures and makes that state the
+//!    one readers see. Receipts are given against published states only.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use base64::prelude::*;
+use record_core::keys::Key;
+use record_core::{Hash, Line, Receipt, LINE_LEN};
+use rusqlite::{params, Connection, OptionalExtension};
+use signed_note::{Note, NoteSignature};
+use tlog_checkpoint::TreeWithTimestamp;
+use tlog_core::{consistency_proof, inclusion_proof, stored_hash_index, stored_hashes, HashReader, TlogError};
+use tlog_tiles::{PathElem, TlogTile};
+
+#[derive(Debug, thiserror::Error)]
+pub enum LogError {
+    #[error("database: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("files: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("tree: {0}")]
+    Tree(#[from] TlogError),
+    #[error("signing: {0}")]
+    Sign(String),
+    #[error("{0}")]
+    State(&'static str),
+}
+
+pub type Result<T> = std::result::Result<T, LogError>;
+
+/// A state the log has signed, and maybe others have countersigned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct State {
+    pub size: u64,
+    pub time_ms: u64,
+    /// The checkpoint note with every signature so far.
+    pub note: Vec<u8>,
+}
+
+pub struct Log {
+    db: Connection,
+    dir: PathBuf,
+    key: Key,
+    origin: String,
+}
+
+/// The tree's hashes, read from the database.
+struct Hashes<'a>(&'a Connection);
+
+impl HashReader for Hashes<'_> {
+    fn read_hashes(&self, indexes: &[u64]) -> std::result::Result<Vec<Hash>, TlogError> {
+        let mut st = self
+            .0
+            .prepare_cached("SELECT hash FROM hashes WHERE idx = ?1")
+            .map_err(|e| TlogError::ConditionNotMet(e.to_string()))?;
+        indexes
+            .iter()
+            .map(|i| {
+                let b: Vec<u8> = st
+                    .query_row(params![i64::try_from(*i).map_err(|_| TlogError::ConditionNotMet("index too large".into()))?], |r| r.get::<_, Vec<u8>>(0))
+                    .map_err(|e| TlogError::ConditionNotMet(format!("hash {i}: {e}")))?;
+                Ok(Hash(b.try_into().map_err(|_| TlogError::ConditionNotMet(format!("hash {i} is not 32 bytes")))?))
+            })
+            .collect()
+    }
+}
+
+fn int(n: u64) -> i64 {
+    i64::try_from(n).expect("the log is smaller than 2^63 lines")
+}
+
+impl Log {
+    /// Opens the log kept in the database at `db` with its public files under
+    /// `dir`, making both if they are not there. The key's name is the log's
+    /// origin.
+    ///
+    /// # Errors
+    ///
+    /// If the database or the directory cannot be used.
+    pub fn open(db: &Path, dir: &Path, key: Key) -> Result<Self> {
+        let db = Connection::open(db)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS lines (idx INTEGER PRIMARY KEY, line BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS hashes (idx INTEGER PRIMARY KEY, hash BLOB NOT NULL);
+             CREATE TABLE IF NOT EXISTS states (
+               size INTEGER PRIMARY KEY,
+               time_ms INTEGER NOT NULL,
+               note BLOB NOT NULL,
+               published INTEGER NOT NULL DEFAULT 0
+             );",
+        )?;
+        fs::create_dir_all(dir)?;
+        let origin = {
+            use tlog_checkpoint::CheckpointSigner;
+            key.signer.name().as_str().to_owned()
+        };
+        Ok(Self { db, dir: dir.to_owned(), key, origin })
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// The log's own verifier key, as text.
+    #[must_use]
+    pub fn verifier_key(&self) -> &str {
+        &self.key.verifier_key
+    }
+
+    /// How many lines have a place.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn size(&self) -> Result<u64> {
+        let n: i64 = self.db.query_row("SELECT COUNT(*) FROM lines", [], |r| r.get(0))?;
+        Ok(n as u64)
+    }
+
+    /// Gives `lines` the next places in the log, in order, and returns the
+    /// first of them. All or none.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails; then no line was added.
+    pub fn append(&mut self, lines: &[Line]) -> Result<u64> {
+        let first = self.size()?;
+        let tx = self.db.transaction()?;
+        for (i, line) in lines.iter().enumerate() {
+            let n = first + i as u64;
+            let bytes = line.to_bytes();
+            let hashes = stored_hashes(n, &bytes, &Hashes(&tx))?;
+            tx.execute("INSERT INTO lines (idx, line) VALUES (?1, ?2)", params![int(n), bytes.as_slice()])?;
+            let at = stored_hash_index(0, n);
+            for (j, h) in hashes.iter().enumerate() {
+                tx.execute("INSERT INTO hashes (idx, hash) VALUES (?1, ?2)", params![int(at + j as u64), h.0.as_slice()])?;
+            }
+        }
+        tx.commit()?;
+        Ok(first)
+    }
+
+    /// The line at `index`.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn line(&self, index: u64) -> Result<Option<Line>> {
+        let b: Option<Vec<u8>> = self.db.query_row("SELECT line FROM lines WHERE idx = ?1", params![int(index)], |r| r.get(0)).optional()?;
+        Ok(b.and_then(|b| Line::from_bytes(&b)))
+    }
+
+    /// The last state that was signed, published or not.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn last_signed(&self) -> Result<Option<State>> {
+        self.state("SELECT size, time_ms, note FROM states ORDER BY size DESC LIMIT 1")
+    }
+
+    /// The state readers see: the last one published.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn published(&self) -> Result<Option<State>> {
+        self.state("SELECT size, time_ms, note FROM states WHERE published = 1 ORDER BY size DESC LIMIT 1")
+    }
+
+    fn state(&self, sql: &str) -> Result<Option<State>> {
+        Ok(self
+            .db
+            .query_row(sql, [], |r| Ok(State { size: r.get::<_, i64>(0)? as u64, time_ms: r.get::<_, i64>(1)? as u64, note: r.get(2)? }))
+            .optional()?)
+    }
+
+    /// Signs the log as it stands, at `time_ms`: writes the tiles that the
+    /// lines since the last signed state need, and signs the new state with
+    /// the log's key. Returns the last signed state unchanged if no line was
+    /// added since.
+    ///
+    /// # Errors
+    ///
+    /// If the database, the files or the signing fail.
+    pub fn sign_state(&mut self, time_ms: u64) -> Result<State> {
+        let size = self.size()?;
+        let last = self.last_signed()?;
+        if let Some(last) = &last {
+            if last.size == size {
+                return Ok(last.clone());
+            }
+        }
+        self.write_tiles(last.map_or(0, |s| s.size), size)?;
+        let tree = TreeWithTimestamp::from_hash_reader(size, &Hashes(&self.db), time_ms)?;
+        let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
+        self.db.execute("INSERT INTO states (size, time_ms, note) VALUES (?1, ?2, ?3)", params![int(size), int(time_ms), note])?;
+        Ok(State { size, time_ms, note })
+    }
+
+    /// The tiles and entry bundles for the lines from `old` to `new`.
+    fn write_tiles(&self, old: u64, new: u64) -> Result<()> {
+        for tile in TlogTile::new_tiles(old, new) {
+            let data = tile.read_data(&Hashes(&self.db))?;
+            self.write_file(&tile.path(), &data)?;
+            if tile.level() == 0 {
+                let first = tile.level_index() << TlogTile::HEIGHT;
+                let mut bundle = Vec::with_capacity(tile.width() as usize * (LINE_LEN + 2));
+                let mut st = self.db.prepare_cached("SELECT line FROM lines WHERE idx >= ?1 AND idx < ?2 ORDER BY idx")?;
+                let rows = st.query_map(params![int(first), int(first + u64::from(tile.width()))], |r| r.get::<_, Vec<u8>>(0))?;
+                for line in rows {
+                    let line = line?;
+                    bundle.extend_from_slice(&(line.len() as u16).to_be_bytes());
+                    bundle.extend_from_slice(&line);
+                }
+                self.write_file(&tile.with_data_path(PathElem::Entries).path(), &bundle)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes a public file whole or not at all.
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
+        let to = self.dir.join(path);
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = to.with_extension("tmp");
+        fs::write(&tmp, data)?;
+        fs::rename(&tmp, &to)?;
+        Ok(())
+    }
+
+    /// The proof that the state of size `new` extends the state of size
+    /// `old`, as a countersigner asks for it.
+    ///
+    /// # Errors
+    ///
+    /// If the sizes are not states of this log, or the database fails.
+    pub fn consistency(&self, old: u64, new: u64) -> Result<Vec<Hash>> {
+        if old == 0 || old == new {
+            return Ok(Vec::new());
+        }
+        Ok(consistency_proof(new, old, &Hashes(&self.db))?)
+    }
+
+    /// Makes the signed state of `size`, with the countersignatures given,
+    /// the one readers see.
+    ///
+    /// # Errors
+    ///
+    /// If there is no such signed state, or it is older than the one already
+    /// published.
+    pub fn publish(&mut self, size: u64, countersignatures: &[NoteSignature]) -> Result<State> {
+        let (time_ms, note): (i64, Vec<u8>) = self
+            .db
+            .query_row("SELECT time_ms, note FROM states WHERE size = ?1", params![int(size)], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?
+            .ok_or(LogError::State("no signed state of that size"))?;
+        if self.published()?.is_some_and(|p| p.size > size) {
+            return Err(LogError::State("a later state is already published"));
+        }
+        let signed = Note::from_bytes(&note).map_err(|e| LogError::Sign(e.to_string()))?;
+        let mut sigs = signed.signatures().to_vec();
+        for c in countersignatures {
+            if !sigs.iter().any(|s| s.id() == c.id() && s.name() == c.name()) {
+                sigs.push(c.clone());
+            }
+        }
+        let note = Note::new(signed.text(), &sigs).map_err(|e| LogError::Sign(e.to_string()))?.to_bytes();
+        self.db.execute("UPDATE states SET note = ?2, published = 1 WHERE size = ?1", params![int(size), note])?;
+        self.write_file("checkpoint", &note)?;
+        Ok(State { size, time_ms: time_ms as u64, note })
+    }
+
+    /// A receipt for the line at `index`, against the published state.
+    ///
+    /// # Errors
+    ///
+    /// If no published state includes the line yet.
+    pub fn receipt(&self, index: u64) -> Result<Receipt> {
+        let state = self.published()?.filter(|s| index < s.size).ok_or(LogError::State("no published state includes that line yet"))?;
+        let line = self.line(index)?.ok_or(LogError::State("no such line"))?;
+        let proof = inclusion_proof(state.size, index, &Hashes(&self.db))?;
+        Ok(Receipt {
+            index,
+            line: BASE64_STANDARD.encode(line.to_bytes()),
+            proof: proof.iter().map(|h| BASE64_STANDARD.encode(h.0)).collect(),
+            checkpoint: String::from_utf8(state.note).map_err(|_| LogError::State("the published state is not text"))?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use record_core::keys::key;
+    use record_core::{Kind, ReceiptError, Trust};
+    use tlog_checkpoint::{CheckpointSigner, CheckpointText};
+    use tlog_core::{record_hash, verify_consistency_proof};
+
+    fn line(n: u64) -> Line {
+        let mut tag = [0u8; 32];
+        tag[..8].copy_from_slice(&n.to_be_bytes());
+        Line { kind: Kind::Entry, time_ms: 1_797_541_860_000 + n, tag, hash: [n as u8; 32] }
+    }
+
+    fn open(dir: &Path) -> Log {
+        Log::open(&dir.join("log.sqlite"), &dir.join("public"), key("record.test/log", &[1; 32]).unwrap()).unwrap()
+    }
+
+    /// The other signer's signature on a state, as a witness would return it.
+    fn countersign(k: &Key, state: &State) -> NoteSignature {
+        let note = Note::from_bytes(&state.note).unwrap();
+        let text = CheckpointText::from_bytes(note.text()).unwrap();
+        k.signer.sign(state.time_ms + 5, &text).unwrap()
+    }
+
+    #[test]
+    fn a_line_has_a_receipt_once_its_state_is_published_and_anyone_can_check_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        let witness = key("witness.test/w", &[2; 32]).unwrap();
+        let trust = Trust::new(log.verifier_key(), &[&witness.verifier_key]).unwrap();
+
+        assert_eq!(log.append(&(0..3).map(line).collect::<Vec<_>>()).unwrap(), 0);
+        let state = log.sign_state(1_797_541_861_000).unwrap();
+        assert_eq!(state.size, 3);
+        // Signed but not published: no receipt yet.
+        assert!(matches!(log.receipt(1), Err(LogError::State(_))));
+
+        log.publish(3, &[countersign(&witness, &state)]).unwrap();
+        let r = log.receipt(1).unwrap();
+        let v = trust.verify(&r).unwrap();
+        assert_eq!((v.index, v.line, v.state_size), (1, line(1), 3));
+        assert_eq!(v.signed_at.len(), 2, "the log and the witness");
+        assert_eq!(fs::read(dir.path().join("public/checkpoint")).unwrap(), log.published().unwrap().unwrap().note);
+
+        // The same receipt as JSON, changed by one byte of the line, fails.
+        let mut bad = r.clone();
+        bad.line = BASE64_STANDARD.encode(line(2).to_bytes());
+        assert!(matches!(trust.verify(&bad), Err(ReceiptError::Proof(_))));
+        bad = r.clone();
+        bad.index = 2;
+        assert!(matches!(trust.verify(&bad), Err(ReceiptError::Proof(_))));
+    }
+
+    #[test]
+    fn a_receipt_without_a_required_countersignature_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        let (witness, gate) = (key("witness.test/w", &[2; 32]).unwrap(), key("gate.test/g", &[3; 32]).unwrap());
+        log.append(&[line(0)]).unwrap();
+        let state = log.sign_state(1_797_541_861_000).unwrap();
+        log.publish(1, &[countersign(&witness, &state)]).unwrap();
+        let r = log.receipt(0).unwrap();
+
+        assert!(Trust::new(log.verifier_key(), &[&witness.verifier_key]).unwrap().verify(&r).is_ok());
+        let both = Trust::new(log.verifier_key(), &[&witness.verifier_key, &gate.verifier_key]).unwrap();
+        assert!(matches!(both.verify(&r), Err(ReceiptError::Unsigned(who)) if who == "gate.test/g"));
+        // Another log's key does not accept it either.
+        let other = key("record.test/log", &[9; 32]).unwrap();
+        assert!(Trust::new(&other.verifier_key, &[]).unwrap().verify(&r).is_err());
+    }
+
+    #[test]
+    fn each_state_extends_the_last_and_the_tiles_hold_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        let trust = Trust::new(log.verifier_key(), &[]).unwrap();
+        let mut last: Option<(u64, Hash)> = None;
+        let mut n = 0;
+        // Past one full tile (256 lines) and into the next.
+        for batch in [1u64, 2, 250, 3, 300, 44] {
+            log.append(&(n..n + batch).map(line).collect::<Vec<_>>()).unwrap();
+            n += batch;
+            let state = log.sign_state(1_797_541_861_000 + n).unwrap();
+            let (text, _) = trust.open_state(&state.note).unwrap();
+            assert_eq!(text.size(), n);
+            if let Some((old, old_hash)) = last {
+                verify_consistency_proof(&log.consistency(old, n).unwrap(), n, *text.hash(), old, old_hash).unwrap();
+            }
+            last = Some((n, *text.hash()));
+            log.publish(n, &[]).unwrap();
+            for i in [0, n / 2, n - 1] {
+                trust.verify(&log.receipt(i).unwrap()).unwrap();
+            }
+        }
+        assert_eq!(n, 600);
+
+        // The first full tile is the leaf hashes of lines 0..256; its bundle is those lines.
+        let tile = fs::read(dir.path().join("public/tile/0/000")).unwrap();
+        assert_eq!(tile.len(), 256 * 32);
+        assert_eq!(&tile[32 * 5..32 * 6], &record_hash(&line(5).to_bytes()).0);
+        let bundle = fs::read(dir.path().join("public/tile/entries/000")).unwrap();
+        assert_eq!(bundle.len(), 256 * (2 + LINE_LEN));
+        assert_eq!(&bundle[..2], &(LINE_LEN as u16).to_be_bytes());
+        assert_eq!(Line::from_bytes(&bundle[2..2 + LINE_LEN]), Some(line(0)));
+        // The second level-0 tile is partial: 600 - 512 = 88 lines in the third.
+        assert!(dir.path().join("public/tile/0/002.p/88").exists());
+        assert!(dir.path().join("public/tile/1/000.p/2").exists());
+    }
+
+    #[test]
+    fn the_log_reopens_where_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let trust;
+        {
+            let mut log = open(dir.path());
+            trust = Trust::new(log.verifier_key(), &[]).unwrap();
+            log.append(&(0..5).map(line).collect::<Vec<_>>()).unwrap();
+            log.sign_state(1_797_541_861_000).unwrap();
+            log.publish(5, &[]).unwrap();
+            log.append(&[line(5)]).unwrap();
+        }
+        let mut log = open(dir.path());
+        assert_eq!(log.size().unwrap(), 6);
+        assert_eq!(log.published().unwrap().unwrap().size, 5);
+        trust.verify(&log.receipt(4).unwrap()).unwrap();
+        // Nothing new: the same state, not a second signature.
+        let again = log.sign_state(1_797_541_862_000).unwrap();
+        assert_eq!(again.size, 6);
+        assert_eq!(log.sign_state(1_797_541_863_000).unwrap(), again);
+    }
+}

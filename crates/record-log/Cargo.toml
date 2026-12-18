@@ -1,0 +1,23 @@
+[package]
+name = "record-log"
+description = "The Dulybound record's log: takes lines, orders them, signs each state, publishes the tree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+record-core.workspace = true
+anyhow.workspace = true
+base64.workspace = true
+rand.workspace = true
+rusqlite.workspace = true
+signed_note.workspace = true
+thiserror.workspace = true
+tlog_checkpoint.workspace = true
+tlog_core.workspace = true
+tlog_tiles.workspace = true
+tlog_witness.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

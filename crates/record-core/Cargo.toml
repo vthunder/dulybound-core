@@ -1,0 +1,23 @@
+[package]
+name = "record-core"
+description = "The Dulybound record's formats: log lines, tags, keys and receipts, and how to check them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+hmac.workspace = true
+ml-dsa.workspace = true
+serde.workspace = true
+sha2.workspace = true
+signed_note.workspace = true
+thiserror.workspace = true
+tlog_checkpoint.workspace = true
+tlog_core.workspace = true
+tlog_cosignature.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+rand.workspace = true
