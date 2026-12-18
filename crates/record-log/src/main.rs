@@ -1,0 +1,82 @@
+//! The record's log, as a service. Settings come from the environment:
+//!
+//! - `RECORD_ORIGIN`: the log's name, URL-like with no scheme
+//!   (`record.dulybound.org/log`). Required.
+//! - `RECORD_DATA`: a directory for the database, the key and the public
+//!   files (default `./data`).
+//! - `RECORD_BIND`: where to listen (default `127.0.0.1:7896`; `PORT` alone
+//!   means `0.0.0.0:$PORT`).
+//! - `RECORD_WITNESSES`: the countersigners every state needs, one per line
+//!   or separated by `;`: `<submission url> <verifier key>`.
+//! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
+//!   (default 250).
+//! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
+//!
+//! The log's key is 32 random bytes kept in `<data>/log.key`, made on first
+//! start. Whoever has it can sign states as this log.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{bail, Context};
+use rand::RngExt;
+use record_core::keys::key;
+use record_log::http::{router, App};
+use record_log::log::Log;
+use record_log::sequencer::{Options, Sequencer};
+use record_log::witness::Witness;
+
+fn seed(path: &Path) -> anyhow::Result<[u8; 32]> {
+    if let Ok(hex) = std::fs::read_to_string(path) {
+        return hex::decode(hex.trim()).ok().and_then(|b| b.try_into().ok()).with_context(|| format!("{} is not 32 bytes of hex", path.display()));
+    }
+    let seed: [u8; 32] = rand::rng().random();
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
+        f.write_all(hex::encode(seed).as_bytes())?;
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, hex::encode(seed))?;
+    Ok(seed)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt().init();
+    let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+    let origin = env("RECORD_ORIGIN").context("RECORD_ORIGIN is not set")?;
+    let data = PathBuf::from(env("RECORD_DATA").unwrap_or_else(|| "data".into()));
+    std::fs::create_dir_all(&data)?;
+    let bind = env("RECORD_BIND").or_else(|| env("PORT").map(|p| format!("0.0.0.0:{p}"))).unwrap_or_else(|| "127.0.0.1:7896".into());
+
+    let mut witnesses = Vec::new();
+    for w in env("RECORD_WITNESSES").unwrap_or_default().split([';', '\n']).map(str::trim).filter(|w| !w.is_empty()) {
+        let Some((url, vkey)) = w.split_once(char::is_whitespace) else { bail!("RECORD_WITNESSES: each is \"<url> <verifier key>\"") };
+        witnesses.push(Witness::new(url, vkey.trim()).map_err(|e| anyhow::anyhow!("RECORD_WITNESSES: {url}: {e}"))?);
+    }
+    let countersigners: Vec<String> = env("RECORD_WITNESSES")
+        .unwrap_or_default()
+        .split([';', '\n'])
+        .filter_map(|w| w.trim().split_once(char::is_whitespace).map(|(_, k)| k.trim().to_owned()))
+        .collect();
+
+    let key = key(&origin, &seed(&data.join("log.key"))?).map_err(|e| anyhow::anyhow!("RECORD_ORIGIN: {e}"))?;
+    let public = data.join("public");
+    let log = Log::open(&data.join("log.sqlite"), &public, key)?;
+    tracing::info!(origin, size = log.size()?, witnesses = witnesses.len(), "the log is open");
+    tracing::info!("verifier key: {}", log.verifier_key());
+    if witnesses.is_empty() {
+        tracing::warn!("no countersigners: states are published on the log's signature alone");
+    }
+
+    let gather = Duration::from_millis(env("RECORD_GATHER_MS").and_then(|v| v.parse().ok()).unwrap_or(250));
+    let sequencer = Sequencer::start(log, Options { gather, witnesses });
+    let app = App { sequencer, countersigners, admin_token: env("RECORD_ADMIN_TOKEN").unwrap_or_default() };
+    let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
+    tracing::info!("listening on {bind}");
+    axum::serve(listener, router(app, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    Ok(())
+}
