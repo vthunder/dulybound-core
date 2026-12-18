@@ -146,21 +146,56 @@ impl Issuers {
 }
 
 /// What identifies a presentation's assertion, however the rest of it is put
-/// together: the hash of what the access key signed. Whoever publishes or
-/// passes on a presentation must stop taking it as proof of who is asking,
-/// and this is what to remember it by.
+/// together: the hash of the access key and of what that key signed. (An
+/// assertion alone does not say whose it is: everyone's, made in one second
+/// for one address, read the same.) Whoever publishes or passes on a
+/// presentation must stop taking it as proof of who is asking, and this is
+/// what to remember it by.
 #[must_use]
 pub fn mark(presentation: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
-    let assertion = presentation.split('~').nth(1).unwrap_or_default();
-    Sha256::digest(assertion.rsplit_once('.').map_or(assertion, |(signed, _)| signed).as_bytes()).into()
+    let mut parts = presentation.split('~');
+    let (cert, assertion) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    // One whose certificate does not parse is refused everywhere; its text
+    // stands in for the key.
+    let key = browserid_core::device::AccessCert::parse(cert).map_or_else(|_| cert.to_owned(), |c| c.claims().access_key.to_typed());
+    let signed = assertion.rsplit_once('.').map_or(assertion, |(signed, _)| signed);
+    Sha256::digest([key.as_bytes(), b"\n", signed.as_bytes()].concat()).into()
+}
+
+/// The claims of a signed token, unchecked.
+fn claims(token: &str) -> Option<serde_json::Value> {
+    use base64::prelude::*;
+    serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?).ok()
 }
 
 /// When a presentation's assertion was made, by its own word.
 #[must_use]
 pub fn made_at_ms(presentation: &str) -> Option<u64> {
-    use base64::prelude::*;
-    let claims = presentation.split('~').nth(1)?.split('.').nth(1)?;
-    let claims: serde_json::Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
-    Some(claims.get("iat")?.as_u64()? * 1000)
+    Some(claims(presentation.split('~').nth(1)?)?.get("iat")?.as_u64()? * 1000)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use browserid_core::device::{AccessCert, Holder};
+    use browserid_core::{Assertion, KeyPair};
+
+    #[test]
+    fn a_mark_is_one_keys_and_stays_whatever_is_put_around_the_assertion() {
+        let (issuer, ada, bob) = (KeyPair::generate(), KeyPair::generate(), KeyPair::generate());
+        let cert = |who: &str, key: &KeyPair| AccessCert::create("idp.test", who, Holder::new("ag.k1").unwrap(), &key.public_key(), chrono::Duration::hours(1), &issuer, None).unwrap().encoded().to_owned();
+        let assert = |key: &KeyPair| Assertion::create("https://x.test", chrono::Duration::minutes(5), key).unwrap().encoded().to_owned();
+        // Both in one second: what they say is then the same.
+        let (a, b) = loop {
+            let (a, b) = (assert(&ada), assert(&bob));
+            if a.rsplit_once('.').unwrap().0 == b.rsplit_once('.').unwrap().0 {
+                break (a, b);
+            }
+        };
+        let adas = format!("{}~{a}~w~c", cert("ada@x.test", &ada));
+        assert_ne!(mark(&adas), mark(&format!("{}~{b}~w~c", cert("bob@x.test", &bob))));
+        assert_eq!(mark(&adas), mark(&format!("{}~{a}~other~grant", cert("ada@x.test", &ada))));
+        assert!(made_at_ms(&adas).is_some());
+    }
 }
