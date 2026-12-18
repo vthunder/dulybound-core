@@ -18,6 +18,11 @@ tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "daba8ea9
 tlog_witness = { git = "https://github.com/cloudflare/azul", rev = "daba8ea94a90cf35993cea6429f5c7dcd2f13064" }
 signed_note = { git = "https://github.com/cloudflare/azul", rev = "daba8ea94a90cf35993cea6429f5c7dcd2f13064" }
 record-core = { path = "crates/record-core" }
+# BrowserID: who signed an entry, and who is asking to read a deal.
+browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
+browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
+browserid-dnssec = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
+chrono = "0.4"
 
 anyhow = "1"
 axum = "0.8"
@@ -25,7 +30,7 @@ base64 = "0.22"
 hmac = "0.13"
 ml-dsa = "0.1.1"
 rand = "0.10"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

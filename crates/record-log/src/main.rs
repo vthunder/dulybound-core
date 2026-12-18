@@ -11,6 +11,13 @@
 //! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
 //!   (default 250).
 //! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
+//! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
+//!   which every BrowserID presentation must name. Unset: the log takes no
+//!   entries and serves no deals.
+//! - `RECORD_ACCEPTED_FALLBACKS`: fallback issuers accepted, separated by
+//!   commas (default `browserid.me`).
+//! - `RECORD_DEV=1` with `RECORD_TRUST_ISSUER=domain=key,...`: development
+//!   only; issuers trusted by a pinned key, no revocation checks.
 //!
 //! The log's key is 32 random bytes kept in `<data>/log.key`, made on first
 //! start. Whoever has it can sign states as this log.
@@ -21,7 +28,10 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use rand::RngExt;
 use record_core::keys::key;
+use record_log::deals::Deals;
 use record_log::http::{router, App};
+use record_log::signed::{Settings, Verify};
+use record_log::store::Store;
 use record_log::log::Log;
 use record_log::sequencer::{Options, Sequencer};
 use record_log::witness::Witness;
@@ -74,9 +84,31 @@ async fn main() -> anyhow::Result<()> {
 
     let gather = Duration::from_millis(env("RECORD_GATHER_MS").and_then(|v| v.parse().ok()).unwrap_or(250));
     let sequencer = Sequencer::start(log, Options { gather, witnesses });
+    let deals = match env("RECORD_AUDIENCE") {
+        Some(audience) => {
+            let list = |k: &str, d: &str| env(k).unwrap_or_else(|| d.into()).split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();
+            let settings = Settings {
+                audience: audience.clone(),
+                accepted_fallbacks: list("RECORD_ACCEPTED_FALLBACKS", "browserid.me"),
+                trust_issuers: list("RECORD_TRUST_ISSUER", "").iter().filter_map(|s| s.split_once('=').map(|(d, k)| (d.to_owned(), k.to_owned()))).collect(),
+                dev: matches!(env("RECORD_DEV").as_deref(), Some("1" | "true" | "yes")),
+            };
+            if settings.dev {
+                tracing::warn!("RECORD_DEV is on: pinned issuers, no revocation checks");
+            }
+            let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?);
+            deals.repair()?;
+            tracing::info!(audience, "taking entries");
+            Some(std::sync::Arc::new(deals))
+        }
+        None => {
+            tracing::warn!("RECORD_AUDIENCE is not set: the log takes no entries");
+            None
+        }
+    };
     let app = App { sequencer, countersigners, admin_token: env("RECORD_ADMIN_TOKEN").unwrap_or_default() };
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
-    axum::serve(listener, router(app, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
     Ok(())
 }

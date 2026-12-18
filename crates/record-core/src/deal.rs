@@ -122,7 +122,7 @@ pub fn deal_digest(id: &str) -> Option<[u8; 32]> {
 }
 
 /// What the proposal fixes for the life of the deal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Terms {
     pub proposer: String,
     pub acceptor: String,
@@ -136,7 +136,7 @@ pub struct Terms {
     pub expires_at: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Accepted {
     Acknowledged,
@@ -144,7 +144,7 @@ pub enum Accepted {
     Ruled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     Payee,
@@ -153,7 +153,7 @@ pub enum Outcome {
 }
 
 /// Where a deal stands, from its entries alone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum Phase {
     Proposed,
@@ -171,7 +171,7 @@ pub enum Phase {
 }
 
 /// A place a gate's stamped line holds in the deal for a dispute.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hold {
     pub time_ms: u64,
     /// The stamped line's hash: the dispute that fills the hold has it.
@@ -179,7 +179,7 @@ pub struct Hold {
     pub filled: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Deal {
     pub terms: Terms,
     /// The adjudicator the deal currently names.

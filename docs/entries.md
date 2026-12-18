@@ -87,10 +87,11 @@ counts from the line's time. After that the held place lapses.
 ```json
 { "entry": "<the entry, canonical JSON, base64url>",
   "presentation": "<access cert~assertion~warrant~config cert, or 7 for a managed agent>",
-  "signature": "<by the access key, over the entry bytes, base64url>" }
+  "signature": "<by the access key, base64url>" }
 ```
 
-The presentation's audience is the log's address. Its grant must carry the
+The signature is over the text `dulybound-record/v1/entry`, a newline, and
+the entry's bytes. The presentation's audience is the log's address. Its grant must carry the
 scope `record:write`. `by` must be the identity that acted (the grantee).
 The person it acts for (the grantor) is kept with the entry: a paymaster
 charges that person.
@@ -175,7 +176,9 @@ An entry at exactly its deadline is in time.
 
 ## Reading and writing
 
-All under `/v1`, with a BrowserID presentation for the log's address.
+All under `/v1`. Reads carry `Authorization: BrowserID <presentation>`, a
+presentation for the log's address; under a grant, it needs the scope
+`record:read` or `record:write`.
 
 - `POST /v1/entries`: a signed entry (and, with a proposal, the deal's key).
   Answers with its number in the deal, its line and its receipt, or a
@@ -185,8 +188,9 @@ All under `/v1`, with a BrowserID presentation for the log's address.
   request until there is an entry past `n`: this replaces polling.
 - `GET /v1/deals`: the caller's deals, and the deals that name the caller
   as paymaster or adjudicator.
-- `PUT` and `GET /v1/deals/{id}/content/{hash}`: content, checked against
-  its hash on the way in.
+- `PUT`, `GET` and `DELETE /v1/deals/{id}/content/{hash}`: content, at most
+  1 MiB, checked against its hash on the way in. Whoever put it there can
+  delete it; the entry that names its hash stays.
 
 ## Open questions
 

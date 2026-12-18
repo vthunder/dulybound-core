@@ -1,0 +1,255 @@
+//! The store: what the log's lines stand for (docs/design.md, "The store").
+//!
+//! For each deal: its key, its signed entries with their places in the log,
+//! its state, who may read it, and its content. None of it is public; all of
+//! it can be checked against the log by whoever holds the deal's key.
+
+use std::path::Path;
+
+use record_core::deal::Deal;
+use rusqlite::{params, Connection, OptionalExtension};
+
+pub type Result<T> = std::result::Result<T, rusqlite::Error>;
+
+pub struct Store {
+    db: Connection,
+}
+
+/// An entry as stored. `index` and `time_ms` are its line's, absent while
+/// the log has not answered.
+#[derive(Debug, Clone)]
+pub struct Stored {
+    pub n: u64,
+    pub index: Option<u64>,
+    pub time_ms: Option<u64>,
+    pub signed: Vec<u8>,
+}
+
+/// An entry handed to the log whose line the store has not heard of.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub deal: String,
+    pub n: u64,
+    pub signed: Vec<u8>,
+    pub person: String,
+    pub key: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
+pub struct Listed {
+    pub deal: String,
+    pub state: Deal,
+    pub updated_ms: u64,
+}
+
+fn int(n: u64) -> i64 {
+    i64::try_from(n).unwrap_or(i64::MAX)
+}
+
+impl Store {
+    /// # Errors
+    ///
+    /// If the database cannot be opened.
+    pub fn open(path: &Path) -> Result<Self> {
+        let db = Connection::open(path)?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.execute_batch(
+            "CREATE TABLE IF NOT EXISTS deals (
+               id TEXT PRIMARY KEY,
+               key BLOB NOT NULL,
+               state TEXT,
+               updated_ms INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS entries (
+               deal TEXT NOT NULL,
+               n INTEGER NOT NULL,
+               idx INTEGER,
+               time_ms INTEGER,
+               signed BLOB NOT NULL,
+               person TEXT NOT NULL,
+               PRIMARY KEY (deal, n)
+             );
+             CREATE TABLE IF NOT EXISTS members (
+               deal TEXT NOT NULL,
+               who TEXT NOT NULL,
+               PRIMARY KEY (deal, who)
+             );
+             CREATE INDEX IF NOT EXISTS members_who ON members (who);
+             CREATE TABLE IF NOT EXISTS content (
+               deal TEXT NOT NULL,
+               hash TEXT NOT NULL,
+               bytes BLOB NOT NULL,
+               by TEXT NOT NULL,
+               PRIMARY KEY (deal, hash)
+             );",
+        )?;
+        Ok(Self { db })
+    }
+
+    /// A deal's key and state. A deal whose proposal has no place yet has a
+    /// key and no state.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn deal(&self, id: &str) -> Result<Option<([u8; 32], Option<Deal>)>> {
+        let row: Option<(Vec<u8>, Option<String>)> = self.db.query_row("SELECT key, state FROM deals WHERE id = ?1", params![id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(row.and_then(|(key, state)| Some((key.try_into().ok()?, state.and_then(|s| serde_json::from_str(&s).ok())))))
+    }
+
+    /// Keeps an entry before it is handed to the log. With a proposal, the
+    /// deal's key comes too.
+    ///
+    /// # Errors
+    ///
+    /// If the place in the deal is taken.
+    pub fn keep(&mut self, deal: &str, n: u64, signed: &[u8], person: &str, key: Option<&[u8; 32]>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if let Some(key) = key {
+            tx.execute("INSERT INTO deals (id, key) VALUES (?1, ?2)", params![deal, key.as_slice()])?;
+        }
+        tx.execute("INSERT INTO entries (deal, n, signed, person) VALUES (?1, ?2, ?3, ?4)", params![deal, int(n), signed, person])?;
+        tx.commit()
+    }
+
+    /// Forgets an entry the log refused (and its deal, if it was the
+    /// proposal).
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn forget(&mut self, deal: &str, n: u64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM entries WHERE deal = ?1 AND n = ?2 AND idx IS NULL", params![deal, int(n)])?;
+        if n == 0 {
+            tx.execute("DELETE FROM deals WHERE id = ?1 AND state IS NULL", params![deal])?;
+        }
+        tx.commit()
+    }
+
+    /// Records the place the log gave an entry, the deal's state after it,
+    /// and who may read the deal.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn placed(&mut self, deal: &str, n: u64, index: u64, time_ms: u64, state: &Deal, members: &[&str]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("UPDATE entries SET idx = ?3, time_ms = ?4 WHERE deal = ?1 AND n = ?2", params![deal, int(n), int(index), int(time_ms)])?;
+        tx.execute("UPDATE deals SET state = ?2, updated_ms = ?3 WHERE id = ?1", params![deal, serde_json::to_string(state).expect("a deal is JSON"), int(time_ms)])?;
+        for who in members {
+            tx.execute("INSERT OR IGNORE INTO members (deal, who) VALUES (?1, ?2)", params![deal, who])?;
+        }
+        tx.commit()
+    }
+
+    /// A deal's placed entries after number `after` (all of them for `None`).
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn entries(&self, deal: &str, after: Option<u64>) -> Result<Vec<Stored>> {
+        let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
+        let from = after.map_or(0, |a| a + 1);
+        let rows = st.query_map(params![deal, int(from)], |r| {
+            Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)? })
+        })?;
+        rows.collect()
+    }
+
+    /// Whether the deal already holds this signed entry.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn holds(&self, deal: &str, signed: &[u8]) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE deal = ?1 AND signed = ?2)", params![deal, signed], |r| r.get(0))
+    }
+
+    /// Entries handed to the log whose lines the store has not heard of.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn pending(&self) -> Result<Vec<Pending>> {
+        let mut st = self.db.prepare("SELECT e.deal, e.n, e.signed, e.person, d.key FROM entries e JOIN deals d ON d.id = e.deal WHERE e.idx IS NULL ORDER BY e.deal, e.n")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (deal, n, signed, person, key) = row?;
+            if let Ok(key) = key.try_into() {
+                out.push(Pending { deal, n, signed, person, key });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `who` (any of them) may read the deal.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn is_member(&self, deal: &str, who: &[&str]) -> Result<bool> {
+        for w in who {
+            if self.db.query_row("SELECT EXISTS (SELECT 1 FROM members WHERE deal = ?1 AND who = ?2)", params![deal, w], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The deals any of `who` may read, latest first.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn deals_of(&self, who: &[&str], limit: u64) -> Result<Vec<Listed>> {
+        let mut out: Vec<Listed> = Vec::new();
+        let mut st = self.db.prepare_cached("SELECT d.id, d.state, d.updated_ms FROM members m JOIN deals d ON d.id = m.deal WHERE m.who = ?1 AND d.state IS NOT NULL ORDER BY d.updated_ms DESC LIMIT ?2")?;
+        for w in who {
+            let rows = st.query_map(params![w, int(limit)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
+            for row in rows {
+                let (deal, state, updated_ms) = row?;
+                if out.iter().any(|l| l.deal == deal) {
+                    continue;
+                }
+                if let Ok(state) = serde_json::from_str(&state) {
+                    out.push(Listed { deal, state, updated_ms });
+                }
+            }
+        }
+        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    /// Keeps content under its hash. The same content twice is kept once.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn put_content(&mut self, deal: &str, hash: &str, bytes: &[u8], by: &str) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO content (deal, hash, bytes, by) VALUES (?1, ?2, ?3, ?4)", params![deal, hash, bytes, by]).map(|_| ())
+    }
+
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn content(&self, deal: &str, hash: &str) -> Result<Option<Vec<u8>>> {
+        self.db.query_row("SELECT bytes FROM content WHERE deal = ?1 AND hash = ?2", params![deal, hash], |r| r.get(0)).optional()
+    }
+
+    /// Removes content that one of `who` put there. The hash stays in the
+    /// entry that names it.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn delete_content(&mut self, deal: &str, hash: &str, who: &[&str]) -> Result<bool> {
+        let mut gone = 0;
+        for w in who {
+            gone += self.db.execute("DELETE FROM content WHERE deal = ?1 AND hash = ?2 AND by = ?3", params![deal, hash, w])?;
+        }
+        Ok(gone > 0)
+    }
+}

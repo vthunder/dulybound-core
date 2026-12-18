@@ -39,14 +39,16 @@ fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Respons
     (status, Json(json!({ "error": error, "detail": detail.into() }))).into_response()
 }
 
-pub fn router(app: App, public_dir: PathBuf) -> Router {
+pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, public_dir: PathBuf) -> Router {
+    let deals = deals.map_or_else(Router::new, crate::deals::router);
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/keys", get(keys))
         .route("/v1/receipt/{index}", get(receipt))
         .route("/v1/lines", post(add_line))
-        .fallback_service(ServeDir::new(public_dir))
         .with_state(app)
+        .merge(deals)
+        .fallback_service(ServeDir::new(public_dir))
 }
 
 async fn keys(State(app): State<App>) -> Response {
@@ -90,8 +92,8 @@ async fn add_line(State(app): State<App>, headers: HeaderMap, Json(b): Json<NewL
         Some("stamped") if b.time_ms.is_some() => Kind::Stamped,
         _ => return refuse(StatusCode::BAD_REQUEST, "bad_request", "kind is \"entry\" or \"stamped\"; a stamped line carries time_ms"),
     };
-    match app.sequencer.submit(Submission { kind, time_ms: b.time_ms, tag, hash }).await {
+    match app.sequencer.submit(Submission { kind, time_ms: b.time_ms, tag, hash, check: None }).await {
         Ok(p) => Json(json!({ "index": p.index, "line": BASE64_STANDARD.encode(p.line.to_bytes()), "time_ms": p.line.time_ms, "receipt": p.receipt })).into_response(),
-        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
 }

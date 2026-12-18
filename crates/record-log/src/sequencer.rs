@@ -14,20 +14,35 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use record_core::deal::Refusal;
 use record_core::{Kind, Line, Receipt};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::log::{Log, LogError, State};
 use crate::witness::{Witness, WitnessError};
 
+/// Asked with the time a line would get, just before it gets its place: an
+/// `Err` keeps the line out of the log.
+pub type Check = Box<dyn FnOnce(u64) -> Result<(), Refusal> + Send>;
+
 /// A line to place: everything but its time, which the log sets for an entry.
-#[derive(Debug, Clone, Copy)]
 pub struct Submission {
     pub kind: Kind,
     /// Only for a stamped line: the gate's time. An entry's is the log's.
     pub time_ms: Option<u64>,
     pub tag: [u8; 32],
     pub hash: [u8; 32],
+    pub check: Option<Check>,
+}
+
+/// Why a line was not placed.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum Rejected {
+    /// The line's check refused it at the time it would have had.
+    #[error("{0}")]
+    Refused(Refusal),
+    #[error("{0}")]
+    Failed(String),
 }
 
 /// Where a line landed, and its receipt once its state is published.
@@ -38,7 +53,7 @@ pub struct Placed {
     pub receipt: Option<Receipt>,
 }
 
-type Reply = oneshot::Sender<Result<Placed, String>>;
+type Reply = oneshot::Sender<Result<Placed, Rejected>>;
 
 #[derive(Clone)]
 pub struct Sequencer {
@@ -72,10 +87,17 @@ impl Sequencer {
     ///
     /// If the log could not place the line. A line that was placed but whose
     /// state is not published yet comes back with no receipt.
-    pub async fn submit(&self, s: Submission) -> Result<Placed, String> {
+    pub async fn submit(&self, s: Submission) -> Result<Placed, Rejected> {
+        let stopping = || Rejected::Failed("the log is stopping".to_owned());
         let (reply, rx) = oneshot::channel();
-        self.tx.send((s, reply)).await.map_err(|_| "the log is stopping".to_owned())?;
-        rx.await.map_err(|_| "the log is stopping".to_owned())?
+        self.tx.send((s, reply)).await.map_err(|_| stopping())?;
+        rx.await.map_err(|_| stopping())?
+    }
+
+    /// Reads from and writes to the log outside the usual order of things:
+    /// for repairs at start-up.
+    pub fn with<T>(&self, f: impl FnOnce(&mut Log) -> T) -> T {
+        f(&mut self.log.lock().expect("the log's lock"))
     }
 
     /// Reads from the log.
@@ -113,19 +135,7 @@ async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, 
         // Place the lines and sign the state.
         let state = {
             let mut log = log.lock().expect("the log's lock");
-            match place(&mut log, &batch) {
-                Ok(lines) => {
-                    for ((index, line), (_, reply)) in lines.into_iter().zip(batch) {
-                        waiting.push((index, line, reply));
-                    }
-                }
-                Err(e) => {
-                    tracing::error!("placing lines: {e}");
-                    for (_, reply) in batch {
-                        let _ = reply.send(Err(format!("the log could not take the line: {e}")));
-                    }
-                }
-            }
+            waiting.extend(place(&mut log, batch));
             log.sign_state(now_ms())
         };
         let state = match state {
@@ -183,31 +193,47 @@ fn signed_size_differs(size: u64, log: &Log) -> bool {
 }
 
 /// Gives the batch its places. An entry's time is the log's clock, never
-/// earlier than the line before it.
-fn place(log: &mut Log, batch: &[(Submission, Reply)]) -> Result<Vec<(u64, Line)>, LogError> {
+/// earlier than the line before it. A line whose check refuses that time is
+/// answered at once and left out.
+fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Reply)> {
     if batch.is_empty() {
-        return Ok(Vec::new());
+        return Vec::new();
     }
-    let size = log.size()?;
-    let mut floor = match size {
-        0 => 0,
-        n => last_entry_time(log, n)?,
+    let fail = |batch: Vec<Reply>, e: &LogError| {
+        tracing::error!("placing lines: {e}");
+        for reply in batch {
+            let _ = reply.send(Err(Rejected::Failed(format!("the log could not take the line: {e}"))));
+        }
+        Vec::new()
     };
-    let lines: Vec<Line> = batch
-        .iter()
-        .map(|(s, _)| {
-            let time_ms = match (s.kind, s.time_ms) {
-                (Kind::Stamped, Some(t)) => t,
-                _ => {
-                    floor = floor.max(now_ms());
-                    floor
-                }
-            };
-            Line { kind: s.kind, time_ms, tag: s.tag, hash: s.hash }
-        })
-        .collect();
-    let first = log.append(&lines)?;
-    Ok(lines.into_iter().enumerate().map(|(i, l)| (first + i as u64, l)).collect())
+    let mut floor = match log.size().and_then(|n| if n == 0 { Ok(0) } else { last_entry_time(log, n) }) {
+        Ok(t) => t,
+        Err(e) => return fail(batch.into_iter().map(|(_, r)| r).collect(), &e),
+    };
+    let mut lines = Vec::new();
+    let mut replies = Vec::new();
+    for (s, reply) in batch {
+        let time_ms = match (s.kind, s.time_ms) {
+            (Kind::Stamped, Some(t)) => t,
+            _ => floor.max(now_ms()),
+        };
+        if let Some(Err(refusal)) = s.check.map(|check| check(time_ms)) {
+            let _ = reply.send(Err(Rejected::Refused(refusal)));
+            continue;
+        }
+        if s.kind == Kind::Entry {
+            floor = time_ms;
+        }
+        lines.push(Line { kind: s.kind, time_ms, tag: s.tag, hash: s.hash });
+        replies.push(reply);
+    }
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    match log.append(&lines) {
+        Ok(first) => lines.into_iter().zip(replies).enumerate().map(|(i, (l, r))| (first + i as u64, l, r)).collect(),
+        Err(e) => fail(replies, &e),
+    }
 }
 
 /// The time of the latest entry line (stamped lines carry the gate's time and

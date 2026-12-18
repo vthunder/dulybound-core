@@ -157,6 +157,19 @@ impl Log {
         Ok(first)
     }
 
+    /// The first line at or after `from` that carries `tag`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn find_tag(&self, tag: &[u8; 32], from: u64) -> Result<Option<(u64, Line)>> {
+        let found: Option<(u64, Vec<u8>)> = self
+            .db
+            .query_row("SELECT idx, line FROM lines WHERE idx >= ?1 AND substr(line, 10, 32) = ?2 ORDER BY idx LIMIT 1", rusqlite::params![from as i64, tag.as_slice()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
+            .optional()?;
+        Ok(found.and_then(|(i, bytes)| Line::from_bytes(&bytes).map(|l| (i, l))))
+    }
+
     /// The line at `index`.
     ///
     /// # Errors
