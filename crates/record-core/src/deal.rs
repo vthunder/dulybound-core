@@ -11,8 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-/// How long past a review deadline a paymaster waits before charging on
-/// silence, for a stamped dispute to reach the log.
+/// How long after an acceptance the paymaster may still approve it. Past
+/// that the deal is over.
+pub const APPROVAL_WINDOW_MS: u64 = 3600 * 1000;
+/// How long past a review deadline the log waits before it takes `silence`,
+/// for a stamped dispute to reach it.
 pub const SILENCE_GRACE_MS: u64 = 5 * 60 * 1000;
 /// How long a stamped dispute's place is held for the dispute itself.
 pub const HOLD_MS: u64 = 48 * 3600 * 1000;
@@ -37,7 +40,9 @@ pub enum Kind {
     Handoff,
     Receipt,
     Approved,
+    Declined,
     Ended,
+    Silence,
     Paid,
     Failed,
     Unpaid,
@@ -163,7 +168,11 @@ pub enum Outcome {
 #[serde(tag = "phase", rename_all = "snake_case")]
 pub enum Phase {
     Proposed,
-    Accepted,
+    Accepted {
+        at_ms: u64,
+    },
+    /// The paymaster would not approve it.
+    Declined,
     /// Awaiting a delivery, since `since_ms` (the approval, or the latest
     /// request for changes).
     Awaiting { since_ms: u64 },
@@ -171,6 +180,8 @@ pub enum Phase {
     Review { delivered_ms: u64 },
     /// The payer acknowledged the delivery.
     Acknowledged,
+    /// The review deadline passed, and the paymaster wrote `silence`.
+    AcceptedBySilence,
     Disputed { at_ms: u64, by: String, opened: bool },
     Ruled { outcome: Outcome },
     Ended,
@@ -213,17 +224,21 @@ pub struct Deal {
 pub enum Status {
     Proposed { expires_ms: u64 },
     Expired,
-    Accepted,
+    Accepted { approve_by_ms: u64 },
+    /// Accepted, but not approved within the hour: the deal is over.
+    Lapsed,
+    Declined,
     Awaiting { deliver_by_ms: u64 },
     /// The delivery deadline passed with no delivery; `ended` is due.
     Missed,
     Review { review_by_ms: u64 },
-    /// The review deadline passed in silence; the charge is due once
-    /// `chargeable_ms` has come and no stamped dispute is held.
-    Silent { chargeable_ms: u64 },
+    /// The review deadline passed in silence; `silence` is due once
+    /// `silence_ms` has come and no stamped dispute is held.
+    Silent { silence_ms: u64 },
     /// A stamped dispute holds the deal until `until_ms`.
     Held { until_ms: u64 },
     Acknowledged,
+    AcceptedBySilence,
     Disputed { opened: bool },
     Ruled { outcome: Outcome },
     Paid { accepted: Accepted },
@@ -318,6 +333,7 @@ impl Deal {
     pub fn deadline_ms(&self) -> Option<u64> {
         match self.phase {
             Phase::Proposed => Some(self.terms.expires_at.saturating_mul(1000)),
+            Phase::Accepted { at_ms } => Some(at_ms + APPROVAL_WINDOW_MS),
             Phase::Awaiting { since_ms } => Some(since_ms + self.terms.deliver_secs * 1000),
             Phase::Review { delivered_ms } => Some(delivered_ms + self.terms.review_secs * 1000),
             _ => None,
@@ -329,13 +345,20 @@ impl Deal {
         self.holds.iter().find(|h| !h.filled && now_ms <= h.time_ms + HOLD_MS)
     }
 
+    /// Whether a stamped dispute from before the current deadline holds the
+    /// deal at `now_ms`.
+    fn held(&self, now_ms: u64) -> Option<&Hold> {
+        let deadline = self.deadline_ms().unwrap_or(u64::MAX);
+        self.standing_hold(now_ms).filter(|h| h.time_ms <= deadline)
+    }
+
     /// Whether `e` fits the deal as it stands, at `now_ms`.
     ///
     /// # Errors
     ///
     /// Says which rule it breaks.
     pub fn admit(&self, e: &Entry, now_ms: u64) -> Result<(), Refusal> {
-        use Kind::{Acceptance, Acknowledgement, Adjudicator, Approved, Changes, Delivery, Dispute, Ended, Failed, Handoff, Opened, Paid, Proposal, Receipt, Refunded, ReplaceAdjudicator, Response, Ruling, Settled, Unpaid};
+        use Kind::{Acceptance, Acknowledgement, Adjudicator, Approved, Changes, Declined, Delivery, Dispute, Ended, Failed, Handoff, Opened, Paid, Proposal, Receipt, Refunded, ReplaceAdjudicator, Response, Ruling, Settled, Silence, Unpaid};
         if e.v != 1 {
             return refuse("bad_entry", "v must be 1");
         }
@@ -346,7 +369,7 @@ impl Deal {
             _ => Ok(()),
         };
         let phase = |ok: bool, what: &str| if ok { Ok(()) } else { refuse("wrong_state", format!("{what} does not fit the deal as it stands")) };
-        let settled_up = self.paid.is_some() || matches!(self.phase, Phase::Ended);
+        let settled_up = self.paid.is_some() || matches!(self.phase, Phase::Ended | Phase::Declined);
 
         match e.kind {
             Proposal => refuse("wrong_state", "the deal already has its proposal"),
@@ -360,11 +383,18 @@ impl Deal {
             }
             Approved => {
                 by(&self.terms.paymaster, "the approval")?;
-                phase(self.phase == Phase::Accepted, "an approval")?;
+                phase(matches!(self.phase, Phase::Accepted { .. }), "an approval")?;
+                in_time("the approval")?;
                 if e.body.get("held").and_then(Value::as_bool).is_none() {
                     return refuse("bad_entry", "an approval says whether money is held");
                 }
                 Ok(())
+            }
+            Declined => {
+                by(&self.terms.paymaster, "a refusal to approve")?;
+                phase(matches!(self.phase, Phase::Accepted { .. }), "a refusal to approve")?;
+                in_time("the refusal to approve")?;
+                e.str("/reason").map(|_| ()).ok_or(Refusal { rule: "bad_entry", detail: "a refusal to approve says why".into() })
             }
             Delivery => {
                 by(&self.terms.payee, "a delivery")?;
@@ -425,11 +455,25 @@ impl Deal {
             }
             Ended => {
                 by(&self.terms.paymaster, "the end of a deal")?;
+                if self.held(now_ms).is_some() {
+                    return refuse("held", "a stamped dispute from before the deadline is held for this deal");
+                }
                 match (self.phase.clone(), self.deadline_ms()) {
                     (Phase::Awaiting { .. }, Some(d)) if now_ms > d && e.str("/reason") == Some("missed") => Ok(()),
                     (Phase::Awaiting { .. }, _) => refuse("too_early", "a deal ends as missed only after the delivery deadline, with reason \"missed\""),
                     _ => refuse("wrong_state", "only a deal awaiting delivery ends as missed"),
                 }
+            }
+            Silence => {
+                by(&self.terms.paymaster, "silence")?;
+                phase(matches!(self.phase, Phase::Review { .. }), "silence")?;
+                if now_ms < self.deadline_ms().unwrap_or(u64::MAX).saturating_add(SILENCE_GRACE_MS) {
+                    return refuse("too_early", "silence counts five minutes after the review deadline");
+                }
+                if self.held(now_ms).is_some() {
+                    return refuse("held", "a stamped dispute from before the deadline is held for this deal");
+                }
+                Ok(())
             }
             Paid => {
                 by(&self.terms.paymaster, "a payment")?;
@@ -437,23 +481,13 @@ impl Deal {
                     return refuse("wrong_state", "the deal is already paid or ended");
                 }
                 match (e.str("/accepted"), &self.phase) {
-                    (Some("acknowledged"), Phase::Acknowledged) | (Some("ruled"), Phase::Ruled { .. }) => Ok(()),
-                    (Some("silence"), Phase::Review { .. }) => {
-                        let deadline = self.deadline_ms().unwrap_or(u64::MAX);
-                        if now_ms < deadline.saturating_add(SILENCE_GRACE_MS) {
-                            return refuse("too_early", "silence counts five minutes after the review deadline");
-                        }
-                        if self.standing_hold(now_ms).is_some_and(|h| h.time_ms <= deadline) {
-                            return refuse("held", "a stamped dispute from before the deadline is held for this deal");
-                        }
-                        Ok(())
-                    }
+                    (Some("acknowledged"), Phase::Acknowledged) | (Some("silence"), Phase::AcceptedBySilence) | (Some("ruled"), Phase::Ruled { .. }) => Ok(()),
                     _ => refuse("wrong_state", "a payment says how the delivery was accepted, and the deal must be there"),
                 }
             }
             Failed => {
                 by(&self.terms.paymaster, "a failed charge")?;
-                let due = matches!(self.phase, Phase::Acknowledged | Phase::Ruled { .. }) || (matches!(self.phase, Phase::Review { .. }) && self.deadline_ms().is_some_and(|d| now_ms >= d.saturating_add(SILENCE_GRACE_MS)));
+                let due = matches!(self.phase, Phase::Acknowledged | Phase::AcceptedBySilence | Phase::Ruled { .. });
                 phase(due && !settled_up && self.failed_ms.is_none(), "a failed charge")
             }
             Unpaid => {
@@ -513,7 +547,9 @@ impl Deal {
         let n = self.entries;
         self.entries += 1;
         match e.kind {
-            Kind::Acceptance => self.phase = Phase::Accepted,
+            Kind::Acceptance => self.phase = Phase::Accepted { at_ms: now_ms },
+            Kind::Declined => self.phase = Phase::Declined,
+            Kind::Silence => self.phase = Phase::AcceptedBySilence,
             Kind::Approved => self.phase = Phase::Awaiting { since_ms: now_ms },
             Kind::Delivery => self.phase = Phase::Review { delivered_ms: now_ms },
             Kind::Acknowledgement => self.phase = Phase::Acknowledged,
@@ -613,20 +649,23 @@ impl Deal {
         match &self.phase {
             Phase::Proposed if past(self.deadline_ms()) => Status::Expired,
             Phase::Proposed => Status::Proposed { expires_ms: self.terms.expires_at.saturating_mul(1000) },
-            Phase::Accepted => Status::Accepted,
+            Phase::Accepted { .. } if past(self.deadline_ms()) => Status::Lapsed,
+            Phase::Accepted { at_ms } => Status::Accepted { approve_by_ms: at_ms + APPROVAL_WINDOW_MS },
+            Phase::Declined => Status::Declined,
             Phase::Awaiting { .. } | Phase::Review { .. } => {
                 let deadline = self.deadline_ms().unwrap_or(u64::MAX);
-                if let Some(h) = self.standing_hold(now_ms).filter(|h| h.time_ms <= deadline) {
+                if let Some(h) = self.held(now_ms) {
                     return Status::Held { until_ms: h.time_ms + HOLD_MS };
                 }
                 match self.phase {
                     Phase::Awaiting { .. } if now_ms > deadline => Status::Missed,
                     Phase::Awaiting { .. } => Status::Awaiting { deliver_by_ms: deadline },
-                    _ if now_ms > deadline => Status::Silent { chargeable_ms: deadline.saturating_add(SILENCE_GRACE_MS) },
+                    _ if now_ms > deadline => Status::Silent { silence_ms: deadline.saturating_add(SILENCE_GRACE_MS) },
                     _ => Status::Review { review_by_ms: deadline },
                 }
             }
             Phase::Acknowledged => Status::Acknowledged,
+            Phase::AcceptedBySilence => Status::AcceptedBySilence,
             Phase::Disputed { opened, .. } => Status::Disputed { opened: *opened },
             Phase::Ruled { outcome } => Status::Ruled { outcome: *outcome },
             Phase::Ended => Status::Ended,
@@ -674,6 +713,7 @@ mod tests {
             Kind::Changes | Kind::Dispute | Kind::Response => json!({ "note": "sha256:cc" }),
             Kind::Opened => json!({ "window_secs": 600 }),
             Kind::Ended => json!({ "reason": "missed" }),
+            Kind::Declined => json!({ "reason": "over_limit" }),
             _ => json!({}),
         };
         entry(kind, by, body)
@@ -777,29 +817,60 @@ mod tests {
     }
 
     #[test]
-    fn silence_is_charged_five_minutes_after_the_review_deadline() {
+    fn silence_is_written_five_minutes_after_the_review_deadline_and_then_paid() {
         let mut d = approved();
         d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
         let deadline = T + 10 * MIN + 1800_000;
         let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
-        assert_eq!(rule(d.admit(&paid, deadline + 1)), "too_early");
-        assert_eq!(d.status(deadline + 1), Status::Silent { chargeable_ms: deadline + SILENCE_GRACE_MS });
+        assert_eq!(rule(d.admit(&e(Kind::Silence, PAY), deadline + SILENCE_GRACE_MS - 1)), "too_early");
+        assert_eq!(rule(d.admit(&e(Kind::Silence, SELLER), deadline + SILENCE_GRACE_MS)), "wrong_writer");
+        assert_eq!(d.status(deadline + 1), Status::Silent { silence_ms: deadline + SILENCE_GRACE_MS });
         // Too late to acknowledge, dispute or ask for changes.
         assert_eq!(rule(d.admit(&e(Kind::Dispute, BUYER), deadline + 1)), "too_late");
         assert_eq!(rule(d.admit(&e(Kind::Acknowledgement, BUYER), deadline + 1)), "too_late");
-        d.apply(&paid, deadline + SILENCE_GRACE_MS).unwrap();
-        assert_eq!(d.status(deadline + SILENCE_GRACE_MS), Status::Paid { accepted: Accepted::Silence });
+        // No charge, and no failed charge, until the log has the silence.
+        assert_eq!(rule(d.admit(&paid, deadline + SILENCE_GRACE_MS)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Failed, PAY), deadline + SILENCE_GRACE_MS)), "wrong_state");
+        d.apply(&e(Kind::Silence, PAY), deadline + SILENCE_GRACE_MS).unwrap();
+        assert_eq!(d.status(deadline + SILENCE_GRACE_MS), Status::AcceptedBySilence);
+        assert_eq!(rule(d.admit(&e(Kind::Silence, PAY), deadline + SILENCE_GRACE_MS + 1)), "wrong_state");
+        assert_eq!(rule(d.admit(&entry(Kind::Paid, PAY, json!({ "accepted": "acknowledged" })), deadline + SILENCE_GRACE_MS)), "wrong_state");
+        d.apply(&paid, deadline + SILENCE_GRACE_MS + 1).unwrap();
+        assert_eq!(d.status(deadline + SILENCE_GRACE_MS + 1), Status::Paid { accepted: Accepted::Silence });
     }
 
     #[test]
-    fn a_stamped_dispute_stops_the_charge_on_silence_and_counts_from_its_stamp() {
+    fn an_acceptance_is_approved_or_declined_within_the_hour() {
+        let mut d = Deal::open(&proposal(), T).unwrap();
+        d.apply(&e(Kind::Acceptance, SELLER), T + MIN).unwrap();
+        let by = T + MIN + APPROVAL_WINDOW_MS;
+        assert_eq!(d.status(by), Status::Accepted { approve_by_ms: by });
+        assert_eq!(rule(d.admit(&e(Kind::Approved, PAY), by)), "ok");
+        assert_eq!(rule(d.admit(&e(Kind::Approved, PAY), by + 1)), "too_late");
+        assert_eq!(rule(d.admit(&e(Kind::Declined, PAY), by + 1)), "too_late");
+        assert_eq!(d.status(by + 1), Status::Lapsed);
+
+        assert_eq!(rule(d.admit(&e(Kind::Declined, SELLER), T + 2 * MIN)), "wrong_writer");
+        assert_eq!(rule(d.admit(&entry(Kind::Declined, PAY, json!({})), T + 2 * MIN)), "bad_entry");
+        d.apply(&e(Kind::Declined, PAY), T + 2 * MIN).unwrap();
+        assert_eq!(d.status(T + 3 * MIN), Status::Declined);
+        for kind in [Kind::Approved, Kind::Declined, Kind::Failed, Kind::Silence] {
+            assert_eq!(rule(d.admit(&e(kind, PAY), T + 3 * MIN)), "wrong_state", "{kind:?}");
+        }
+        assert_eq!(rule(d.admit(&e(Kind::Delivery, SELLER), T + 3 * MIN)), "wrong_state");
+        // Once approved, a deal cannot be declined.
+        assert_eq!(rule(approved().admit(&e(Kind::Declined, PAY), T + 3 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn a_stamped_dispute_stops_silence_and_counts_from_its_stamp() {
         let mut d = approved();
         d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
         let deadline = T + 10 * MIN + 1800_000;
         // The gate stamped a line a minute before the deadline; the log placed it after.
         d.hold(deadline - MIN, [7; 32]);
-        let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
-        assert_eq!(rule(d.admit(&paid, deadline + SILENCE_GRACE_MS)), "held");
+        let silence = e(Kind::Silence, PAY);
+        assert_eq!(rule(d.admit(&silence, deadline + SILENCE_GRACE_MS)), "held");
         assert_eq!(d.status(deadline + SILENCE_GRACE_MS), Status::Held { until_ms: deadline - MIN + HOLD_MS });
 
         // The dispute itself arrives an hour later, by any route.
@@ -807,7 +878,17 @@ mod tests {
         assert_eq!(d.fill(&dispute, &[8; 32], deadline + 60 * MIN).unwrap_err().rule, "no_hold");
         assert_eq!(d.fill(&dispute, &[7; 32], deadline + 60 * MIN).unwrap(), deadline - MIN);
         assert_eq!(d.status(deadline + 61 * MIN), Status::Disputed { opened: false });
-        assert_eq!(rule(d.admit(&paid, deadline + 61 * MIN)), "wrong_state");
+        assert_eq!(rule(d.admit(&silence, deadline + 61 * MIN)), "wrong_state");
+    }
+
+    #[test]
+    fn a_stamped_dispute_stops_a_deal_from_ending_as_missed() {
+        let mut d = approved();
+        let deadline = T + 2 * MIN + 3600_000;
+        d.hold(deadline - MIN, [7; 32]);
+        assert_eq!(rule(d.admit(&e(Kind::Ended, PAY), deadline + 1)), "held");
+        d.fill(&e(Kind::Dispute, SELLER), &[7; 32], deadline + MIN).unwrap();
+        assert_eq!(d.status(deadline + MIN), Status::Disputed { opened: false });
     }
 
     #[test]
@@ -815,17 +896,17 @@ mod tests {
         let mut d = approved();
         d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
         let deadline = T + 10 * MIN + 1800_000;
-        let paid = entry(Kind::Paid, PAY, json!({ "accepted": "silence" }));
+        let silence = e(Kind::Silence, PAY);
 
         // Stamped after the deadline: it holds nothing.
         let mut late = d.clone();
         late.hold(deadline + 1, [7; 32]);
-        assert_eq!(rule(late.admit(&paid, deadline + SILENCE_GRACE_MS)), "ok");
+        assert_eq!(rule(late.admit(&silence, deadline + SILENCE_GRACE_MS)), "ok");
 
         // Stamped in time but never followed by its dispute.
         d.hold(deadline - MIN, [7; 32]);
         assert_eq!(d.fill(&e(Kind::Dispute, BUYER), &[7; 32], deadline - MIN + HOLD_MS + 1).unwrap_err().rule, "lapsed");
-        assert_eq!(rule(d.admit(&paid, deadline - MIN + HOLD_MS + 1)), "ok");
+        assert_eq!(rule(d.admit(&silence, deadline - MIN + HOLD_MS + 1)), "ok");
     }
 
     #[test]

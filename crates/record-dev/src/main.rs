@@ -11,6 +11,7 @@
 //! POST /dev/presentation   {"identity": "a@x.test", "person": "p@x.test", "scopes": ["record:write"]}
 //!                          -> {"presentation": ..., "access_seed": <base64url>}
 //! POST /dev/stamped        {"tag", "hash", "time_ms"}: a line as a gate would hand it in
+//! POST /dev/advance        {"ms"}: moves the record's clock forward, so a deadline passes at once
 //! ```
 
 use std::collections::HashMap;
@@ -94,6 +95,16 @@ async fn stamped(State(dev): State<Arc<Dev>>, Json(s): Json<Stamped>) -> Json<Va
     }
 }
 
+#[derive(Deserialize)]
+struct Advance {
+    ms: u64,
+}
+
+async fn advance(Json(a): Json<Advance>) -> Json<Value> {
+    record_log::clock::advance(a.ms);
+    Json(json!({ "time_ms": record_log::clock::now_ms() }))
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(0);
@@ -109,7 +120,7 @@ async fn main() -> anyhow::Result<()> {
     let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));
     let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: String::new() };
     let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer });
-    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).with_state(dev));
+    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).with_state(dev));
     println!("{}", json!({ "url": url, "audience": url, "log": log_vkey }));
     axum::serve(listener, routes).await?;
     Ok(())

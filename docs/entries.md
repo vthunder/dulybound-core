@@ -266,3 +266,19 @@ presentation for the log's address; under a grant, it needs the scope
 4. **Attestations** (settled, debt, ruled) lived on SBO beside deals. Public
    entries replace them: anyone works reputation out from those. Decided.
 5. **Rate limits** on opening deals, per person.
+
+## Chosen while building
+
+2026-12-18, where the above left something open:
+
+- **`declined` has a time too**: it is refused after the approval window, as
+  `approved` is. The deal is already over then.
+- **A stamped dispute also stops `ended`.** A dispute stamped before the
+  delivery deadline holds the deal, as it does for `silence`.
+- **`failed` follows the same three entries as `paid`** (`acknowledgement`,
+  `silence`, `ruling`).
+- **States as the record names them**: `proposed`, `expired` (not accepted in
+  time), `accepted`, `lapsed` (not approved within the hour), `declined`,
+  `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has
+  passed; `silence` is due), `held`, `acknowledged`, `accepted_by_silence`,
+  `disputed`, `ruled`, `paid`.

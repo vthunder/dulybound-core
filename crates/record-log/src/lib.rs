@@ -1,5 +1,6 @@
 //! The Dulybound record's log (docs/design.md).
 
+pub mod clock;
 pub mod deals;
 pub mod http;
 pub mod log;

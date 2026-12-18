@@ -361,8 +361,7 @@ Where the code is behind this design:
 - **The gate hands lines to the log with a token** the log gave it.
 - **Notes are readable by the paymaster** too, not only the parties and the
   adjudicator.
-- **Public entries, two-half bodies, `declined`, `silence`, the approval
-  window and the entries feed** are not built.
+- **Public entries, two-half bodies and the entries feed** are not built.
 - **A stamped line's hash is of the dispute entry, not its signed form**, so
   the buyer's agent can sign the dispute again when the log takes it. This
   one is a change to the design, not a gap.

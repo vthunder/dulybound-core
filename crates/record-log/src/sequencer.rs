@@ -18,6 +18,7 @@ use record_core::deal::Refusal;
 use record_core::{Kind, Line, Receipt};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::clock::now_ms;
 use crate::log::{Log, LogError, State};
 use crate::witness::{Witness, WitnessError};
 
@@ -65,10 +66,6 @@ pub struct Options {
     /// How long to gather submissions before signing a state.
     pub gather: Duration,
     pub witnesses: Vec<Witness>,
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 impl Sequencer {

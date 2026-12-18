@@ -28,6 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::clock::now_ms;
 use crate::sequencer::{Rejected, Sequencer, Submission};
 use crate::signed::{Signed, Verify, Who, READ, WRITE};
 use crate::store::Store;
@@ -44,10 +45,6 @@ pub struct Deals {
     /// One writer at a time for each deal.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     changed: tokio::sync::Notify,
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
 
 fn refusal(rule: &'static str, detail: impl Into<String>) -> Refusal {
