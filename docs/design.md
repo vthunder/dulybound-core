@@ -106,21 +106,35 @@ Answers to the obvious questions:
   key and no storage: a hash and the time, where its main job is signing the
   log's state and the time.
 
-What this leaves open is step 3, the route. Today every message goes
-through Dulybound's relay, so a Dulybound that is refusing disputes can
-also drop the message. The stamp makes that a delay and not a loss, but a
-real second route needs something Dulybound does not run:
+What a stamp can be misused for, and what limits it:
 
-| route | adjudicator needs | notes |
-|---|---|---|
-| Adjudicator serves an API | a public server | more to deploy; ruled out |
-| **Other relays, named in the deal** | to poll each relay it has agreed to | the relay is the small mailbox service we already have; anyone can run one |
-| Witness keeps the dispute | to poll witnesses | makes a witness a data store; ruled out |
-| By hand (email to the adjudicator's operator) | nothing | the fallback while there is one relay |
+- **A longer review window, in secret.** Nothing proves the log refused
+  anything. A buyer can stamp a dispute before every deadline, stay silent,
+  and decide later whether to bring it out. The effect is that a charge on
+  silence is not final until the reopening period ends. It is bounded by
+  that period; the claim is fixed when stamped (the stamp is of its hash);
+  the dispute still costs its fee and still has to win on the merits; and
+  an explicit `accepted` entry beats any stamp.
+- **Backdating.** A witness working with a buyer could stamp a late dispute
+  as early. Without stamps a witness can cheat only together with the log;
+  with them, one witness and one buyer can. What they gain is a hearing,
+  not money: the adjudicator still decides. Limits: only witnesses the deal
+  names count, and both parties agreed to those by proposing and accepting;
+  the reopening period caps how far back it can reach.
+- **A signing service for anyone.** A witness signs any hash it is sent. The
+  stamp is signed under its own label, so it can never be passed off as the
+  witness's signature on a log state, and the endpoint is rate-limited.
 
-The proposal: a deal names its relays as it names its witnesses. For now
-that list is Dulybound's relay alone, and "by hand" is the fallback. Adding
-a second relay later changes no rule, only the list.
+Stamps are for disputes only. A refused dispute is the one case where
+refusing an entry moves money away from the party refused; other deadlines
+stay hard.
+
+Step 3, the route: today every message goes through Dulybound's relay, so
+a Dulybound that refuses disputes can also drop the message. With a stamp
+that is a delay, not a loss; the fallback is by hand (email to the
+adjudicator's operator). Other relays named in the deal would be a proper
+second route, but every party and the adjudicator would have to use them.
+Deferred: not in the first version.
 
 ### 5. Deleting a deal's data
 
@@ -297,8 +311,8 @@ only test deals, so the record starts with empty databases.
 1. **Reopening a charge made on silence.** Flow 4 needs a period in which a
    stamped dispute can still lead to a refund. How long, and whether the
    paymaster holds the seller's payout until it ends.
-2. **Relays as a named list.** Whether to put `relays` in the proposal from
-   the first version (one entry), and what an adjudicator agrees to poll.
+2. **How many witnesses a stamp needs** once there are several: one (easy
+   for the buyer) or more (harder to backdate).
 3. **Checking absence at scale.** Listing a deal means looking for a tag in
    the public log. Fine by scanning while the log is small; later it needs
    an index a verifier can check.
@@ -318,7 +332,8 @@ only test deals, so the record starts with empty databases.
 - The log holds only hashes; content and entries live in the store.
 - Outside paymasters and adjudicators are first-class; they trust Dulybound
   for order.
-- Witnesses hold no data.
+- Witnesses hold no data. They stamp dispute hashes with the time.
+- Other relays are deferred.
 - The forum is not part of the record.
 - One demo witness at first.
 - No migration from SBO.
