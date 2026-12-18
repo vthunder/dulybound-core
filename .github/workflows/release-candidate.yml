@@ -66,13 +66,13 @@ jobs:
           set -euo pipefail
           cargo test -p record-log --test litewitness --locked --no-run
           key="$(cargo test -p record-log --test litewitness --locked -- --ignored --nocapture print_log_key 2>/dev/null | grep '^record.test/log+')"
-          docker run -d --name w -p 7380:5000 -e WITNESS_NAME=witness.test/w -e WITNESS_LOGS="record.test/log $key" rc-witness
+          docker run -d --name witness -p 7380:5000 -e WITNESS_NAME=witness.test/w -e WITNESS_LOGS="record.test/log $key" rc-witness
           for i in $(seq 1 30); do curl -sf -o /dev/null http://localhost:7380/ && break; sleep 1; done
-          vkey="$(docker logs w 2>&1 | grep -o 'witness.test/w+[A-Za-z0-9+/=]*' | head -1)"
-          [ -n "$vkey" ] || { echo "::error::the witness printed no verifier key"; docker logs w 2>&1 | tail -30; exit 1; }
+          vkey="$(docker logs witness 2>&1 | grep -o 'witness.test/w+[A-Za-z0-9+/=]*' | head -1)"
+          [ -n "$vkey" ] || { echo "::error::the witness printed no verifier key"; docker logs witness 2>&1 | tail -30; exit 1; }
           WITNESS_URL=http://localhost:7380 WITNESS_VKEY="$vkey" \
             cargo test -p record-log --test litewitness --locked -- --ignored --nocapture a_stock_witness \
-            || { docker logs w 2>&1 | tail -30; exit 1; }
+            || { docker logs witness 2>&1 | tail -30; exit 1; }
 
   image:
     name: rc / image record-log
