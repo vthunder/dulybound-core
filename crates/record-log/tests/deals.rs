@@ -187,6 +187,12 @@ async fn a_deal_is_written_entry_by_entry_and_read_back_with_receipts() {
         assert_eq!(Some(checked.line.time_ms), e["time_ms"].as_u64());
     }
 
+    // For the JavaScript verifier's tests (js/test/fixtures/deal.json).
+    if let Ok(path) = std::env::var("RECORD_WRITE_FIXTURE") {
+        let log = w.http.get(format!("{}/v1/keys", w.url)).send().await.unwrap().json::<Value>().await.unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&json!({ "keys": log, "view": deal })).unwrap()).unwrap();
+    }
+
     // The paymaster sees it in its list; someone else sees nothing at all.
     let (_, listed) = w.get(&pay, "/v1/deals").await;
     assert_eq!(listed["deals"][0]["id"], id.as_str());

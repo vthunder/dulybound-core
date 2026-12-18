@@ -39,6 +39,18 @@ jobs:
       - name: workspace tests
         run: cargo test --workspace --locked
 
+  # The JavaScript verifier, against fixtures the Rust tests wrote.
+  js:
+    name: rc / js
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: node --test
+        working-directory: js
+
   # The witness image, and our log against it: a real litewitness countersigns
   # states signed with the log's ML-DSA-44 key, and receipts check.
   witness:

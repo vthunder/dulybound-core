@@ -1,0 +1,12 @@
+{
+  "name": "@dulybound/record",
+  "version": "0.1.0",
+  "description": "Read, check and write the Dulybound record: receipts, a deal's lines, signed entries",
+  "type": "module",
+  "license": "MIT OR Apache-2.0",
+  "repository": "github:vthunder/dulybound-record",
+  "exports": { ".": "./src/record.mjs" },
+  "files": ["src"],
+  "engines": { "node": ">=24.7" },
+  "scripts": { "test": "node --test" }
+}

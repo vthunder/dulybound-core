@@ -91,7 +91,13 @@ async fn the_gate_signs_states_it_has_checked_and_gets_its_stamped_lines_into_th
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    let checked = w.trust.verify(&found.expect("the stamped line never reached the log")).unwrap();
+    let found = found.expect("the stamped line never reached the log");
+    // For the JavaScript verifier's tests (js/test/fixtures/receipt.json).
+    if let Ok(path) = std::env::var("RECORD_WRITE_FIXTURE") {
+        let keys = w.http.get(format!("{}/v1/keys", w.log_url)).send().await.unwrap().json::<Value>().await.unwrap();
+        std::fs::write(path, serde_json::to_string_pretty(&json!({ "keys": keys, "receipt": found })).unwrap()).unwrap();
+    }
+    let checked = w.trust.verify(&found).unwrap();
     assert_eq!((checked.line.kind, checked.line.time_ms, checked.line.tag), (Kind::Stamped, time_ms, [200; 32]));
 
     // The log carries on after it.
