@@ -13,6 +13,8 @@
 //!                          -> {"presentation": ..., "access_seed": <base64url>}
 //! POST /dev/stamped        {"tag", "hash", "time_ms"}: a line as a gate would hand it in
 //! POST /dev/advance        {"ms"}: moves the record's clock forward, so a deadline passes at once
+//! POST /dev/refuse         {"on"}: while on, the record takes no entries, so a dispute has to be stamped
+//! POST /v1/stamp           {"tag", "hash"}: as the gate's, for this record
 //! ```
 
 use std::collections::HashMap;
@@ -44,6 +46,7 @@ struct Dev {
     /// One device key for each person, so a person's grants agree.
     people: Mutex<HashMap<String, KeyPair>>,
     sequencer: Sequencer,
+    refusing: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Deserialize)]
@@ -100,6 +103,34 @@ async fn stamped(State(dev): State<Arc<Dev>>, Json(s): Json<Stamped>) -> Json<Va
     }
 }
 
+/// What the gate answers when asked to stamp a line, with the line handed in.
+async fn stamp(State(dev): State<Arc<Dev>>, Json(mut s): Json<Value>) -> Json<Value> {
+    s["time_ms"] = json!(record_log::clock::now_ms());
+    let Ok(line) = serde_json::from_value::<Stamped>(s.clone()) else { return Json(json!({ "error": "bad_request" })) };
+    match stamped(State(dev), Json(line)).await.0 {
+        answer if answer.get("error").is_some() => Json(answer),
+        _ => Json(json!({ "time_ms": s["time_ms"] })),
+    }
+}
+
+#[derive(Deserialize)]
+struct Refuse {
+    on: bool,
+}
+
+async fn refuse(State(dev): State<Arc<Dev>>, Json(r): Json<Refuse>) -> Json<Value> {
+    dev.refusing.store(r.on, std::sync::atomic::Ordering::SeqCst);
+    Json(json!({ "on": r.on }))
+}
+
+async fn taking(State(dev): State<Arc<Dev>>, req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if dev.refusing.load(std::sync::atomic::Ordering::SeqCst) && req.method() == axum::http::Method::POST && req.uri().path() == "/v1/entries" {
+        return (axum::http::StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "unavailable", "detail": "told to refuse" }))).into_response();
+    }
+    next.run(req).await
+}
+
 #[derive(Deserialize)]
 struct Advance {
     ms: u64,
@@ -146,8 +177,8 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     let issuer_key = issuer.public_key().to_typed();
     let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));
     let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: String::new() };
-    let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer });
-    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).with_state(dev));
+    let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer, refusing: false.into() });
+    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
     tokio::spawn(async move { axum::serve(listener, routes).await });
     Ok(Running { url, relay_url, log: log_vkey, issuer: ISSUER, issuer_key, _dir: dir })
 }
