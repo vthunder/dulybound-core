@@ -308,9 +308,21 @@ only test deals, so the record starts with empty databases.
 
 ## Open questions
 
-1. **Reopening a charge made on silence.** Flow 4 needs a period in which a
-   stamped dispute can still lead to a refund. How long, and whether the
-   paymaster holds the seller's payout until it ends.
+1. **Stamped lines the log must include** (proposed, not decided). The
+   buyer has the witness stamp a whole log line, not a bare hash: a tag
+   that marks "stamped dispute" for the deal (the buyer can compute it from
+   the deal key) and the dispute's hash. The witness then refuses to sign
+   any new log state that lacks a line it stamped more than about a minute
+   ago. Dulybound can no longer ignore one buyer and carry on: it logs the
+   line or the whole log stops being countersigned, which everyone sees.
+   Anyone holding the deal finds the line when listing the deal, so a
+   paymaster sees it before charging on silence. It would replace the 48 h
+   hold with a wait of minutes, and remove the secret-review-window and
+   backdating problems. Costs: the witness keeps a short list of hashes for
+   about a minute; it is our own addition to the witness protocol; a faulty
+   witness can stall the log (it already can, by not signing); the line
+   shows a dispute exists but the dispute itself still has to reach the
+   adjudicator.
 2. **How many witnesses a stamp needs** once there are several: one (easy
    for the buyer) or more (harder to backdate).
 3. **Checking absence at scale.** Listing a deal means looking for a tag in
@@ -334,6 +346,9 @@ only test deals, so the record starts with empty databases.
   for order.
 - Witnesses hold no data. They stamp dispute hashes with the time.
 - Other relays are deferred.
+- A charge on silence can be reopened by a stamped dispute for 48 hours;
+  the seller's payout on a silent acceptance is held until then. Explicit
+  acceptances pay at once.
 - The forum is not part of the record.
 - One demo witness at first.
 - No migration from SBO.
