@@ -10,6 +10,7 @@ pub mod deal;
 pub mod keys;
 pub mod line;
 pub mod receipt;
+pub mod signed;
 pub mod tags;
 
 pub use line::{Kind, Line, LINE_LEN};

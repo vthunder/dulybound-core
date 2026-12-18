@@ -133,6 +133,7 @@ fn proposal_with(salt: &str, review_secs: u64) -> Entry {
             "parties": { "proposer": BUYER, "acceptor": SELLER },
             "roles": { "payer": BUYER, "payee": SELLER },
             "adjudicator": JUDGE, "paymaster": PAY, "payment": "on_completion",
+            "contribution": { "recipient": null, "fn": "max", "amount": "0.01", "percentage": 0.01 },
             "schedule": { "deliver_secs": 3600, "review_secs": review_secs, "max_revisions": 1 },
             "expires_at": soon,
         }),
@@ -339,4 +340,39 @@ async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() 
     let (_, deal) = w.get(&seller, &format!("/v1/deals/{id}")).await;
     assert_eq!(deal["deal"]["phase"]["at_ms"], delivered_ms + 500);
     assert_eq!(deal["entries"].as_array().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn a_service_writes_and_reads_through_the_client_and_checks_what_it_reads() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let key = [4u8; 32];
+    let keys: Value = w.http.get(format!("{}/v1/keys", w.url)).send().await.unwrap().json().await.unwrap();
+    let client = record_client::Client::new(&w.url, Some(Trust::new(keys["log"].as_str().unwrap(), &[]).unwrap()));
+    let write = |by: &Agent, e: Entry| record_client::sign(&e, &by.presentation(&w.issuer, AUDIENCE), by.access.secret_bytes()).unwrap();
+
+    let opened = client.write(&write(&buyer, proposal("f6")), Some(&key)).await.unwrap();
+    let id = opened.deal.clone();
+    client.write(&write(&seller, entry(Kind::Acceptance, SELLER, Some(&id), json!({}))), None).await.unwrap();
+    // A refusal carries its rule.
+    let early = client.write(&write(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))), None).await.unwrap_err();
+    assert_eq!(early.rule(), Some("wrong_state"));
+    client.write(&write(&pay, entry(Kind::Approved, PAY, Some(&id), json!({ "held": false }))), None).await.unwrap();
+
+    // The paymaster finds the deal in its list and reads it, checked.
+    let me = pay.presentation(&w.issuer, AUDIENCE);
+    assert_eq!(client.deals(&me).await.unwrap()[0].id, id);
+    let view = client.deal(&me, &id, None, 0).await.unwrap();
+    assert_eq!((view.key, view.entries.len()), (key, 3));
+    assert!(matches!(view.status(), record_core::deal::Status::Awaiting { .. }));
+    assert_eq!(view.last(Kind::Approved).unwrap().n, 2);
+    assert!(view.entries.iter().all(|e| e.time_ms > 0));
+
+    // Content goes in and comes back under its hash.
+    let hash = client.put(&seller.presentation(&w.issuer, AUDIENCE), &id, b"the work".to_vec()).await.unwrap();
+    assert_eq!(client.get(&me, &id, &hash).await.unwrap(), b"the work");
+
+    // A client that trusts another log refuses what this one serves.
+    let other = record_client::Client::new(&w.url, Some(Trust::new(&record_core::keys::key("record.test/log", &[1; 32]).unwrap().verifier_key, &[]).unwrap()));
+    assert!(matches!(other.deal(&me, &id, None, 0).await, Err(record_client::Error::Unchecked(_))));
 }

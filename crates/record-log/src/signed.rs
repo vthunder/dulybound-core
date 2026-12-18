@@ -10,54 +10,13 @@ use base64::prelude::*;
 use browserid_core::device::AccessCert;
 use browserid_core::PublicKey;
 use browserid_rp::Verifier;
-use record_core::deal::{canonical, Entry, Refusal};
-use serde::{Deserialize, Serialize};
+use record_core::deal::{Entry, Refusal};
 
 /// The scope a grant must carry for its holder to write entries.
 pub const WRITE: &str = "record:write";
 /// The scope a grant must carry for its holder to read its grantor's deals.
 pub const READ: &str = "record:read";
-/// What the access key signs: this, then the entry's bytes.
-pub const CONTEXT: &[u8] = b"dulybound-record/v1/entry\n";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Signed {
-    /// The entry's canonical JSON, base64url.
-    pub entry: String,
-    pub presentation: String,
-    /// By the presentation's access key over [`CONTEXT`] and the entry's
-    /// bytes, base64url.
-    pub signature: String,
-}
-
-impl Signed {
-    /// The signed object's bytes: what a line's hash is taken over.
-    #[must_use]
-    pub fn bytes(&self) -> Vec<u8> {
-        canonical(&serde_json::to_value(self).expect("a signed entry is JSON")).into_bytes()
-    }
-
-    /// The entry, which must be in canonical form.
-    ///
-    /// # Errors
-    ///
-    /// If it is not an entry, or not canonical.
-    pub fn entry(&self) -> Result<Entry, Refusal> {
-        let bad = |detail: &str| Refusal { rule: "bad_entry", detail: detail.into() };
-        let bytes = BASE64_URL_SAFE_NO_PAD.decode(&self.entry).map_err(|_| bad("entry is not base64url"))?;
-        let entry: Entry = serde_json::from_slice(&bytes).map_err(|e| bad(&format!("not an entry: {e}")))?;
-        if entry.bytes() != bytes {
-            return Err(bad("the entry is not in canonical JSON"));
-        }
-        Ok(entry)
-    }
-
-    /// The message the access key signs for `entry`.
-    #[must_use]
-    pub fn message(entry: &Entry) -> Vec<u8> {
-        [CONTEXT, &entry.bytes()].concat()
-    }
-}
+pub use record_core::signed::{Signed, CONTEXT};
 
 /// Who a presentation speaks for.
 #[derive(Debug, Clone, PartialEq, Eq)]

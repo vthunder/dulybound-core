@@ -19,6 +19,10 @@ pub const HOLD_MS: u64 = 48 * 3600 * 1000;
 /// How long after a failed charge a debt may be declared.
 pub const UNPAID_AFTER_MS: u64 = 7 * 24 * 3600 * 1000;
 
+/// The least a deal's contribution may be.
+pub const MIN_CONTRIBUTION_AMOUNT: f64 = 0.01;
+pub const MIN_CONTRIBUTION_PERCENTAGE: f64 = 0.01;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -245,6 +249,17 @@ impl Deal {
         let (payer, payee) = (need("/roles/payer")?, need("/roles/payee")?);
         let (adjudicator, paymaster) = (need("/adjudicator")?, need("/paymaster")?);
         need("/payment")?;
+        // Every deal contributes: at least a cent, or a hundredth of a percent
+        // point, whichever is more.
+        let amount = match e.body.pointer("/contribution/amount") {
+            Some(Value::String(a)) => a.parse::<f64>().ok(),
+            Some(a) => a.as_f64(),
+            None => None,
+        };
+        let percentage = e.body.pointer("/contribution/percentage").and_then(Value::as_f64);
+        if e.str("/contribution/fn") != Some("max") || !amount.is_some_and(|a| a >= MIN_CONTRIBUTION_AMOUNT) || !percentage.is_some_and(|p| p >= MIN_CONTRIBUTION_PERCENTAGE) {
+            return refuse("bad_contribution", "the contribution is the larger (fn \"max\") of an amount of at least 0.01 and a percentage of at least 0.01");
+        }
         if proposer == acceptor {
             return refuse("bad_proposal", "the proposer and the acceptor are the same");
         }
@@ -642,6 +657,7 @@ mod tests {
                 "parties": { "proposer": BUYER, "acceptor": SELLER },
                 "roles": { "payer": BUYER, "payee": SELLER },
                 "adjudicator": JUDGE, "paymaster": PAY, "payment": "on_completion",
+                "contribution": { "recipient": null, "fn": "max", "amount": "0.01", "percentage": 0.01 },
                 "schedule": { "deliver_secs": 3600, "review_secs": 1800, "max_revisions": 1 },
                 "expires_at": T / 1000 + 3600,
             }),
@@ -701,6 +717,12 @@ mod tests {
         let mut p = proposal();
         p.body["schedule"]["max_revisions"] = json!(11);
         assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_schedule");
+        let mut p = proposal();
+        p.body["contribution"]["percentage"] = json!(0);
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_contribution");
+        let mut p = proposal();
+        p.body["contribution"]["fn"] = json!("min");
+        assert_eq!(Deal::open(&p, T).unwrap_err().rule, "bad_contribution");
         assert_eq!(Deal::open(&proposal(), T + 3601_000).unwrap_err().rule, "expired");
     }
 
@@ -877,7 +899,7 @@ mod tests {
     fn a_deals_id_is_the_hash_of_its_proposal_in_canonical_json() {
         let p = proposal();
         let bytes = String::from_utf8(p.bytes()).unwrap();
-        assert!(bytes.starts_with(r#"{"body":{"adjudicator":"judge@example.com","commitment":"sha256:aa","expires_at":1800003600,"#), "{bytes}");
+        assert!(bytes.starts_with(r#"{"body":{"adjudicator":"judge@example.com","commitment":"sha256:aa","contribution":{"amount":"0.01","fn":"max","percentage":0.01,"recipient":null},"expires_at":1800003600,"#), "{bytes}");
         assert!(bytes.ends_with(r#""by":"buyer@example.com","kind":"proposal","v":1}"#), "{bytes}");
         let id = deal_id(&p.digest());
         assert_eq!(id.len(), 47);

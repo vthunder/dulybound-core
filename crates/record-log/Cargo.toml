@@ -33,5 +33,6 @@ tlog_tiles.workspace = true
 tlog_witness.workspace = true
 
 [dev-dependencies]
+record-client.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

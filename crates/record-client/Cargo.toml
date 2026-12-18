@@ -1,0 +1,16 @@
+[package]
+name = "record-client"
+description = "Write to and read from the Dulybound record, checking what comes back"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+browserid-core.workspace = true
+record-core.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

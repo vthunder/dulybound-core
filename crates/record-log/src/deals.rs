@@ -258,7 +258,7 @@ fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Respons
 
 fn refused(r: &Refusal) -> Response {
     let status = match r.rule {
-        "bad_entry" | "bad_proposal" | "bad_schedule" | "no_key" => StatusCode::BAD_REQUEST,
+        "bad_entry" | "bad_proposal" | "bad_schedule" | "bad_contribution" | "no_key" => StatusCode::BAD_REQUEST,
         "bad_presentation" | "bad_signature" | "wrong_signer" => StatusCode::UNAUTHORIZED,
         "no_scope" => StatusCode::FORBIDDEN,
         "no_deal" => StatusCode::NOT_FOUND,

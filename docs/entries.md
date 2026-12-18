@@ -146,6 +146,10 @@ entry. The entry carries its hash, `sha256:` and hex, of the bytes as
 stored. Terms keep today's two-part commitment, so a paymaster can be shown
 the money part alone.
 
+A proposal's `contribution` is `{recipient, fn: "max", amount, percentage}`,
+with `amount` at least 0.01 and `percentage` at least 0.01: the floor SBO's
+policy enforced, now the log's.
+
 ## The clock
 
 All times are the log's. With A the time of `approved`:

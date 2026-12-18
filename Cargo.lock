@@ -1737,6 +1737,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "record-client"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "browserid-core",
+ "record-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "record-core"
 version = "0.1.0"
 dependencies = [
@@ -1792,6 +1805,7 @@ dependencies = [
  "chrono",
  "hex",
  "rand 0.10.5",
+ "record-client",
  "record-core",
  "reqwest",
  "rusqlite",
