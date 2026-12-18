@@ -23,7 +23,7 @@ use record_core::{Hash, Line, Receipt, LINE_LEN};
 use rusqlite::{params, Connection, OptionalExtension};
 use signed_note::{Note, NoteSignature};
 use tlog_checkpoint::TreeWithTimestamp;
-use tlog_core::{consistency_proof, inclusion_proof, stored_hash_index, stored_hashes, HashReader, TlogError};
+use tlog_core::{consistency_proof, inclusion_proof, stored_hash_index, stored_hashes, tree_hash, HashReader, TlogError};
 use tlog_tiles::{PathElem, TlogTile};
 
 #[derive(Debug, thiserror::Error)]
@@ -103,7 +103,8 @@ impl Log {
                time_ms INTEGER NOT NULL,
                note BLOB NOT NULL,
                published INTEGER NOT NULL DEFAULT 0
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS lines_tag ON lines (substr(line, 10, 32));",
         )?;
         fs::create_dir_all(dir)?;
         let origin = {
@@ -155,6 +156,44 @@ impl Log {
         }
         tx.commit()?;
         Ok(first)
+    }
+
+    /// The lines from `from` up to `to`, one after the other, 73 bytes each.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn lines(&self, from: u64, to: u64) -> Result<Vec<u8>> {
+        let mut st = self.db.prepare_cached("SELECT line FROM lines WHERE idx >= ?1 AND idx < ?2 ORDER BY idx")?;
+        let rows = st.query_map(params![int(from), int(to)], |r| r.get::<_, Vec<u8>>(0))?;
+        let mut out = Vec::new();
+        for line in rows {
+            out.extend_from_slice(&line?);
+        }
+        Ok(out)
+    }
+
+    /// The root of the tree over the first `size` lines.
+    ///
+    /// # Errors
+    ///
+    /// If the log has fewer lines, or the database fails.
+    pub fn root(&self, size: u64) -> Result<Hash> {
+        Ok(tree_hash(size, &Hashes(&self.db))?)
+    }
+
+    /// Drops every line from `size` on. For a copy of a log that took lines
+    /// it could not then check; the log itself never does this.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn truncate(&mut self, size: u64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM lines WHERE idx >= ?1", params![int(size)])?;
+        tx.execute("DELETE FROM hashes WHERE idx >= ?1", params![int(stored_hash_index(0, size))])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// The first line at or after `from` that carries `tag`.

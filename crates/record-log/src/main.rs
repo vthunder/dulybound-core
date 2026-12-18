@@ -11,6 +11,7 @@
 //! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
 //!   (default 250).
 //! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
+//! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
 //!   which every BrowserID presentation must name. Unset: the log takes no
 //!   entries and serves no deals.
@@ -106,7 +107,7 @@ async fn main() -> anyhow::Result<()> {
             None
         }
     };
-    let app = App { sequencer, countersigners, admin_token: env("RECORD_ADMIN_TOKEN").unwrap_or_default() };
+    let app = App { sequencer, countersigners, admin_token: env("RECORD_ADMIN_TOKEN").unwrap_or_default(), gate_token: env("RECORD_GATE_TOKEN").unwrap_or_default() };
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
     axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;

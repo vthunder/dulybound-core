@@ -1,0 +1,30 @@
+[package]
+name = "record-gate"
+description = "The Dulybound record's gate: a countersigner that keeps a copy of the log and makes the log include the lines it stamps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+hex.workspace = true
+rand.workspace = true
+record-core.workspace = true
+record-log.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signed_note.workspace = true
+thiserror.workspace = true
+tlog_checkpoint.workspace = true
+tlog_witness.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -85,8 +85,8 @@ Dulybound's log cannot do without, stops that.
 1. The buyer's agent submits the dispute. The log refuses it or does not
    answer.
 2. The agent sends the gate one log line: the deal's stamped-dispute tag
-   (worked out from the deal key) and the dispute's hash. The gate cannot
-   read either.
+   (worked out from the deal key) and the dispute entry's hash under the
+   deal key. The gate cannot read either.
 3. The gate signs "I took this line at this time" and returns it (a
    **stamp**), and hands the line to the log's ordinary submit API.
 4. From about a minute later, the gate refuses to countersign any log state
@@ -318,6 +318,27 @@ only test deals, so the record starts with empty databases.
   for content.
 - **JS verifier** in the agreements SDK: check a receipt, list a deal.
 - Deployed like the other apps: image built in CI, staged, promoted.
+
+## As built so far
+
+2026-12-18. The log, the store, the witness and the gate run on staging.
+Where the code is behind this design:
+
+- **The gate fetches the log's lines** (`GET /v1/lines`) and checks them
+  against the state it is asked to sign. tlog-mirror has the log send them
+  (`add-entries`). What is checked is the same; the wire is not yet
+  tlog-mirror's.
+- **A stamp is not signed.** The gate answers with the line and its time.
+  The proof that it stamped is the line in the log.
+- **The gate takes a stamp from anyone**, up to a number a minute overall.
+  It does not yet ask for a signed-in identity.
+- **The gate does not serve its copy** yet.
+- **The gate hands lines to the log with a token** the log gave it.
+- **Notes are readable by the paymaster** too, not only the parties and the
+  adjudicator.
+- **A stamped line's hash is of the dispute entry, not its signed form**, so
+  the buyer's agent can sign the dispute again when the log takes it. This
+  one is a change to the design, not a gap.
 
 ## Open questions
 

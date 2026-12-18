@@ -43,6 +43,14 @@ pub fn commitment(key: &DealKey, signed_entry: &[u8]) -> [u8; 32] {
     mac(key, b"dulybound-record/v1/commit", &[signed_entry])
 }
 
+/// What a stamped line holds of the dispute it keeps a place for: the hash,
+/// under the deal's key, of the dispute entry's bytes. The entry, not its
+/// signed form: the dispute may be signed again when it is handed in.
+#[must_use]
+pub fn stamp_commitment(key: &DealKey, entry: &[u8]) -> [u8; 32] {
+    mac(key, b"dulybound-record/v1/stamp-commit", &[entry])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

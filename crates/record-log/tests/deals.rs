@@ -91,7 +91,7 @@ impl World {
         let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: Vec::new() });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify));
-        let app = App { sequencer, countersigners: Vec::new(), admin_token: String::new() };
+        let app = App { sequencer, countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let public = dir.path().join("public");
@@ -119,6 +119,10 @@ fn entry(kind: Kind, by: &str, deal: Option<&str>, body: Value) -> Entry {
 }
 
 fn proposal(salt: &str) -> Entry {
+    proposal_with(salt, 1800)
+}
+
+fn proposal_with(salt: &str, review_secs: u64) -> Entry {
     let soon = chrono::Utc::now().timestamp() as u64 + 3600;
     entry(
         Kind::Proposal,
@@ -129,7 +133,7 @@ fn proposal(salt: &str) -> Entry {
             "parties": { "proposer": BUYER, "acceptor": SELLER },
             "roles": { "payer": BUYER, "payee": SELLER },
             "adjudicator": JUDGE, "paymaster": PAY, "payment": "on_completion",
-            "schedule": { "deliver_secs": 3600, "review_secs": 1800, "max_revisions": 1 },
+            "schedule": { "deliver_secs": 3600, "review_secs": review_secs, "max_revisions": 1 },
             "expires_at": soon,
         }),
     )
@@ -287,4 +291,46 @@ async fn content_is_kept_under_its_hash_for_the_deals_members() {
     assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap().status(), 404);
     assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&seller)).send().await.unwrap().status(), 200);
     assert_eq!(w.http.get(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap().status(), 404);
+}
+
+#[tokio::test]
+async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let key = [3u8; 32];
+    // One second to review.
+    let (_, opened) = w.write(&buyer, &proposal_with("e5", 1), Some(&key)).await;
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await;
+    w.write(&pay, &entry(Kind::Approved, PAY, Some(&id), json!({ "held": false })), None).await;
+    let (_, delivered) = w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await;
+    let delivered_ms = delivered["time_ms"].as_u64().unwrap();
+
+    // The buyer's dispute never reaches the log in time, but a gate stamped
+    // a line for it half a second after the delivery.
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
+    let stamp = json!({
+        "tag": hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), 0)),
+        "hash": hex::encode(record_core::tags::stamp_commitment(&key, &dispute.bytes())),
+        "time_ms": delivered_ms + 500,
+    });
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let post = |token: &'static str| w.http.post(format!("{}/v1/stamped", w.url)).bearer_auth(token).json(&stamp).send();
+    assert_eq!(post("not-the-gate").await.unwrap().status(), 401);
+    let placed: Value = post("gate-token").await.unwrap().json().await.unwrap();
+    // Handing it in again answers with the same place.
+    assert_eq!(post("gate-token").await.unwrap().json::<Value>().await.unwrap()["index"], placed["index"]);
+
+    // The review deadline has passed, and the deal is held, not silent.
+    let (_, deal) = w.get(&pay, &format!("/v1/deals/{id}")).await;
+    assert_eq!(deal["status"]["state"], "held", "{deal}");
+    // Another late dispute is refused; the one the line stands for is taken,
+    // and counts from the stamp.
+    let other = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ff" }));
+    assert_eq!(w.write(&buyer, &other, None).await.1["error"], "too_late");
+    let (status, taken) = w.write(&buyer, &dispute, None).await;
+    assert_eq!((status, taken["status"]["state"].as_str()), (200, Some("disputed")), "{taken}");
+    let (_, deal) = w.get(&seller, &format!("/v1/deals/{id}")).await;
+    assert_eq!(deal["deal"]["phase"]["at_ms"], delivered_ms + 500);
+    assert_eq!(deal["entries"].as_array().unwrap().len(), 5);
 }

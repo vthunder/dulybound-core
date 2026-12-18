@@ -3,9 +3,10 @@
 #
 #   record-log  ->  record-staging          record-staging.dulybound.org
 #   witness     ->  record-witness-staging  witness-staging.dulybound.org
+#   record-gate ->  record-gate-staging     gate-staging.dulybound.org
 #
-# One-time setup: sandmill-infra apps/hobby/record-staging.conf and
-# record-witness-staging.conf. Repo secrets: DOKKU_SSH_KEY (the
+# One-time setup: sandmill-infra apps/hobby/record-staging.conf,
+# record-witness-staging.conf and record-gate-staging.conf. Repo secrets: DOKKU_SSH_KEY (the
 # dulybound-record-ci key), TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET (the host's
 # SSH is tailnet-only). Repo variables: DOKKU_HOST, DOKKU_KNOWN_HOSTS.
 name: stage
@@ -32,6 +33,7 @@ jobs:
         include:
           - { image: record-log, app: record-staging, probe: "https://record-staging.dulybound.org/healthz" }
           - { image: witness, app: record-witness-staging, probe: "https://witness-staging.dulybound.org/" }
+          - { image: record-gate, app: record-gate-staging, probe: "https://gate-staging.dulybound.org/healthz" }
     env:
       IMAGE: ghcr.io/vthunder/dulybound-record/${{ matrix.image }}
     steps:

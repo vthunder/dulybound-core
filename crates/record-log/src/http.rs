@@ -7,6 +7,12 @@
 //!   countersigners' keys.
 //! - `GET /v1/receipt/{index}`: the receipt for a line.
 //!
+//! - `GET /v1/lines?from=&to=`: lines as they are, 73 bytes each, at most
+//!   4096 a time. A gate takes its copy of the log from here.
+//!
+//! For a gate, with the gate token: `POST /v1/stamped` hands in a line the
+//! gate stamped. Handing in the same line again answers with its place.
+//!
 //! For operators, with the admin token: `POST /v1/lines` places a line as it
 //! is given. Parties do not write lines; they write entries, which the log
 //! checks and turns into lines.
@@ -33,6 +39,8 @@ pub struct App {
     pub countersigners: Vec<String>,
     /// Empty: `POST /v1/lines` is off.
     pub admin_token: String,
+    /// Lets a gate hand in the lines it stamped. Empty: off.
+    pub gate_token: String,
 }
 
 fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
@@ -45,7 +53,8 @@ pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, publ
         .route("/healthz", get(|| async { "ok" }))
         .route("/v1/keys", get(keys))
         .route("/v1/receipt/{index}", get(receipt))
-        .route("/v1/lines", post(add_line))
+        .route("/v1/lines", post(add_line).get(lines))
+        .route("/v1/stamped", post(add_stamped))
         .with_state(app)
         .merge(deals)
         .fallback_service(ServeDir::new(public_dir))
@@ -94,6 +103,44 @@ async fn add_line(State(app): State<App>, headers: HeaderMap, Json(b): Json<NewL
     };
     match app.sequencer.submit(Submission { kind, time_ms: b.time_ms, tag, hash, check: None }).await {
         Ok(p) => Json(json!({ "index": p.index, "line": BASE64_STANDARD.encode(p.line.to_bytes()), "time_ms": p.line.time_ms, "receipt": p.receipt })).into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Range {
+    from: u64,
+    to: u64,
+}
+
+async fn lines(State(app): State<App>, axum::extract::Query(r): axum::extract::Query<Range>) -> Response {
+    let to = r.to.min(r.from.saturating_add(4096));
+    match app.sequencer.read(|l| l.size().and_then(|size| l.lines(r.from, to.min(size)))) {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct StampedLine {
+    tag: String,
+    hash: String,
+    time_ms: u64,
+}
+
+async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<StampedLine>) -> Response {
+    let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    if app.gate_token.is_empty() || given != Some(app.gate_token.as_str()) {
+        return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "handing in a stamped line needs the gate's token");
+    }
+    let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
+    };
+    if let Ok(Some((index, line))) = app.sequencer.read(|l| l.find_tag(&tag, 0)) {
+        return Json(json!({ "index": index, "time_ms": line.time_ms })).into_response();
+    }
+    match app.sequencer.submit(Submission { kind: Kind::Stamped, time_ms: Some(b.time_ms), tag, hash, check: None }).await {
+        Ok(p) => Json(json!({ "index": p.index, "time_ms": p.line.time_ms })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
 }

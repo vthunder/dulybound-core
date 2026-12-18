@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/record-core", "crates/record-log"]
+members = ["crates/record-core", "crates/record-log", "crates/record-gate"]
 
 [workspace.package]
 version = "0.1.0"
@@ -18,6 +18,7 @@ tlog_cosignature = { git = "https://github.com/cloudflare/azul", rev = "daba8ea9
 tlog_witness = { git = "https://github.com/cloudflare/azul", rev = "daba8ea94a90cf35993cea6429f5c7dcd2f13064" }
 signed_note = { git = "https://github.com/cloudflare/azul", rev = "daba8ea94a90cf35993cea6429f5c7dcd2f13064" }
 record-core = { path = "crates/record-core" }
+record-log = { path = "crates/record-log" }
 # BrowserID: who signed an entry, and who is asking to read a deal.
 browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
 browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }

@@ -1755,6 +1755,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "record-gate"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "hex",
+ "rand 0.10.5",
+ "record-core",
+ "record-log",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "signed_note",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tlog_checkpoint",
+ "tlog_witness",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "record-log"
 version = "0.1.0"
 dependencies = [

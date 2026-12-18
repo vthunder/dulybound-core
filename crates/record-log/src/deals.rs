@@ -22,7 +22,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
 use record_core::deal::{deal_digest, deal_id, Deal, Entry, Kind, Refusal};
-use record_core::tags::{commitment, entry_tag};
+use record_core::tags::{commitment, entry_tag, stamp_commitment, stamp_tag};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -82,6 +82,22 @@ impl Deals {
         self.store.lock().expect("the store's lock")
     }
 
+    /// Notes in the deal's state the lines a gate stamped for it that have
+    /// reached the log: places held for a dispute. Says whether any was new.
+    fn holds(&self, key: &[u8; 32], digest: &[u8; 32], state: &mut Deal) -> bool {
+        let mut new = false;
+        loop {
+            let tag = stamp_tag(key, digest, state.holds.len() as u64);
+            match self.sequencer.read(|l| l.find_tag(&tag, 0)) {
+                Ok(Some((_, line))) if line.kind == record_core::Kind::Stamped => {
+                    state.hold(line.time_ms, line.hash);
+                    new = true;
+                }
+                _ => return new,
+            }
+        }
+    }
+
     /// Takes a signed entry into its deal, or says why not.
     ///
     /// # Errors
@@ -103,7 +119,7 @@ impl Deals {
         let _one_writer = lock.lock().await;
 
         let known = self.store().deal(&id).map_err(|e| down(&e))?;
-        let (key, state) = match (entry.kind, known, key) {
+        let (key, mut state) = match (entry.kind, known, key) {
             (Kind::Proposal, None, Some(key)) => (key, None),
             (Kind::Proposal, None, None) => return Err(refusal("no_key", "a proposal comes with its deal's key")),
             (Kind::Proposal, Some(_), _) => return Err(refusal("wrong_state", "the deal already has its proposal")),
@@ -113,14 +129,25 @@ impl Deals {
         if state.is_some() && self.store().holds(&id, &bytes).map_err(|e| down(&e))? {
             return Err(refusal("repeated", "the deal already holds this signed entry"));
         }
+        if let Some(state) = &mut state {
+            if self.holds(&key, &digest, state) {
+                self.store().save_state(&id, state).map_err(|e| down(&e))?;
+            }
+        }
+        // A dispute a stamped line holds a place for counts from the stamp.
+        let held = state.as_ref().filter(|_| entry.kind == Kind::Dispute).and_then(|s| {
+            let hash = stamp_commitment(&key, &entry.bytes());
+            s.holds.iter().any(|h| !h.filled && h.hash == hash).then_some(hash)
+        });
         let n = state.as_ref().map_or(0, |s| s.entries);
 
         self.store().keep(&id, n, &bytes, &who.person, state.is_none().then_some(&key)).map_err(|e| down(&e))?;
         let check = {
             let (entry, state) = (entry.clone(), state.clone());
-            Box::new(move |t: u64| match &state {
-                Some(state) => state.admit(&entry, t),
-                None => Deal::open(&entry, t).map(|_| ()),
+            Box::new(move |t: u64| match (&state, held) {
+                (Some(state), Some(hash)) => state.clone().fill(&entry, &hash, t).map(|_| ()),
+                (Some(state), None) => state.admit(&entry, t),
+                (None, _) => Deal::open(&entry, t).map(|_| ()),
             })
         };
         let submission = Submission { kind: record_core::Kind::Entry, time_ms: None, tag: entry_tag(&key, &digest, n), hash: commitment(&key, &bytes), check: Some(check) };
@@ -139,9 +166,10 @@ impl Deals {
 
         // The line has its place, at the time the check passed for.
         let time_ms = placed.line.time_ms;
-        let state = match state {
-            Some(mut s) => s.apply(&entry, time_ms).map(|()| s),
-            None => Deal::open(&entry, time_ms),
+        let state = match (state, held) {
+            (Some(mut s), Some(hash)) => s.fill(&entry, &hash, time_ms).map(|_| s),
+            (Some(mut s), None) => s.apply(&entry, time_ms).map(|()| s),
+            (None, _) => Deal::open(&entry, time_ms),
         }
         .map_err(|e| refusal("unavailable", format!("a placed entry no longer fits: {e}")))?;
         self.store().placed(&id, n, placed.index, time_ms, &state, &members(&state, &entry, &who)).map_err(|e| down(&e))?;
@@ -206,7 +234,10 @@ impl Deals {
     }
 
     fn view(&self, id: &str, after: Option<u64>) -> Result<Option<Value>, rusqlite::Error> {
-        let Some((key, Some(state))) = self.store().deal(id)? else { return Ok(None) };
+        let Some((key, Some(mut state))) = self.store().deal(id)? else { return Ok(None) };
+        if deal_digest(id).is_some_and(|digest| self.holds(&key, &digest, &mut state)) {
+            self.store().save_state(id, &state)?;
+        }
         let entries: Vec<Value> = self
             .store()
             .entries(id, after)?

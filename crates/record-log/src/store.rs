@@ -143,6 +143,15 @@ impl Store {
         tx.commit()
     }
 
+    /// Replaces a deal's state, when it changed with no new entry.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn save_state(&mut self, deal: &str, state: &Deal) -> Result<()> {
+        self.db.execute("UPDATE deals SET state = ?2 WHERE id = ?1", params![deal, serde_json::to_string(state).expect("a deal is JSON")]).map(|_| ())
+    }
+
     /// A deal's placed entries after number `after` (all of them for `None`).
     ///
     /// # Errors

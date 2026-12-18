@@ -60,9 +60,10 @@ the paymaster writes `adjudicator`, and from then that identity rules.
 ### A dispute the log would not take
 
 The buyer's agent has the gate stamp a line for it (design.md). The line
-appears in the deal as a place held for a dispute. The `dispute` entry
-whose hash the line carries can be handed in for 48 hours, by anyone, and
-counts from the line's time. After that the held place lapses.
+carries the hash, under the deal's key, of the dispute entry. It appears in
+the deal as a place held for that dispute. The dispute can be handed in for
+48 hours, signed afresh if need be, and counts from the line's time. After
+that the held place lapses.
 
 ## An entry
 
