@@ -1,0 +1,116 @@
+//! FOR TESTS ONLY. The record on localhost, with an issuer it makes up at
+//! start and trusts by key, and a route that hands out a presentation for
+//! any identity asked for. Clients in other languages test against the real
+//! rules and the real signature checks this way.
+//!
+//! It refuses to listen anywhere but the loopback address, keeps its data in
+//! a temporary directory, and is built into no image.
+//!
+//! ```text
+//! record-dev [port]        # prints {"url": ..., "audience": ..., "log": <verifier key>} when ready
+//! POST /dev/presentation   {"identity": "a@x.test", "person": "p@x.test", "scopes": ["record:write"]}
+//!                          -> {"presentation": ..., "access_seed": <base64url>}
+//! POST /dev/stamped        {"tag", "hash", "time_ms"}: a line as a gate would hand it in
+//! ```
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::extract::State;
+use axum::routing::post;
+use axum::{Json, Router};
+use base64::prelude::*;
+use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatcher, Purpose, ScopeEntry, Warrant};
+use browserid_core::{Assertion, KeyPair, StatusRef};
+use record_core::keys::key;
+use record_log::deals::Deals;
+use record_log::http::{router, App};
+use record_log::log::Log;
+use record_log::sequencer::{Options, Sequencer, Submission};
+use record_log::signed::{Settings, Verify};
+use record_log::store::Store;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+const ISSUER: &str = "idp.test";
+
+struct Dev {
+    audience: String,
+    issuer: KeyPair,
+    /// One device key for each person, so a person's grants agree.
+    people: Mutex<HashMap<String, KeyPair>>,
+    sequencer: Sequencer,
+}
+
+#[derive(Deserialize)]
+struct Ask {
+    identity: String,
+    person: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+}
+
+async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json<Value> {
+    let hour = chrono::Duration::hours(1);
+    let person = ask.person.unwrap_or_else(|| ask.identity.clone());
+    let owner = dev.people.lock().expect("lock").entry(person.clone()).or_insert_with(KeyPair::generate).clone();
+    let access = KeyPair::generate();
+    let warrant = Warrant::create_v2(
+        &person,
+        &ask.identity,
+        Binding::Holder { matcher: HolderMatcher::new("ag.k1").expect("a holder") },
+        &dev.audience,
+        ask.scopes.into_iter().map(ScopeEntry::Bare).collect(),
+        hour,
+        &owner,
+        StatusRef { uri: "https://idp.test/status".into(), idx: 1 },
+    )
+    .expect("a warrant");
+    let config = DeviceCert::create(ISSUER, &owner.public_key(), Purpose::Authorization, Holder::new("br.main").expect("a holder"), vec![person], hour, &dev.issuer, None).expect("a device cert");
+    let presentation = format!(
+        "{}~{}~{}~{}",
+        AccessCert::create(ISSUER, &ask.identity, Holder::new("ag.k1").expect("a holder"), &access.public_key(), hour, &dev.issuer, None).expect("an access cert").encoded(),
+        Assertion::create(&dev.audience, chrono::Duration::minutes(5), &access).expect("an assertion").encoded(),
+        warrant.encoded(),
+        config.encoded(),
+    );
+    Json(json!({ "presentation": presentation, "access_seed": BASE64_URL_SAFE_NO_PAD.encode(access.secret_bytes()) }))
+}
+
+#[derive(Deserialize)]
+struct Stamped {
+    tag: String,
+    hash: String,
+    time_ms: u64,
+}
+
+async fn stamped(State(dev): State<Arc<Dev>>, Json(s): Json<Stamped>) -> Json<Value> {
+    let hex32 = |s: &str| -> Option<[u8; 32]> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?.try_into().ok() };
+    let (Some(tag), Some(hash)) = (hex32(&s.tag), hex32(&s.hash)) else { return Json(json!({ "error": "bad_request" })) };
+    match dev.sequencer.submit(Submission { kind: record_core::Kind::Stamped, time_ms: Some(s.time_ms), tag, hash, check: None }).await {
+        Ok(p) => Json(json!({ "index": p.index })),
+        Err(e) => Json(json!({ "error": e.to_string() })),
+    }
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let port: u16 = std::env::args().nth(1).and_then(|p| p.parse().ok()).unwrap_or(0);
+    // Loopback only: this hands a valid presentation to anyone who asks.
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let dir = tempfile::tempdir()?;
+    let issuer = KeyPair::generate();
+    let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/dev", &[7; 32]).map_err(|e| anyhow::anyhow!("{e}"))?)?;
+    let log_vkey = log.verifier_key().to_owned();
+    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses: Vec::new() });
+    let verify = Verify::new(&Settings { audience: url.clone(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true })?;
+    let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));
+    let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: String::new() };
+    let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer });
+    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).with_state(dev));
+    println!("{}", json!({ "url": url, "audience": url, "log": log_vkey }));
+    axum::serve(listener, routes).await?;
+    Ok(())
+}

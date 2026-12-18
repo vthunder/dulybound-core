@@ -1,0 +1,21 @@
+[package]
+name = "record-dev"
+description = "For tests only: the record on localhost with its own made-up issuer, which hands out presentations for any identity asked for"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+browserid-core.workspace = true
+chrono.workspace = true
+record-core.workspace = true
+record-log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true

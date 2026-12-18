@@ -1768,6 +1768,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "record-dev"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "browserid-core",
+ "chrono",
+ "record-core",
+ "record-log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "record-gate"
 version = "0.1.0"
 dependencies = [

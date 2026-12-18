@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/record-core", "crates/record-log", "crates/record-gate", "crates/record-client"]
+members = ["crates/record-core", "crates/record-log", "crates/record-gate", "crates/record-client", "crates/record-dev"]
 
 [workspace.package]
 version = "0.1.0"

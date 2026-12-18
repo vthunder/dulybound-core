@@ -384,7 +384,10 @@ impl Deal {
                 if self.revisions >= self.terms.max_revisions {
                     return refuse("no_revisions_left", "the deal allows no more requests for changes");
                 }
-                e.str("/note").map(|_| ()).ok_or(Refusal { rule: "bad_entry", detail: "a request for changes carries the hash of its note".into() })
+                if e.str("/note").is_none() && !e.body.get("note_sealed").is_some_and(Value::is_object) {
+                    return refuse("bad_entry", "a request for changes says what to change");
+                }
+                Ok(())
             }
             Dispute => {
                 party("a dispute")?;
