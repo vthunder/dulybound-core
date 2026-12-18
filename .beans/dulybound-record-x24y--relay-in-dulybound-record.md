@@ -1,11 +1,11 @@
 ---
 # dulybound-record-x24y
 title: Relay in dulybound-record
-status: in-progress
+status: completed
 type: task
 priority: normal
 created_at: 2026-12-18T19:12:25Z
-updated_at: 2026-12-18T22:10:37Z
+updated_at: 2026-12-18T22:41:06Z
 parent: dulybound-record-tj1d
 ---
 
@@ -21,3 +21,5 @@ parent: dulybound-record-tj1d
 Built and tested: crates relay-core, relay, relay-client; record-dev runs one; docs/relay.md.
 
 Staging: relay-staging is created on the hobby host (2026-12-18, with Dan's laptop-admin key) and declared in sandmill-infra. CI deploys it.
+
+2026-12-18: staged; https://relay-staging.dulybound.org/healthz answers.
