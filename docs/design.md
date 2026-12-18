@@ -323,6 +323,23 @@ only test deals, so the record starts with empty databases.
    witness can stall the log (it already can, by not signing); the line
    shows a dispute exists but the dispute itself still has to reach the
    adjudicator.
+   **How to build it on existing protocols** (proposed): split the two
+   jobs between two countersigners, as MTC does with its cosigner roles.
+   - A plain **witness**, unchanged: C2SP tlog-witness, for example
+     litewitness (Go, has ML-DSA-44). Outside witnesses stay stock.
+   - A **gate**: a C2SP tlog-mirror with two additions. A mirror already
+     receives and checks every log line before it signs, so "is the line I
+     stamped in the log?" is a lookup in its own copy. The additions are a
+     `stamp` endpoint, and one rule before signing: every line stamped more
+     than a minute ago is present. It also hands each stamped line to the
+     log's ordinary submit API, so the log needs no new way to learn of it.
+   Nothing on the wire of either protocol changes. Verifiers require both
+   signatures. The mirror is also an independent copy of the public log
+   (lines only, no deal data) that parties can list their deal from.
+   To check: tlog-mirror's status; whether litewitness does `sign-subtree`
+   (if receipts prove up to a whole signed state, about one a second,
+   `add-checkpoint` alone is enough); no Rust implementation of either was
+   found, so the gate is ours to write, in Rust or on Go's torchwood.
 2. **How many witnesses a stamp needs** once there are several: one (easy
    for the buyer) or more (harder to backdate).
 3. **Checking absence at scale.** Listing a deal means looking for a tag in
