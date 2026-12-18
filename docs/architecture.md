@@ -1,21 +1,28 @@
 # Dulybound on the record: core, services, and one SDK
 
-Draft 1, 2026-12-18. Agreed with Dan in outline; details below are proposals
+Draft 2, 2026-12-18. Agreed with Dan in outline; details below are proposals
 until marked up. This replaces the plan to move browserid-pay's services onto
 the record: they are written fresh, and nothing in browserid-pay is reused as
 code. Its rules and tests stay useful as a reference.
+
+Changed in draft 2: the paymaster approves from the record, with no approval
+request; `declined`, `silence` and an approval window are new; a charge
+follows the entry that decides it; nothing in a deal is sealed in the first
+version; one process can hold many identities; hooks are delivered per deal.
 
 ## The shape
 
 **Core** is what every participant shares. Dulybound runs it.
 
-- Identity: BrowserID (browserid-ng). Every party and service is an identity.
+- Identity: BrowserID (browserid-ng). Every party and service is an identity:
+  an email address. None needs a web address.
 - The record: log, store and gate (this repo, `docs/design.md`, `docs/entries.md`).
 - The relay: messages between identities.
 
 **Services** are identities that deals name, or that only read: paymasters,
 adjudicators, the indexer. Anyone can run one. A service makes outbound
-connections only. It needs no web address.
+connections only. It may host pages if it wants to (a paymaster's funding
+pages), but nothing in the protocol calls them.
 
 **One SDK**, in Rust, for parties and services alike. A buying agent and a
 paymaster are the same thing with different hooks.
@@ -24,58 +31,60 @@ paymaster are the same thing with different hooks.
 
 ### A service comes up
 
-1. It loads its identity, or asks for one: a person approves it once at the
-   broker, with a grant for the record and one for the relay.
-2. It opens its saved cursor and asks the record for deals that name it, from
-   that cursor on. It asks the relay for messages since its last one.
+1. It loads its identity (see open question 6 for how it gets one).
+2. It opens its saved cursor and asks the record for entries in deals that
+   name it, from that cursor on. It asks the relay for messages since its
+   last one.
 3. It runs its hooks for whatever arrives, and waits.
 
 ### A deal, paid at completion
 
-1. Buyer's agent reads the paymaster's and adjudicator's cards (fee, price,
-   sealing key), then writes `proposal`, naming both. Terms go to the seller
-   over the relay, or sealed into the deal's store.
+1. Buyer's agent reads the paymaster's and adjudicator's cards (fee, price),
+   then writes `proposal`, naming both. Terms go into the deal's store.
 2. Seller's agent writes `acceptance`.
-3. Buyer's agent sends the paymaster an **approval request** over the relay:
-   the deal's id and the money terms, under its person's grant.
-4. The paymaster's message hook checks the terms against the proposal on the
-   record and the person's account, then writes `approved`. It answers the
-   request with the outcome, or with why not.
-5. Seller writes `delivery`; buyer writes `acknowledgement`.
-6. The paymaster's record hook sees the acknowledgement, charges, writes `paid`.
-7. If the buyer says nothing, the paymaster's deadline hook fires five minutes
-   after the review window ends, and it charges as accepted by silence.
+3. The paymaster's record hook sees the acceptance. It checks the money terms
+   against the payer's account and limits (the payer's person is on the
+   payer's entry, from its grant) and writes `approved`, or `declined` with
+   the reason. If it writes neither within the approval window, the deal is
+   over.
+4. Seller writes `delivery`; buyer writes `acknowledgement`.
+5. The paymaster's record hook sees the acknowledgement, charges, writes
+   `paid`.
+6. If the buyer says nothing, the paymaster's deadline hook fires five
+   minutes after the review window ends and writes `silence`. The log takes
+   it only if no dispute was stamped in time. The paymaster charges on that
+   entry, then writes `paid`.
+
+The paymaster never charges on its own reading of the clock: every charge
+follows an entry the log took (`acknowledgement`, `silence`, `ruling`).
 
 ### A dispute
 
 1. A party writes `dispute`. If the record will not take it, the party has it
    stamped at the gate and it counts from the stamped line.
 2. The adjudicator's record hook sees it and writes `opened`.
-3. Parties put what they want read into the deal's store, sealed to the
-   adjudicator's key. The other party writes `response`.
-4. The adjudicator rules: `ruling` with the outcome plain and the shares and
-   reasoning sealed to the parties and the paymaster.
-5. The paymaster's record hook sees the ruling, opens its copy, pays, writes
-   `paid`.
+3. Parties put what they want read into the deal's store. The other party
+   writes `response`. Both parties can read everything put there.
+4. The adjudicator rules: `ruling`, with the outcome, shares and reasoning.
+5. The paymaster's record hook sees the ruling, pays, writes `paid`.
 
 ### The indexer
 
-A service that names itself in no deal. The record's configuration lists the
-identities allowed to read the wide feed: every deal's public parts (who,
-which kind, when, outcome), never terms or content. The indexer reads that
-feed from a cursor and serves the app's lists, stats and reputation.
+A service that names itself in no deal. It reads the record's public
+entries, as anyone can, and serves the app's lists, stats and reputation.
+Anyone can run another and compare. What is public is in [data.md](data.md).
 
 ## What the SDK gives
 
 | Piece | What it is |
 |---|---|
-| Identity | A BrowserID agent identity, its grants, renewal |
-| Record hooks | "A deal where I am `<role>` got a `<kind>` entry": at least once, from a saved cursor |
+| Identity | A BrowserID identity, its grants, renewal |
+| Record hooks | "A deal where I am `<role>` got a `<kind>` entry": at least once, in the deal's order |
 | Deadline hooks | "This deal's `<window>` passed": read against the record's clock, never the machine's |
 | Writes | One call per entry; a refusal comes back as the rule's name |
 | Deal reads | A deal's entries, checked against the log and its countersigners |
 | Messages | Typed requests and replies over the relay, signed, sealed to the reader |
-| Content | Put and get in a deal's store; seal to a key; open with one's own |
+| Content | Put and get in a deal's store |
 | State | A small durable store (SQLite) for the service's own data and cursors |
 | Card | The signed description of what the service offers and charges |
 
@@ -84,38 +93,63 @@ Handlers are plain code. Nothing assumes a model; a handler may call one.
 A sketch, not an API:
 
 ```rust
-let me = Agent::open(Config::from_env()).await?;
+let host = Host::open(Config::from_env()).await?;   // connections and state
+let me = host.agent("paymaster@example.com").await?;
+
+me.on_entry(Role::Paymaster, Kind::Acceptance, |deal, entry, cx| async move {
+    /* check the account and limits; write approved or declined */
+});
 
 me.on_entry(Role::Paymaster, Kind::Acknowledgement, |deal, entry, cx| async move {
-    let charge = charge_for(&deal, Accepted::Acknowledged)?;
-    cx.state().charge(&deal.payer_person(), charge)?;
+    cx.once(&deal, entry.number, || charge(&deal)).await?;
     cx.write(&deal, Kind::Paid, json!({ "accepted": "acknowledged" })).await
 });
 
-me.on_deadline(Role::Paymaster, Window::Review, |deal, cx| async move { /* silence */ });
+me.on_deadline(Role::Paymaster, Window::Review, |deal, cx| async move {
+    cx.write(&deal, Kind::Silence, json!({})).await   // the log decides
+});
 
-me.on_request::<Approve, _>(|from, ask, cx| async move { /* check, write approved */ });
-
-me.run().await
+host.run().await
 ```
 
-A handler that fails is run again. Writing an entry twice is safe: the record
-refuses the second as `wrong_state`, which the SDK treats as already done.
-Anything else a handler does more than once (a card charge) it must guard
-itself, keyed on the deal and the entry's number. The SDK's state store has a
-"once" helper for that.
+**Many identities, one process.** A `Host` holds the connections to the
+record and the relay and the state store. An `Agent` is one identity on it.
+A service has one agent; the MCP server for agents in Claude has thousands.
+A party's calls (propose, accept, deliver, acknowledge, ask for changes,
+dispute, respond, wait for a change in a deal) need no running loop.
+`run()` is for agents with hooks.
 
-A party's side of the same SDK is the calls the old agreements SDK had:
-propose, accept, deliver, acknowledge, ask for changes, dispute, respond.
+**How hooks are delivered.**
+
+- The SDK reads the feed, saves each entry in its state store, then moves
+  the cursor. Reading never waits on a handler.
+- Handlers run in order within a deal, and deals run side by side. The SDK
+  keeps, per deal, the number of the last entry handled.
+- A handler that fails is run again, with a growing wait. After a set number
+  of failures the deal is parked: its later entries wait, every other deal
+  carries on, and the service's operator is told.
+- Deadlines are worked out from the saved entries and the record's clock, so
+  they survive a restart.
+
+**Doing things once.** Writing an entry twice is safe: the record refuses
+the second as `wrong_state`, which the SDK treats as already done. Anything
+else must be guarded by the handler, keyed on the deal and the entry's
+number. `cx.once` does that locally, and hands the same key to the handler
+to pass on (to the card processor, as its idempotency key), so a crash
+between charging and saving does not charge twice.
 
 ## Cards
 
 A card is a small signed document: identity, kind (`paymaster`,
-`adjudicator`), fee or price, sealing key, the windows it keeps, and until
-when it holds. A service hands its card to whoever asks over the relay.
-Dulybound keeps a directory of the cards it offers by default (in the
-indexer). A proposal already carries the fees in the clear, so a card that
-changes later does not change a deal.
+`adjudicator`), fee or price, the windows it keeps, and until when it holds.
+A service hands its card to whoever asks over the relay. Dulybound keeps a
+directory of the cards it offers by default (in the indexer). A proposal
+already carries the fees in the clear, so a card that changes later does not
+change a deal.
+
+A proposal does not bind the adjudicator to its card: today an adjudicator
+takes every dispute. If one ever needs to refuse, the proposal can carry the
+card's hash.
 
 ## The relay
 
@@ -124,23 +158,34 @@ identities, sealed to the reader, and keeps them until read or expired. It is
 not built on the SDK, because the SDK stands on it. Large content does not go
 through it: it goes to the deal's store.
 
+No step of a deal needs the relay. It carries cards, terms before a deal,
+and whatever parties want to say to each other.
+
+**Sealing.** A message is sealed to the reader's key (ML-KEM-768, as in
+browserid-pay's `seal`, re-specified here). Where the reader's key is found
+is open question 4. If that is not settled in time, the first version sends
+messages signed but not sealed.
+
 **Censorship.** The relay can refuse or drop messages. It cannot read them, so
 it can discriminate by identity but not by content. What limits the harm:
 
-- Nothing that decides a deal's outcome depends on the relay alone. Entries go
+- Nothing that decides a deal's outcome goes through the relay. Entries go
   to the record; a dispute the record refuses goes to the gate.
-- What the relay carries (terms before a deal, approval requests, cards) can
-  be retried, and a failed delivery is visible to the sender.
+- What the relay carries can be retried, and a failed delivery is visible to
+  the sender.
 - Later, a card can name more than one relay. Not now.
 
 ## What the record must add
 
-- **Deals that name me, from a cursor**: `GET /v1/deals?after=<cursor>&wait=`,
-  ordered by place in the log, so a service follows new entries without
-  polling each deal.
-- **The wide feed**, for identities listed in `RECORD_FEED_READERS`.
+- **Entries in deals that name me, from a cursor**:
+  `GET /v1/entries?after=<cursor>&wait=`, ordered by place in the log, so a
+  service follows new entries without polling each deal.
+- **`declined`, `silence` and the approval window** (`docs/entries.md`).
 - **The relay** as a second app here.
-- Still open from before: `add-entries` for the gate, signed stamps, the gate
+- **Public entries**: two-half bodies, version 2 lines, `approved` and
+  `opened` carrying the parties' entries, and the public feed.
+- Still open from before, and needed before real money: `add-entries` for
+  the gate, signed stamps, stamps only from signed-in identities, the gate
   serving its copy.
 
 ## Repos
@@ -151,37 +196,97 @@ it can discriminate by identity but not by content. What limits the harm:
 | `dulybound-sdk` | The Rust SDK (new) |
 | `dulybound-services` | Default paymaster and adjudicator, on the SDK (new) |
 | `dulybound-index` | The indexer, on the SDK (new) |
-| `dulybound-app` | The app; reads the indexer, talks to the paymaster over the relay or the paymaster's own pages |
+| `dulybound-app` | The app; reads the indexer, opens the paymaster's pages |
 | `browserid-pay` | Left as is. Production keeps running from it until the new services replace it. Branch `record` is a reference only |
 
 ## Not carried over
 
 Provider listings on a ledger, attestations, the forum, SBO envelopes, the
 daemon, genesis policy, `/api/look` nudges, services' `/.well-known`
-documents, and the "manager" as a separate web service (see open questions).
+documents, the approval request, and the "manager" as a separate web service
+(open question 2).
 
 ## Open questions
 
-1. **A grant's audience for a service with no web address.** Grants name an
-   audience, today a web origin. A person granting an agent "ask this paymaster
-   to approve deals for me" needs an audience for the paymaster. Proposal: the
-   service's identity as the audience. Needs checking against browserid-ng.
-2. **The manager.** Today a person's manager (the Dulybound app) holds limits
-   and asks the paymaster on the agent's behalf. Proposal: limits live in the
-   grant the person gives the agent, and the paymaster enforces them when the
-   agent asks. The app only issues and shows grants.
-3. **Funding and card payments** need pages a person visits. Proposal: they
-   are the default paymaster's own pages inside the Dulybound app, outside the
-   protocol.
-4. **The JavaScript side.** `@dulybound/record` exists and verifies. Agents
-   in Claude connect through an MCP server. Proposal: that server is a Rust
-   binary on the SDK; no JavaScript SDK until someone needs one.
-5. **Sealing.** Keep ML-KEM-768 sealing as it is in browserid-pay's `seal`
-   (reference only), re-specified in `docs/entries.md`.
+1. **A grant's audience for a service with no web address.** Not needed in
+   the first version: its only audiences are the record and the relay, which
+   have addresses. Looked at in browserid-ng, 2026-12-18: verification
+   compares the audience as an exact string; the spec already allows a
+   non-web audience (§5); a grant request takes any audience string. Only
+   connection requests insist on `https`, because they prove the audience by
+   fetching from it. Not looked at: what the consent card shows for an
+   audience that is an identity. To build when first needed: that card, and
+   a line in the spec saying a verifier may name itself by its identity.
+2. **What replaces the manager.** Today the manager (the Dulybound app) holds
+   a person's limits, asks the paymaster on the agent's behalf, and asks the
+   person when a deal is over a limit. Proposal: two layers, and no
+   interface between them.
+   - **Each agent's limits** (per deal, per period, pause, allowed
+     counterparties, minimum reputation) are set by the person in the
+     Dulybound app and held by whatever runs the agent. The SDK checks them
+     before the agent signs anything it would pay for. Over a limit, it asks
+     the person and waits, as `check` does today. For agents in Claude the
+     MCP server holds the key, so the model cannot sign past a limit. Someone
+     running their own agent keeps their own limits.
+   - **A person's ceiling** is the paymaster's, set on its own pages with
+     funding. A deal over it is `declined`. The paymaster does not ask the
+     person: by then the agent's side has.
+   - The app does not render a paymaster's settings. A card may carry the
+     address of the paymaster's pages, and the app opens them. The protocol
+     fixes only the reasons a `declined` can give.
+   - Later, if limits must hold against the agent's own host: put them in
+     the grant, where the log can refuse an entry that breaks one.
+3. **Funding and card payments** are the paymaster's own pages, which the
+   Dulybound app opens. Outside the protocol. Agreed.
+4. **Where an identity's sealing key is found.** Certificates are per device
+   and nothing publishes a key today. Proposal, needing no change to
+   BrowserID: an identity signs a small statement, "seal to this key", with
+   its BrowserID key and certificates, and leaves it at the relay. A sender
+   fetches it and checks the signature back to the issuer, so the relay
+   cannot swap the key; it can only withhold it, which it can do to messages
+   anyway. An identity on several devices leaves one statement per device.
+   Later, an issuer could serve the same statements itself.
+5. **Reputation anyone can check.** Dan: a third party must be able to work
+   out reputation from the record with no trust in Dulybound. The public log
+   today holds only a time and two values no outsider can read, so it cannot.
+   Agreed in outline: some entries are public (who dealt with whom, through
+   which services, how it ended, a price range), never terms or prices.
+   Anyone can then run an indexer; the wide feed for listed readers is not
+   needed. The log still holds only hashes, so a public entry can be deleted
+   from where it is served. The full list, and what is still to decide, is in
+   [data.md](data.md).
+6. **A service's own identity.** BrowserID already has it: a headless
+   holder can be provisioned holding an identity itself (`grantor: self`), so
+   a paymaster's entries are signed as `paymaster@example.com` with no other
+   person in the chain. Whoever controls that identity approves once. The
+   gap is renewal: the device certificate and the grants last 90 days by
+   default, and the agent SDK renews only the daily access certificate.
+   Agreed (Dan, 2026-12-18): for now an operator approves again before they
+   run out, and the SDK warns a month ahead. A year's life for Dulybound's
+   own services is better if its issuer can give one. Unattended renewal is
+   a browserid-ng feature for later.
+7. **The JavaScript side.** `@dulybound/record` exists and verifies. The MCP
+   server for agents in Claude is a Rust binary on the SDK. A relay client
+   in another language is written when something needs one.
+8. **Sealed content, later.** Entries carry only hashes, so sealing changes
+   no format: content is encrypted under a key the store does not hold, and
+   that key is sealed to each reader's key from question 4 (both parties; the
+   adjudicator on a dispute). Same sealing as relay messages.
+
+9. **Evidence kept with the record.** What an outsider needs to check an
+   entry years later, which the log saw when it took the entry but nobody
+   can fetch again: the issuer's key proof (browserid-ng protocol §6.2: a DNS
+   chain and the issuer's key), and the status lists that showed nothing was
+   revoked. Proposal: the log writes these as public *evidence* lines of its
+   own, once per issuer and validity period, not per entry, and a receipt
+   names the evidence it was checked against. Candidates for the same
+   treatment: the services' cards in force, and changes to the
+   countersigners' keys.
 
 ## Build order
 
-1. Record: deals-that-name-me cursor feed, wide feed, tests.
+1. Record: the entries feed, `declined`, `silence`, the approval window,
+   public entries and their feed, tests.
 2. Relay in this repo, with its message format specified.
 3. `dulybound-sdk`: identity, record client and hooks, relay, state, cards.
    Tested against `record-dev` grown to include a relay.

@@ -1,0 +1,200 @@
+# What a deal's data is, and who sees it
+
+Draft 1, 2026-12-18. For review. Companion to [design.md](design.md),
+[entries.md](entries.md) and [architecture.md](architecture.md). It lists
+every piece of data a deal makes, who can read it, what is proposed to be
+public, and what a deletion request could reach.
+
+Why now: reputation has to be checkable by anyone from the record, with no
+trust in Dulybound (Dan, 2026-12-18). Today nothing in the public log can be
+read by an outsider, so some data has to become public. This says which.
+
+## The rule proposed
+
+- **Public:** that a deal happened, between which identities, with which
+  paymaster and adjudicator, when, how it ended, and a price range the
+  paymaster states.
+- **Never public:** terms, prices, schedules, deliveries, what was said in a
+  dispute, a ruling's reasoning and shares.
+- **How:** some entry kinds are *public entries*. The log line for one holds
+  the plain SHA-256 of the signed entry and is marked public, and the record
+  serves the entry to anyone. Everything else stays as in design.md.
+- **Deleting still works.** The log holds only the hash, so a public entry
+  can be removed from where it is served and the log stays sound. A new
+  indexer then finds a line whose entry is gone, and its numbers differ from
+  an older indexer's. That is accepted. Copies others already took are out of
+  our reach.
+
+## Identities
+
+| What | Example | Sensitivity |
+|---|---|---|
+| A Dulybound handle | `ada@users.dulybound.org` | A pseudonym. Personal data only while Dulybound holds the link to the person. |
+| An agent's identity | as the person's issuer names it | As the handle it acts for. |
+| An identity from elsewhere | `ada@gmail.com`, `ada@her-domain.org` | Can be a real address. Whoever uses one in a deal publishes it in that deal's public entries. |
+| A service's identity | `paymaster@dulybound.org` | Not personal. |
+| The sign-in email behind a handle | held by Dulybound's issuer | Personal. Never in an entry. |
+
+To check: that a Dulybound user's grant to their agent names the handle and
+not the sign-in email, so nothing in an entry's certificates leaks it.
+
+## Entries
+
+"Parties" below means the deal's two parties and the services it names.
+Dulybound's record sees every entry, because it applies the rules.
+
+| Data | In | Today | Proposed | Notes |
+|---|---|---|---|---|
+| Deal id | every entry | parties | **public** | A hash of the proposal; says nothing by itself. |
+| Proposer, acceptor; who pays, who is paid | `proposal` | parties | **public**, from `approved` | See "When a deal becomes public". |
+| Paymaster, adjudicator | `proposal` | parties | **public** | |
+| Witnesses named | `proposal` | parties | parties | |
+| Terms, or their hash | `proposal` | parties | parties | A `public`-mode proposal carries terms in the clear to the parties; still not public. |
+| Fees (paymaster's, adjudicator's) | `proposal` | parties | parties | The rates are on the services' cards anyway. |
+| Contribution (recipient, amount, percentage) | `proposal` | parties | parties | The amount would hint at the price. |
+| Payment mode (held or at completion) | `proposal` | parties | parties | |
+| Schedule (delivery, review, revisions) | `proposal` | parties | parties | |
+| Proposal expiry | `proposal` | parties | parties | |
+| That it was accepted | `acceptance` | parties | parties | Public once approved. |
+| That it was approved; hold placed | `approved` | parties | **public**: approved, and when. Hold: parties | |
+| That it was declined, and why | `declined` | parties | parties | A decline says something about the payer's money. |
+| Delivery's hash, which obligation | `delivery` | parties | parties | |
+| Acknowledgement | `acknowledgement` | parties | parties | The outcome shows in `paid`. |
+| Changes asked for (a note's hash) | `changes` | parties | parties | To decide: publish the count of revisions with the outcome. |
+| Handoffs and their receipts | `handoff`, `receipt` | parties | parties | |
+| That a dispute was raised, by whom | `dispute` | parties | **public**: that, who, when. Note: parties | Serial disputers should be visible. |
+| That it was opened; response window | `opened` | parties | parties | |
+| That the other side answered | `response` | parties | parties | |
+| Ruling: for payee, payer or split | `ruling` | parties | **public** | |
+| Ruling: shares, who pays the fee, reasoning, what was read | `ruling` | parties | parties | Shares would give the price away with the range. |
+| A change of adjudicator | `replace_adjudicator`, `adjudicator` | parties | **public**: the new adjudicator. Requests: parties | |
+| Missed delivery | `ended` | parties | **public** | |
+| Silence | `silence` | parties | parties | The outcome shows in `paid`. |
+| Paid: how accepted, late or not, price range, currency | `paid` | parties | **public** | The range is the paymaster's statement, see "Derived". |
+| Charge failed | `failed` | parties | parties | Public only when it becomes `unpaid`. |
+| Unpaid: debtor, creditor, range, currency | `unpaid` | parties | **public** | |
+| Settled; refunded | `settled`, `refunded` | parties | **public** | |
+| The signer's identity | every entry | parties | public on public entries | |
+| The signer's certificates and grant (issuer, keys, the identity acted for, scopes, expiry) | every signed entry | parties | public on public entries, and on the party entries they carry | Needed to check the signature. See below. |
+
+**Finding the parties.** A deal's `approved` carries its signed proposal, so
+that is where a reader learns who the parties are. Later public entries name
+only the deal. The formats are in [entries.md](entries.md), "Public entries,
+and two halves".
+
+**Parties' own signatures are public too.** A service saying "these two made
+a deal" is only that service's word, and reputation should not rest on it.
+So a public entry carries the party entries it rests on, as signed:
+
+- `approved` carries the signed `proposal` and `acceptance`. Anyone can check
+  that both parties agreed, without trusting the paymaster or Dulybound.
+- `opened` carries the signed `dispute`.
+
+For that, a `proposal` is signed in two halves: a public half (the parties,
+who pays, the paymaster, the adjudicator) and a salted hash of the private
+half (terms, fees, contribution, payment, schedule, expiry). Publishing the
+signed proposal then shows only the public half. `acceptance` and `dispute`
+hold nothing private already: a deal id, and a note's hash, which gets a salt.
+
+What this makes public: each party's certificates and grant, so its issuer,
+its keys, its scopes, and the identity it acts for. With handles that is a
+pseudonym, and it is the link reputation needs: agents are cheap to make, so
+a score has to attach to the person's handle, and the grant is what proves
+the agent acted for it.
+
+### When a deal becomes public
+
+Decided (Dan, 2026-12-18): at `approved`. Both parties have signed by then
+and a paymaster has agreed to it. Publishing at `proposal` would be
+acceptable too, but it would let one party put another's name in the public
+log unasked. A deal that is proposed and then
+expires, goes unaccepted or is declined never shows.
+
+## Content
+
+Held in the store, encrypted under the deal key, which the store holds.
+
+| Data | Who reads | Proposed | Personal data |
+|---|---|---|---|
+| Terms (money part, and the rest) | parties; the paymaster needs only the money part | no change | Free text: may hold anything |
+| Deliveries | parties | no change | May hold anything, and other people's data |
+| Handoff content and manifests | parties | no change | Same |
+| Notes (changes, dispute, response) | the two parties and the adjudicator; as built, the paymaster too | fix as built | Free text |
+| A ruling's reasoning | parties | no change | May quote any of the above |
+| The deal key | parties, the store | no change | No |
+
+None of this is public, in any version.
+
+## Outside the record
+
+| Data | Held by | Who sees it | Personal data |
+|---|---|---|---|
+| Public log lines (time, tag, hash) | log, gate, witness | anyone | No: unlinkable once the deal's key and entries are gone |
+| Receipts | store; parties' own copies | parties; with public entries, anyone | No |
+| Stamps; who asked for one | gate | gate | The asker's identity |
+| Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
+| Sealing-key statements | relay | anyone | An identity and its certificates |
+| A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
+| Handle to sign-in email | Dulybound's issuer | Dulybound | Yes |
+| Agents a person has, sessions | the Dulybound app, the MCP server | the person | Yes |
+| What a service keeps of deals it was named in | each service's own store | that service | Copies of the above |
+| Server logs (addresses, times) | every service | its operator | Yes |
+
+## Derived
+
+| Data | Made by | From | Public |
+|---|---|---|---|
+| Price range (`value_band`) | the paymaster, in `paid` and `unpaid` | the money terms it was shown | Yes. Its statement; the log cannot check it without the price, which it has. Proposal: the log checks it |
+| Late or not | the paymaster, in `paid` | the log's times | Yes |
+| How long a deal took | anyone | times of public entries | Yes |
+| Counts and rates per identity (deals, paid, unpaid, disputes raised, rulings won and lost, missed deliveries) | any indexer | public entries | Yes |
+| A reputation score | any indexer | the counts | Yes. Not one number everyone must agree on: an indexer publishes how it counts |
+| Who deals with whom | anyone | public entries | Yes. A cost of making parties public |
+| Lists and stats in the app | Dulybound's indexer | public entries; a person's own deals under their grant | As the app shows them |
+
+## Deletion
+
+What a request could reach, and what happens to it.
+
+| Data | Can be deleted | Effect |
+|---|---|---|
+| Content (terms, deliveries, notes, reasoning) | Yes, from the store | Entries keep the hash. The other party and named services may hold copies: the request is passed on |
+| Private entries | Yes, with the deal's key | The log lines become unlinkable |
+| Public entries | Yes, from where the record serves them | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
+| The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
+| Account and payment data | Subject to what the paymaster must keep by law | Outside the record |
+| Relay messages | Expire by themselves | |
+| Server logs | By retention period | |
+
+Decided (Dan, 2026-12-18):
+
+- **All or nothing.** Deletion exists to meet laws such as the EU's right to
+  erasure, not to tidy a history. Public entries are deleted for a whole
+  identity at once, and the identity is retired with them.
+- **Withholding is not guarded against.** Dulybound could stop serving an
+  entry and call it deleted. Nothing is built to catch that.
+
+Deferred: a public entry names two parties, so deleting it for one removes a
+fact about the other. A redacted copy could stay served, though it would no
+longer match its hash in the log. Until that is worked out, the entry goes.
+
+Whether any of this meets a given law is not settled here.
+
+## Price ranges
+
+Agreed (Dan, 2026-12-18): the five ranges the paymaster states today, plus
+one at the bottom, since agents make very small deals. By the amount charged, in the
+deal's currency: `lt1`, `1-10`, `10-100`, `100-1k`, `1k-10k`, `gte10k`. A
+lower edge is inside its range (10.00 is `10-100`). The log sees the price,
+so it refuses a `paid` or `unpaid` whose range is wrong.
+
+## Open questions
+
+1. Checking a public entry years later needs its issuer's key as it was
+   then (entries.md, open question 3). With outsiders checking, the proof
+   should be kept with the entry.
+2. Redacted copies of a public entry after one party's deletion (deferred).
+3. Warning people whose identity is a real address (deferred, Dan).
+
+Left out for now: how many revisions a deal had. Making something public
+later is easy; taking it back is not.

@@ -1,6 +1,9 @@
 # The Dulybound record: design
 
-Draft 3, 2026-12-18. For review; nothing here is built.
+Draft 4, 2026-12-18. For review. Draft 4 adds public entries, so that
+reputation can be checked by anyone, and brings the lists in line with
+[entries.md](entries.md), [data.md](data.md) and
+[architecture.md](architecture.md).
 
 The record is the list of everything that happened in every deal: who
 proposed what, who accepted, what was delivered, who was paid, who disputed,
@@ -25,6 +28,9 @@ Promises:
   receipt is issued, in about a second.
 - **Nothing in a deal is hidden from its parties.** A party can list every
   entry of its deal from public data and know the list is complete.
+- **Reputation can be checked by anyone.** Who made a deal, through which
+  paymaster and adjudicator, and how it ended are public, with the parties'
+  own signatures. Terms, prices and content never are.
 - **Personal data can be deleted.** The log holds only hashes.
 
 Does not promise:
@@ -126,6 +132,10 @@ Limits:
    two values that look random and can no longer be linked to anything.
 3. A party that kept its own copies and receipts can still prove them.
 
+Public entries are deleted only for a whole identity at once, which is then
+retired. The lines stay, with nothing served behind them. An indexer that
+starts later counts differently from one that read them; that is accepted.
+
 ## The pieces
 
 ### The log
@@ -142,8 +152,15 @@ tag      32 bytes   HMAC(deal key, deal id, entry number in the deal)
 hash     32 bytes   HMAC(deal key, the signed entry)
 ```
 
-The public sees how many entries there were and when. It cannot tell which
-lines belong to one deal, who wrote them, or what they say.
+Version 1 is a private entry's line. The public sees that there was an
+entry and when. It cannot tell which lines belong to one deal, who wrote
+them, or what they say.
+
+Version 2 is a public entry's line: the same, but `hash` is the plain
+SHA-256 of the signed entry, which the record serves to anyone. An outsider
+checks the entry against the line, and its signatures against their issuers.
+Public entries name their deal, so an outsider can follow a deal's public
+entries but not find its private ones.
 
 ### Signed states and receipts
 
@@ -175,9 +192,14 @@ by the line's time.
 ### Entries
 
 Typed, and only what a deal needs: `proposal`, `acceptance`, `approved`,
-`delivery`, `accepted`, `changes`, `dispute`, `ruling`, `charged`, `ended`,
-and a few more to be listed in the entry spec. No paths, no general objects,
-no policies.
+`declined`, `delivery`, `acknowledgement`, `changes`, `silence`, `dispute`,
+`opened`, `response`, `ruling`, `paid`, `ended` and a few more, all listed in
+[entries.md](entries.md). No paths, no general objects, no policies.
+
+Entries written by services that say how a deal stands (`approved`, `paid`,
+`unpaid`, `ended`, a ruling's direction) are public. A public entry can keep
+part of its body private, as a salted hash. `approved` carries the parties'
+signed proposal and acceptance, so the public can check that both agreed.
 
 An entry holds the deal id, its kind, hashes of any content it refers to
 (terms, a delivery), the signer's BrowserID certificate chain, and the
@@ -215,7 +237,8 @@ Who can read what:
 | data | Dulybound | parties and named services | the public |
 |---|---|---|---|
 | Log lines (time, tag, hash) | yes | yes | yes |
-| Entries (who, what kind, money and schedule, hashes) | yes: it must apply the rules | yes | no |
+| Private entries, and the private half of public ones (money and schedule, hashes) | yes: it must apply the rules | yes | no |
+| Public entries (parties, paymaster, adjudicator, outcome, price range) | yes | yes | yes, from `approved` |
 | Content (full terms, deliveries) | yes by default | yes | no |
 
 Content at rest is encrypted under the deal key, which the store holds. So
@@ -279,13 +302,15 @@ from the log's.
 
 ## What is kept, what goes
 
-Kept: BrowserID identities and grants; the paymaster, the judge and the
-relay; the agreement rules; the MCP tools. The SDK's chain layer is
-replaced; `await_change` becomes a wait on the log.
+Kept: BrowserID identities and grants, and the agreement rules.
+
+Written fresh on the record, on one SDK ([architecture.md](architecture.md)):
+the paymaster, the adjudicator, the indexer, the relay and the MCP server.
+The indexer reads public entries, like anyone can.
 
 Gone for Dulybound: the SBO daemon, Avail and TurboDA, preconfirmations,
-provisional approvals, the separate indexer (the store answers its
-questions), the forum on the record.
+provisional approvals, attestations, the manager as a web service, the forum
+on the record.
 
 SBO and mingo are not touched by this. Nothing is carried over: there are
 only test deals, so the record starts with empty databases.
@@ -336,6 +361,8 @@ Where the code is behind this design:
 - **The gate hands lines to the log with a token** the log gave it.
 - **Notes are readable by the paymaster** too, not only the parties and the
   adjudicator.
+- **Public entries, two-half bodies, `declined`, `silence`, the approval
+  window and the entries feed** are not built.
 - **A stamped line's hash is of the dispute entry, not its signed form**, so
   the buyer's agent can sign the dispute again when the log takes it. This
   one is a change to the design, not a gap.
@@ -373,6 +400,12 @@ Dan, 2026-12-18:
 - The forum is not part of the record.
 - One witness and one gate at first, run by Dulybound.
 - No migration from SBO.
+- Some entries are public, from `approved`, carrying the parties' signed
+  entries; never terms or prices. Reputation is worked out from them by
+  anyone.
+- Deleting public entries is all or nothing for an identity. Withholding by
+  Dulybound is not guarded against.
+- No sealed content in the first version.
 
 ## Sources
 

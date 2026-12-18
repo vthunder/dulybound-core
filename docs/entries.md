@@ -1,6 +1,7 @@
 # Entries: what a deal is made of
 
-Draft 1, 2026-12-18. Companion to [design.md](design.md). It carries over
+Draft 2, 2026-12-18. Companion to [design.md](design.md) and
+[data.md](data.md), which says what is public and why. It carries over
 the rules deals follow today ([notes/deal-rules-on-sbo.md](notes/deal-rules-on-sbo.md))
 and says where they change.
 
@@ -17,7 +18,7 @@ be worked out from its entries and the time alone.
 |---|---|---|---|
 | 0 | `proposal` | proposer | it is the deal's first entry and has not expired |
 | 1 | `acceptance` | acceptor | there is a proposal, no acceptance, and it has not expired |
-| 2 | `approved` | paymaster | accepted, not yet approved |
+| 2 | `approved` | paymaster | accepted, not yet approved or declined, within the approval window |
 | 3 | `delivery` | payee | approved and awaiting delivery, before the delivery deadline |
 | 4 | `acknowledgement` | payer | a delivery is under review, before the review deadline |
 | 5 | `paid` | paymaster | the delivery was accepted |
@@ -28,13 +29,21 @@ After a `delivery`, the payer may write `changes` (before the review
 deadline, and at most `max_revisions` times). The deal is then awaiting
 delivery again, with a fresh delivery deadline counted from that entry.
 
+### Not approved
+
+The paymaster may write `declined`, with the reason, in place of `approved`.
+The deal is then over. If it writes neither within the approval window (one
+hour from the `acceptance`), the deal is over too, and the log refuses a
+later `approved`.
+
 ### Silence
 
 If the review deadline passes with no `acknowledgement`, `changes` or
-`dispute`, the delivery is accepted. No entry marks it: the paymaster's
-`paid` says `accepted: "silence"`. The log takes that `paid` only once the
-review deadline is 5 minutes past and no stamped dispute for the deal is in
-the log from before the deadline (design.md, "A refused dispute").
+`dispute`, the paymaster writes `silence`, and the delivery is accepted from
+that entry. The log takes it only once the review deadline is 5 minutes past
+and no stamped dispute for the deal is in the log from before the deadline
+(design.md, "A refused dispute"). The paymaster charges after the log has
+taken it, never before, then writes `paid` with `accepted: "silence"`.
 
 ### A missed delivery
 
@@ -78,8 +87,11 @@ that the held place lapses.
 ```
 
 - `deal` is absent on a `proposal`. A deal's id is `agr_` and the base64url
-  SHA-256 of the proposal's body in canonical JSON (RFC 8785): the same id
-  the same proposal has today.
+  SHA-256 of the proposal's body in canonical JSON (RFC 8785). The body's
+  shape is new (two halves, below), so ids differ from today's. A proposal
+  always has a private half, whose random salt makes every id different,
+  even for two proposals with the same details. The log refuses a proposal
+  whose id it already holds.
 - `by` is the identity that signs.
 - An entry carries no time and no number. The log sets both: the time is
   its line's, the number is its place in the deal.
@@ -103,7 +115,39 @@ nothing in it is revoked. Anyone holding the entry can check the signatures
 again later, as of the line's time.
 
 What a line holds of an entry is the hash, under the deal's key, of that
-signed object's bytes.
+signed object's bytes. For a public entry it is the plain SHA-256.
+
+## Public entries, and two halves
+
+Some kinds are public (marked in the tables below): the record serves the
+signed entry to anyone, and the entry's line says so. Reputation is worked
+out from these, by anyone. [data.md](data.md) has the reasons.
+
+A body can have two halves:
+
+```json
+"body": { "public":  { "outcome": "split" },
+          "private": "sha256:…" }
+```
+
+`private` is the hash of the private half: an object in canonical JSON with
+a `salt` of 32 random bytes in it. The private half travels with the entry to
+the log and is kept in the store for the deal's parties. Whoever reads only
+the signed entry learns the public half and nothing else. A body with no
+private fields has no `private`.
+
+A deal becomes public at `approved`, which carries the signed `proposal` and
+`acceptance` in a `carries` list beside its body. `opened` carries the
+signed `dispute` the same way. The log refuses one that does not carry the
+deal's own entries, byte for byte. So anyone can check, from public entries
+alone, that both parties signed the deal and that a party raised the
+dispute, and can work out the deal's id from the proposal.
+
+A later public entry names only its deal. A reader finds the parties in the
+deal's `approved`.
+
+A note (in `changes`, `dispute`, `response`) is stored with 32 random bytes
+in front of it, so its hash in an entry gives nothing away.
 
 ## Kinds
 
@@ -111,7 +155,7 @@ Party entries:
 
 | kind | by | body |
 |---|---|---|
-| `proposal` | proposer | `mode` (`commitment` or `public`), `commitment` or `terms`, `parties{proposer, acceptor}`, `roles{payer, payee}`, `adjudicator`, `paymaster`, `witnesses[]`, `fees{paymaster, adjudicator}`, `contribution`, `payment`, `schedule{deliver_secs, review_secs, max_revisions}`, `expires_at` |
+| `proposal` | proposer | public half: `parties{proposer, acceptor}`, `roles{payer, payee}`, `adjudicator`, `paymaster`. Private half: `mode` (`commitment` or `public`), `commitment` or `terms`, `witnesses[]`, `fees{paymaster, adjudicator}`, `contribution`, `payment`, `schedule{deliver_secs, review_secs, max_revisions}`, `expires_at` |
 | `acceptance` | acceptor | empty |
 | `delivery` | payee | `commitment` (hash of the content), `obligation?` |
 | `acknowledgement` | payer | empty |
@@ -126,26 +170,32 @@ Paymaster entries (by the paymaster the proposal names):
 
 | kind | body | when |
 |---|---|---|
-| `approved` | `held`, `hold_expires_at?` | accepted |
-| `ended` | `reason` (`missed`) | awaiting delivery, deadline passed |
-| `paid` | `accepted` (`acknowledged`, `silence`, `ruled`), `late`, `value_band`, `currency` | the delivery was accepted, or ruled |
-| `failed` | empty | a charge failed |
-| `unpaid` | `debtor`, `creditor`, `value_band`, `currency`, `ruled` | 7 days after `failed` |
-| `settled` | empty | after `unpaid` |
-| `refunded` | empty | a ruling for the payer, after a captured hold |
-| `adjudicator` | `from`, `to` | both parties named `to`; ruling window passed |
+| `approved` (public) | private half: `held`, `hold_expires_at?`. Carries the `proposal` and `acceptance` | accepted, within the approval window |
+| `declined` | `reason` | accepted, not yet approved |
+| `ended` (public) | `reason` (`missed`) | awaiting delivery, deadline passed |
+| `silence` | empty | under review, the review deadline 5 minutes past, no dispute stamped before it |
+| `paid` (public) | `accepted` (`acknowledged`, `silence`, `ruled`), `late`, `value_band`, `currency` | after an `acknowledgement`, a `silence` or a `ruling`, once the charge went through |
+| `failed` | empty | in place of `paid`, when the charge failed |
+| `unpaid` (public) | `debtor`, `creditor`, `value_band`, `currency`, `ruled` | 7 days after `failed` |
+| `settled` (public) | empty | after `unpaid` |
+| `refunded` (public) | empty | a ruling for the payer, after a captured hold |
+| `adjudicator` (public) | `from`, `to` | both parties named `to`; ruling window passed |
 
 Adjudicator entries (by the adjudicator the deal currently names):
 
 | kind | body | when |
 |---|---|---|
-| `opened` | `window_secs` | disputed, not yet opened |
-| `ruling` | `outcome` (`payee`, `payer`, `split`); the shares of a split, which side pays the adjudicator's fee and the reasoning, in the clear or `sealed` to the parties and the paymaster; `considered` (what it read) | disputed |
+| `opened` (public) | private half: `window_secs`. Carries the `dispute` | disputed, not yet opened |
+| `ruling` (public) | public half: `outcome` (`payee`, `payer`, `split`). Private half: the shares of a split, which side pays the adjudicator's fee, the reasoning's hash, `considered` (what it read) | disputed |
 
 Content (terms, a delivery, a note, a ruling's reasoning) is never in an
 entry. The entry carries its hash, `sha256:` and hex, of the bytes as
 stored. Terms keep today's two-part commitment, so a paymaster can be shown
 the money part alone.
+
+`value_band` is the range the amount charged falls in, in the deal's
+currency: `lt1`, `1-10`, `10-100`, `100-1k`, `1k-10k`, `gte10k`. A lower edge
+is inside its range. The log knows the price and refuses a wrong range.
 
 A proposal's `contribution` is `{recipient, fn: "max", amount, percentage}`,
 with `amount` at least 0.01 and `percentage` at least 0.01: the floor SBO's
@@ -158,10 +208,10 @@ All times are the log's. With A the time of `approved`:
 - **Awaiting delivery** from A, or from the latest `changes`. Deadline:
   that time + `deliver_secs`.
 - **Under review** from the `delivery`. Deadline: its time + `review_secs`.
-- **Accepted** by an `acknowledgement`, or by silence at the review
-  deadline.
+- **Accepted** by an `acknowledgement`, or by the paymaster's `silence`.
 - **Disputed** from a `dispute`. Deadlines stop.
-- **Ended** by `ended`, or by a proposal that expired unaccepted.
+- **Ended** by `ended` or `declined`, by a proposal that expired unaccepted,
+  or by an acceptance not approved within the hour.
 
 An entry at exactly its deadline is in time.
 
@@ -186,7 +236,8 @@ All under `/v1`. Reads carry `Authorization: BrowserID <presentation>`, a
 presentation for the log's address; under a grant, it needs the scope
 `record:read` or `record:write`.
 
-- `POST /v1/entries`: a signed entry (and, with a proposal, the deal's key).
+- `POST /v1/entries`: a signed entry, its private half if it has one, and
+  with a proposal the deal's key.
   Answers with its number in the deal, its line and its receipt, or a
   refusal that says which rule.
 - `GET /v1/deals/{id}`: the deal's entries, receipts, key and state, for
@@ -195,6 +246,10 @@ presentation for the log's address; under a grant, it needs the scope
 - `GET /v1/time`: the log's clock.
 - `GET /v1/deals`: the caller's deals, and the deals that name the caller
   as paymaster or adjudicator.
+- `GET /v1/entries?after=<cursor>&wait=<secs>`: new entries in all of those
+  deals, in the log's order. What a service's hooks run from.
+- `GET /v1/public?after=<place>&wait=<secs>` and `GET /v1/public/{place}`:
+  public entries with their receipts, in the log's order. No sign-in.
 - `PUT`, `GET` and `DELETE /v1/deals/{id}/content/{hash}`: content, at most
   1 MiB, checked against its hash on the way in. Whoever put it there can
   delete it; the entry that names its hash stays.
@@ -208,7 +263,6 @@ presentation for the log's address; under a grant, it needs the scope
 3. **Checking an old entry's signer without the issuer.** An entry's
    certificates name an issuer whose key is found through DNS. To check an
    entry years later the DNSSEC proof would have to be kept with it.
-4. **Attestations** (settled, debt, ruled) lived on SBO beside deals. They
-   can be derived from the record; where reputation is computed is not
-   decided here.
+4. **Attestations** (settled, debt, ruled) lived on SBO beside deals. Public
+   entries replace them: anyone works reputation out from those. Decided.
 5. **Rate limits** on opening deals, per person.
