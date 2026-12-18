@@ -1,14 +1,20 @@
 //! Deals over HTTP: writing entries, reading a deal, its content
 //! (docs/entries.md, "Reading and writing").
 //!
-//! - `POST /v1/entries`: a signed entry, and with a proposal the deal's key.
+//! - `POST /v1/entries`: a signed entry, its private half if it has one, and
+//!   with a proposal the deal's key.
 //! - `GET /v1/time`: the record's clock, which every deadline is read against.
 //! - `GET /v1/deals`: the caller's deals.
 //! - `GET /v1/deals/{id}`: a deal's entries, receipts, key and state.
 //!   `?after=<n>&wait=<secs>` waits for an entry past `n`.
 //! - `PUT`, `GET`, `DELETE /v1/deals/{id}/content/{hash}`.
 //!
-//! Reads carry `Authorization: BrowserID <presentation>`, a presentation for
+//! - `GET /v1/public?after=<place>&wait=<secs>`, `GET /v1/public/{place}`:
+//!   public entries with their receipts, for anyone.
+//! - `POST /v1/retired`: for operators; withdraws an identity's public
+//!   entries, all at once.
+//!
+//! Reads of a deal carry `Authorization: BrowserID <presentation>`, a presentation for
 //! the record's address.
 
 use std::collections::HashMap;
@@ -22,7 +28,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
-use record_core::deal::{deal_digest, deal_id, Deal, Entry, Kind, Refusal};
+use record_core::deal::{canonical, deal_digest, deal_id, Deal, Entry, Kind, Refusal};
+use record_core::full::Full;
+use record_core::public::line_hash;
 use record_core::tags::{commitment, entry_tag, stamp_commitment, stamp_tag};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -30,13 +38,15 @@ use sha2::{Digest, Sha256};
 
 use crate::clock::now_ms;
 use crate::sequencer::{Rejected, Sequencer, Submission};
-use crate::signed::{Signed, Verify, Who, READ, WRITE};
-use crate::store::Store;
+use crate::signed::{mark, Signed, Verify, Who, READ, WRITE};
+use crate::store::{New, Place, Store};
 
 /// The most one piece of content may weigh.
 pub const CONTENT_MAX: usize = 1024 * 1024;
 /// The longest a read waits for a new entry.
 const WAIT_MAX: u64 = 60;
+/// The most entries one answer of a feed holds.
+const PAGE: u64 = 50;
 
 pub struct Deals {
     sequencer: Sequencer,
@@ -45,6 +55,8 @@ pub struct Deals {
     /// One writer at a time for each deal.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     changed: tokio::sync::Notify,
+    /// Lets an operator retire an identity. Empty: off.
+    admin_token: String,
 }
 
 fn refusal(rule: &'static str, detail: impl Into<String>) -> Refusal {
@@ -73,7 +85,14 @@ fn members<'a>(state: &'a Deal, entry: &'a Entry, who: &'a Who) -> Vec<&'a str> 
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), admin_token: String::new() }
+    }
+
+    /// Lets whoever has `token` retire an identity.
+    #[must_use]
+    pub fn with_admin(mut self, token: String) -> Self {
+        self.admin_token = token;
+        self
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
@@ -102,10 +121,16 @@ impl Deals {
     ///
     /// A refusal names the rule; `unavailable` means the log or the store
     /// failed and the entry may be sent again.
-    pub async fn submit(&self, signed: &Signed, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
+    pub async fn submit(&self, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
+        let full = Full::open(signed, private)?;
         let bytes = signed.bytes();
+        let named = |path: &str| full.plain(path).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (one, other) = if entry.kind == Kind::Proposal { (named("/parties/proposer"), named("/parties/acceptor")) } else { Default::default() };
+        if self.store().is_retired(&[&who.actor, &who.person, &one, &other]).map_err(|e| down(&e))? {
+            return Err(refusal("retired", "an identity in this entry was retired"));
+        }
         let (id, digest) = match (&entry.kind, &entry.deal) {
             (Kind::Proposal, None) => (deal_id(&entry.digest()), entry.digest()),
             (Kind::Proposal, Some(_)) => return Err(refusal("bad_entry", "a proposal has no deal member")),
@@ -139,16 +164,19 @@ impl Deals {
         });
         let n = state.as_ref().map_or(0, |s| s.entries);
 
-        self.store().keep(&id, n, &bytes, &who.person, state.is_none().then_some(&key)).map_err(|e| down(&e))?;
+        let half = full.private.as_ref().map(canonical);
+        let new = New { signed: &bytes, person: &who.person, private: half.as_deref(), public: entry.kind.is_public(), mark: mark(&signed.presentation) };
+        self.store().keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| down(&e))?;
         let check = {
-            let (entry, state) = (entry.clone(), state.clone());
+            let (full, state) = (full.clone(), state.clone());
             Box::new(move |t: u64| match (&state, held) {
-                (Some(state), Some(hash)) => state.clone().fill(&entry, &hash, t).map(|_| ()),
-                (Some(state), None) => state.admit(&entry, t),
-                (None, _) => Deal::open(&entry, t).map(|_| ()),
+                (Some(state), Some(hash)) => state.clone().fill(&full, &hash, t).map(|_| ()),
+                (Some(state), None) => state.admit(&full, t),
+                (None, _) => Deal::open(&full, t).map(|_| ()),
             })
         };
-        let submission = Submission { kind: record_core::Kind::Entry, time_ms: None, tag: entry_tag(&key, &digest, n), hash: commitment(&key, &bytes), check: Some(check) };
+        let (kind, hash) = if entry.kind.is_public() { (record_core::Kind::Public, line_hash(signed)) } else { (record_core::Kind::Entry, commitment(&key, &bytes)) };
+        let submission = Submission { kind, time_ms: None, tag: entry_tag(&key, &digest, n), hash, check: Some(check) };
         let placed = match self.sequencer.submit(submission).await {
             Ok(p) => p,
             Err(rejected) => {
@@ -165,9 +193,9 @@ impl Deals {
         // The line has its place, at the time the check passed for.
         let time_ms = placed.line.time_ms;
         let state = match (state, held) {
-            (Some(mut s), Some(hash)) => s.fill(&entry, &hash, time_ms).map(|_| s),
-            (Some(mut s), None) => s.apply(&entry, time_ms).map(|()| s),
-            (None, _) => Deal::open(&entry, time_ms),
+            (Some(mut s), Some(hash)) => s.fill(&full, &hash, time_ms).map(|_| s),
+            (Some(mut s), None) => s.apply(&full, time_ms).map(|()| s),
+            (None, _) => Deal::open(&full, time_ms),
         }
         .map_err(|e| refusal("unavailable", format!("a placed entry no longer fits: {e}")))?;
         self.store().placed(&id, n, placed.index, time_ms, &state, &members(&state, &entry, &who)).map_err(|e| down(&e))?;
@@ -186,23 +214,32 @@ impl Deals {
         for p in pending {
             let found = (|| {
                 let signed: Signed = serde_json::from_slice(&p.signed).ok()?;
-                let entry = signed.entry().ok()?;
+                let full = Full::open(&signed, p.private.as_deref().and_then(|h| serde_json::from_str(h).ok())).ok()?;
                 let tag = entry_tag(&p.key, &deal_digest(&p.deal)?, p.n);
                 let (index, line) = self.sequencer.read(|l| l.find_tag(&tag, 0)).ok()??;
-                Some((entry, index, line))
+                Some((full, index, line))
             })();
-            let Some((entry, index, line)) = found else {
+            let Some((full, index, line)) = found else {
                 tracing::warn!(deal = p.deal, n = p.n, "an entry never reached the log; forgotten");
                 self.store().forget(&p.deal, p.n)?;
                 continue;
             };
             let state = match self.store().deal(&p.deal)? {
-                Some((_, Some(mut s))) => s.apply(&entry, line.time_ms).map(|()| s),
-                _ => Deal::open(&entry, line.time_ms),
+                Some((key, Some(mut s))) => {
+                    let digest = deal_digest(&p.deal).expect("checked above");
+                    self.holds(&key, &digest, &mut s);
+                    let hash = stamp_commitment(&key, &full.entry.bytes());
+                    if full.entry.kind == Kind::Dispute && s.holds.iter().any(|h| !h.filled && h.hash == hash) {
+                        s.fill(&full, &hash, line.time_ms).map(|_| s)
+                    } else {
+                        s.apply(&full, line.time_ms).map(|()| s)
+                    }
+                }
+                _ => Deal::open(&full, line.time_ms),
             }
             .map_err(|e| anyhow::anyhow!("deal {} entry {}: in the log, but does not fit: {e}", p.deal, p.n))?;
-            let who = Who { actor: entry.by.clone(), person: p.person.clone(), scopes: Vec::new() };
-            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &entry, &who))?;
+            let who = Who { actor: full.entry.by.clone(), person: p.person.clone(), scopes: Vec::new() };
+            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &who))?;
             tracing::info!(deal = p.deal, n = p.n, index, "an entry placed before a stop is now in its deal");
         }
         Ok(())
@@ -214,6 +251,13 @@ impl Deals {
             return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "send Authorization: BrowserID <presentation>"));
         };
         let who = self.verify.presentation(presentation.trim()).await.map_err(|e| refuse(StatusCode::UNAUTHORIZED, "bad_presentation", e))?;
+        // A presentation that came in with an entry is in the hands of
+        // whoever read that entry.
+        match self.store().is_spent(&mark(presentation.trim())) {
+            Ok(false) => {}
+            Ok(true) => return Err(refuse(StatusCode::UNAUTHORIZED, "spent_presentation", "this presentation signed an entry, so others hold it; make a fresh one to read with")),
+            Err(e) => return Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string())),
+        }
         if !who.may(scope) && !who.may(WRITE) {
             return Err(refuse(StatusCode::FORBIDDEN, "no_scope", format!("the grant does not carry {scope}")));
         }
@@ -242,11 +286,86 @@ impl Deals {
             .into_iter()
             .map(|e| {
                 let receipt = e.index.and_then(|i| self.sequencer.read(|l| l.receipt(i)).ok());
-                json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "person": e.person, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "receipt": receipt })
+                json!({ "n": e.n, "index": e.index, "time_ms": e.time_ms, "person": e.person, "signed": serde_json::from_slice::<Value>(&e.signed).unwrap_or(Value::Null), "private": e.private.as_deref().and_then(|h| serde_json::from_str::<Value>(h).ok()), "receipt": receipt })
             })
             .collect();
         let now = now_ms();
         Ok(Some(json!({ "id": id, "key": BASE64_URL_SAFE_NO_PAD.encode(key), "time_ms": now, "status": state.status(now), "deal": state, "entries": entries })))
+    }
+
+    /// The place below which feeds may read: every entry before it is in the
+    /// store, with a receipt. An entry is in the log a moment before the
+    /// store hears of its place, and a reader whose cursor had passed it
+    /// would never see it. Call with the store locked.
+    fn settled(&self, store: &Store) -> anyhow::Result<u64> {
+        let mut below = self.sequencer.read(|l| l.published())?.map_or(0, |s| s.size);
+        for p in store.pending()? {
+            let Some(digest) = deal_digest(&p.deal) else { continue };
+            if let Some((index, _)) = self.sequencer.read(|l| l.find_tag(&entry_tag(&p.key, &digest, p.n), 0))? {
+                below = below.min(index);
+            }
+        }
+        Ok(below)
+    }
+
+    /// A page of public entries after `after`, and the cursor to go on from.
+    fn public_page(&self, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+        let store = self.store();
+        let below = self.settled(&store)?;
+        let found = store.public(after, below, PAGE)?;
+        drop(store);
+        let next = if found.len() as u64 == PAGE { found.last().map(|e| e.index) } else { below.checked_sub(1).max(after) };
+        let entries = found.into_iter().map(|e| self.public_item(&e)).collect::<anyhow::Result<Vec<_>>>()?;
+        Ok((entries, next))
+    }
+
+    fn public_item(&self, e: &crate::store::PublicEntry) -> anyhow::Result<Value> {
+        let receipt = self.sequencer.read(|l| l.receipt(e.index))?;
+        Ok(json!({ "index": e.index, "time_ms": e.time_ms, "signed": serde_json::from_slice::<Value>(&e.signed)?, "receipt": receipt }))
+    }
+
+    /// Retires an identity: the public entries of every deal it was a party
+    /// to, itself or through an agent acting for it, are served no more, and
+    /// the log takes nothing further from it. Says how many deals.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub fn retire(&self, identity: &str) -> anyhow::Result<usize> {
+        let mut store = self.store();
+        let mut deals = Vec::new();
+        for l in store.deals_of(&[identity], u64::MAX >> 1)? {
+            let t = &l.state.terms;
+            let mut party = [&t.proposer, &t.acceptor].contains(&&identity.to_owned());
+            if !party {
+                for e in store.entries(&l.deal, None)?.into_iter().filter(|e| e.person == identity) {
+                    let by = serde_json::from_slice::<Signed>(&e.signed)?.entry().map(|e| e.by).unwrap_or_default();
+                    party |= by == t.proposer || by == t.acceptor;
+                }
+            }
+            if party {
+                deals.push(l.deal);
+            }
+        }
+        store.retire(identity, &deals)?;
+        Ok(deals.len())
+    }
+
+    /// Whether `hash` is a note's, and `who` is here only as the paymaster:
+    /// notes are between the parties and the adjudicator.
+    fn note_hidden(&self, deal: &str, hash: &str, who: &Who) -> anyhow::Result<bool> {
+        let store = self.store();
+        let Some((_, Some(state))) = store.deal(deal)? else { return Ok(false) };
+        if who.actor != state.terms.paymaster || who.actor == state.adjudicator {
+            return Ok(false);
+        }
+        for e in store.entries(deal, None)? {
+            let entry = serde_json::from_slice::<Signed>(&e.signed)?.entry();
+            if entry.is_ok_and(|e| matches!(e.kind, Kind::Changes | Kind::Dispute | Kind::Response) && e.body.get("note").and_then(Value::as_str) == Some(hash)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -256,9 +375,9 @@ fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Respons
 
 fn refused(r: &Refusal) -> Response {
     let status = match r.rule {
-        "bad_entry" | "bad_proposal" | "bad_schedule" | "bad_contribution" | "no_key" => StatusCode::BAD_REQUEST,
+        "bad_entry" | "bad_proposal" | "bad_schedule" | "bad_contribution" | "bad_price" | "bad_private" | "bad_carries" | "wrong_band" | "no_key" => StatusCode::BAD_REQUEST,
         "bad_presentation" | "bad_signature" | "wrong_signer" => StatusCode::UNAUTHORIZED,
-        "no_scope" => StatusCode::FORBIDDEN,
+        "no_scope" | "retired" => StatusCode::FORBIDDEN,
         "no_deal" => StatusCode::NOT_FOUND,
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::CONFLICT,
@@ -270,6 +389,9 @@ pub fn router(deals: Arc<Deals>) -> Router {
     Router::new()
         .route("/v1/time", get(|| async { Json(json!({ "time_ms": now_ms() })) }))
         .route("/v1/entries", post(write))
+        .route("/v1/public", get(public))
+        .route("/v1/public/{place}", get(public_at))
+        .route("/v1/retired", post(retire))
         .route("/v1/deals", get(list))
         .route("/v1/deals/{id}", get(read))
         .route("/v1/deals/{id}/content/{hash}", get(content).put(put_content).delete(delete_content))
@@ -280,6 +402,8 @@ pub fn router(deals: Arc<Deals>) -> Router {
 struct Write {
     #[serde(flatten)]
     signed: Signed,
+    /// The entry's private half, for the kinds that have one.
+    private: Option<Value>,
     /// With a proposal: the deal's key, 32 bytes, base64url.
     key: Option<String>,
 }
@@ -290,7 +414,7 @@ async fn write(State(deals): State<Arc<Deals>>, Json(b): Json<Write>) -> Respons
         Some(k) => k,
         None => None,
     };
-    match deals.submit(&b.signed, key).await {
+    match deals.submit(&b.signed, b.private, key).await {
         Ok(t) => {
             let status = t.state.status(now_ms());
             Json(json!({ "deal": t.deal, "n": t.n, "index": t.index, "time_ms": t.time_ms, "line": BASE64_STANDARD.encode(&t.line), "receipt": t.receipt, "status": status })).into_response()
@@ -307,6 +431,61 @@ async fn list(State(deals): State<Arc<Deals>>, headers: HeaderMap) -> Response {
     let now = now_ms();
     match deals.store().deals_of(&[&who.actor, &who.person], 200) {
         Ok(found) => Json(json!({ "deals": found.iter().map(|l| json!({ "id": l.deal, "status": l.state.status(now), "entries": l.state.entries, "updated_ms": l.updated_ms, "terms": l.state.terms })).collect::<Vec<_>>() })).into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+/// Waits until `page` has entries or `wait` seconds are up, and answers
+/// `{entries, next, time_ms}`.
+async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(Vec<Value>, Option<u64>)>) -> Response {
+    let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
+    loop {
+        let changed = deals.changed.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        match page() {
+            Ok((entries, next)) => {
+                if !entries.is_empty() || tokio::time::timeout_at(until, changed).await.is_err() {
+                    return Json(json!({ "entries": entries, "next": next, "time_ms": now_ms() })).into_response();
+                }
+            }
+            Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+        }
+    }
+}
+
+async fn public(State(deals): State<Arc<Deals>>, Query(q): Query<ReadQuery>) -> Response {
+    feed(&deals, &q, || deals.public_page(q.after)).await
+}
+
+async fn public_at(State(deals): State<Arc<Deals>>, Path(place): Path<u64>) -> Response {
+    let found = deals.store().at(place);
+    match found {
+        Ok(Place::Public(e)) => match deals.public_item(&e) {
+            Ok(item) => Json(item).into_response(),
+            Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+        },
+        Ok(Place::Withdrawn) => refuse(StatusCode::GONE, "withdrawn", "a party to this entry's deal was retired; the line stays, the entry is served no more"),
+        Ok(Place::NotPublic) => refuse(StatusCode::NOT_FOUND, "not_public", "no public entry has that place"),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct Retire {
+    identity: String,
+}
+
+async fn retire(State(deals): State<Arc<Deals>>, headers: HeaderMap, Json(b): Json<Retire>) -> Response {
+    let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
+    if deals.admin_token.is_empty() || given != Some(deals.admin_token.as_str()) {
+        return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "retiring an identity needs the admin token");
+    }
+    match deals.retire(&b.identity) {
+        Ok(n) => {
+            tracing::info!(deals = n, "an identity was retired");
+            Json(json!({ "retired": b.identity, "deals": n })).into_response()
+        }
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
 }
@@ -363,8 +542,14 @@ async fn put_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((
 }
 
 async fn content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((id, hash)): Path<(String, String)>) -> Response {
-    if let Err(r) = deals.reader(&headers, &id).await {
-        return r;
+    let who = match deals.reader(&headers, &id).await {
+        Ok(w) => w,
+        Err(r) => return r,
+    };
+    match deals.note_hidden(&id, &hash, &who) {
+        Ok(false) => {}
+        Ok(true) => return refuse(StatusCode::FORBIDDEN, "not_yours", "notes are read by the two parties and the adjudicator"),
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
     match deals.store().content(&id, &hash) {
         Ok(Some(bytes)) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),

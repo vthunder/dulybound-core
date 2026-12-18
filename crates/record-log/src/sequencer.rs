@@ -215,7 +215,7 @@ fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Repl
             let _ = reply.send(Err(Rejected::Refused(refusal)));
             continue;
         }
-        if s.kind == Kind::Entry {
+        if s.kind != Kind::Stamped {
             floor = time_ms;
         }
         lines.push(Line { kind: s.kind, time_ms, tag: s.tag, hash: s.hash });
@@ -237,7 +237,7 @@ fn last_entry_time(log: &Log, size: u64) -> Result<u64, LogError> {
     while i > 0 {
         i -= 1;
         if let Some(l) = log.line(i)? {
-            if l.kind == Kind::Entry {
+            if l.kind != Kind::Stamped {
                 return Ok(l.time_ms);
             }
         }

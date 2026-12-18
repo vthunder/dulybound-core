@@ -182,7 +182,7 @@ it can discriminate by identity but not by content. What limits the harm:
   service follows new entries without polling each deal.
 - **`declined`, `silence` and the approval window** (`docs/entries.md`).
 - **The relay** as a second app here.
-- **Public entries**: two-half bodies, version 2 lines, `approved` and
+- **Public entries**: two-half bodies, public lines, `approved` and
   `opened` carrying the parties' entries, and the public feed.
 - Still open from before, and needed before real money: `add-entries` for
   the gate, signed stamps, stamps only from signed-in identities, the gate

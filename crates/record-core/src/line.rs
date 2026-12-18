@@ -1,10 +1,12 @@
 //! One line of the log: 73 bytes.
 //!
 //! ```text
-//! kind    1 byte    1 = an entry, 2 = a stamped dispute
+//! kind    1 byte    1 = an entry, 2 = a stamped dispute,
+//!                   3 = a public entry
 //! time    8 bytes   UNIX milliseconds, big-endian
 //! tag    32 bytes   HMAC under the deal's key (see `tags`)
-//! hash   32 bytes   HMAC under the deal's key of the signed entry
+//! hash   32 bytes   HMAC under the deal's key of the signed entry; for a
+//!                   public entry, its plain SHA-256
 //! ```
 //!
 //! An entry's time is set by the log. A stamped dispute's time is set by the
@@ -23,6 +25,9 @@ pub enum Kind {
     /// A dispute handed to the gate because the log would not take it. Its
     /// time is the gate's.
     Stamped = 2,
+    /// An entry the log accepted that the record serves to anyone: its hash
+    /// is the plain SHA-256 of the signed entry. Its time is the log's.
+    Public = 3,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +58,7 @@ impl Line {
         let kind = match b[0] {
             1 => Kind::Entry,
             2 => Kind::Stamped,
+            3 => Kind::Public,
             _ => return None,
         };
         Some(Self {
@@ -86,7 +92,7 @@ mod tests {
     fn an_unknown_kind_or_a_wrong_length_is_not_a_line() {
         let mut b = Line { kind: Kind::Entry, time_ms: 1, tag: [0; 32], hash: [0; 32] }.to_bytes();
         assert!(Line::from_bytes(&b[..72]).is_none());
-        b[0] = 3;
+        b[0] = 4;
         assert!(Line::from_bytes(&b).is_none());
     }
 }

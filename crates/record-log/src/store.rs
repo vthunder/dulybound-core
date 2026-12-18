@@ -25,6 +25,26 @@ pub struct Stored {
     pub signed: Vec<u8>,
     /// The person the writer acted for.
     pub person: String,
+    /// The entry's private half, if it has one, canonical JSON.
+    pub private: Option<String>,
+}
+
+/// An entry the record serves to anyone.
+#[derive(Debug, Clone)]
+pub struct PublicEntry {
+    pub index: u64,
+    pub time_ms: u64,
+    pub signed: Vec<u8>,
+}
+
+/// What the record has for a place in the log, for anyone asking.
+#[derive(Debug, Clone)]
+pub enum Place {
+    Public(PublicEntry),
+    /// A public entry of an identity that was retired.
+    Withdrawn,
+    /// A private entry, a stamped line, or nothing.
+    NotPublic,
 }
 
 /// An entry handed to the log whose line the store has not heard of.
@@ -34,7 +54,18 @@ pub struct Pending {
     pub n: u64,
     pub signed: Vec<u8>,
     pub person: String,
+    pub private: Option<String>,
     pub key: [u8; 32],
+}
+
+/// An entry about to be handed to the log.
+pub struct New<'a> {
+    pub signed: &'a [u8],
+    pub person: &'a str,
+    pub private: Option<&'a str>,
+    pub public: bool,
+    /// Its presentation's mark (see [`crate::signed::mark`]).
+    pub mark: [u8; 32],
 }
 
 #[derive(Debug, Clone)]
@@ -83,8 +114,19 @@ impl Store {
                bytes BLOB NOT NULL,
                by TEXT NOT NULL,
                PRIMARY KEY (deal, hash)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS spent (mark BLOB PRIMARY KEY) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS retired (who TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS withdrawn (deal TEXT PRIMARY KEY);",
         )?;
+        // Added after the first deals were written.
+        for (column, kind) in [("private", "TEXT"), ("public", "INTEGER NOT NULL DEFAULT 0")] {
+            let there: bool = db.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('entries') WHERE name = ?1)", params![column], |r| r.get(0))?;
+            if !there {
+                db.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} {kind}"))?;
+            }
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS entries_idx ON entries (idx); CREATE INDEX IF NOT EXISTS entries_public ON entries (idx) WHERE public = 1;")?;
         Ok(Self { db })
     }
 
@@ -100,17 +142,19 @@ impl Store {
     }
 
     /// Keeps an entry before it is handed to the log. With a proposal, the
-    /// deal's key comes too.
+    /// deal's key comes too. The marks of the presentations in it are spent
+    /// from now on: others are about to read them.
     ///
     /// # Errors
     ///
     /// If the place in the deal is taken.
-    pub fn keep(&mut self, deal: &str, n: u64, signed: &[u8], person: &str, key: Option<&[u8; 32]>) -> Result<()> {
+    pub fn keep(&mut self, deal: &str, n: u64, new: &New<'_>, key: Option<&[u8; 32]>) -> Result<()> {
         let tx = self.db.transaction()?;
         if let Some(key) = key {
             tx.execute("INSERT INTO deals (id, key) VALUES (?1, ?2)", params![deal, key.as_slice()])?;
         }
-        tx.execute("INSERT INTO entries (deal, n, signed, person) VALUES (?1, ?2, ?3, ?4)", params![deal, int(n), signed, person])?;
+        tx.execute("INSERT INTO entries (deal, n, signed, person, private, public) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![deal, int(n), new.signed, new.person, new.private, new.public])?;
+        tx.execute("INSERT OR IGNORE INTO spent (mark) VALUES (?1)", params![new.mark.as_slice()])?;
         tx.commit()
     }
 
@@ -160,10 +204,10 @@ impl Store {
     ///
     /// If the database cannot be read.
     pub fn entries(&self, deal: &str, after: Option<u64>) -> Result<Vec<Stored>> {
-        let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed, person FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
+        let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed, person, private FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
         let from = after.map_or(0, |a| a + 1);
         let rows = st.query_map(params![deal, int(from)], |r| {
-            Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)?, person: r.get(4)? })
+            Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)?, person: r.get(4)?, private: r.get(5)? })
         })?;
         rows.collect()
     }
@@ -183,16 +227,84 @@ impl Store {
     ///
     /// If the database cannot be read.
     pub fn pending(&self) -> Result<Vec<Pending>> {
-        let mut st = self.db.prepare("SELECT e.deal, e.n, e.signed, e.person, d.key FROM entries e JOIN deals d ON d.id = e.deal WHERE e.idx IS NULL ORDER BY e.deal, e.n")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?)))?;
+        let mut st = self.db.prepare("SELECT e.deal, e.n, e.signed, e.person, d.key, e.private FROM entries e JOIN deals d ON d.id = e.deal WHERE e.idx IS NULL ORDER BY e.deal, e.n")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Vec<u8>>(2)?, r.get::<_, String>(3)?, r.get::<_, Vec<u8>>(4)?, r.get::<_, Option<String>>(5)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let (deal, n, signed, person, key) = row?;
+            let (deal, n, signed, person, key, private) = row?;
             if let Ok(key) = key.try_into() {
-                out.push(Pending { deal, n, signed, person, key });
+                out.push(Pending { deal, n, signed, person, private, key });
             }
         }
         Ok(out)
+    }
+
+    /// Whether a presentation came in with an entry. Its readers have it, so
+    /// it says nothing about who is asking.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn is_spent(&self, mark: &[u8; 32]) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM spent WHERE mark = ?1)", params![mark.as_slice()], |r| r.get(0))
+    }
+
+    /// The public entries after `after` (from the first for `None`) with
+    /// places below `below`, in the log's order, at most `limit`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn public(&self, after: Option<u64>, below: u64, limit: u64) -> Result<Vec<PublicEntry>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT idx, time_ms, signed FROM entries WHERE public = 1 AND idx >= ?1 AND idx < ?2 AND deal NOT IN (SELECT deal FROM withdrawn) ORDER BY idx LIMIT ?3",
+        )?;
+        let rows = st.query_map(params![int(after.map_or(0, |a| a.saturating_add(1))), int(below), int(limit)], |r| Ok(PublicEntry { index: r.get::<_, i64>(0)? as u64, time_ms: r.get::<_, i64>(1)? as u64, signed: r.get(2)? }))?;
+        rows.collect()
+    }
+
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn at(&self, index: u64) -> Result<Place> {
+        let row: Option<(i64, Vec<u8>, bool)> = self
+            .db
+            .query_row("SELECT time_ms, signed, deal IN (SELECT deal FROM withdrawn) FROM entries WHERE idx = ?1 AND public = 1", params![int(index)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .optional()?;
+        Ok(match row {
+            None => Place::NotPublic,
+            Some((_, _, true)) => Place::Withdrawn,
+            Some((time_ms, signed, false)) => Place::Public(PublicEntry { index, time_ms: time_ms as u64, signed }),
+        })
+    }
+
+    /// Retires an identity: `deals` are those it was a party to, whose
+    /// public entries are served no more.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn retire(&mut self, who: &str, deals: &[String]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO retired (who) VALUES (?1)", params![who])?;
+        for deal in deals {
+            tx.execute("INSERT OR IGNORE INTO withdrawn (deal) VALUES (?1)", params![deal])?;
+        }
+        tx.commit()
+    }
+
+    /// Whether any of `who` was retired.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn is_retired(&self, who: &[&str]) -> Result<bool> {
+        for w in who {
+            if self.db.query_row("SELECT EXISTS (SELECT 1 FROM retired WHERE who = ?1)", params![w], |r| r.get::<_, bool>(0))? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `who` (any of them) may read the deal.

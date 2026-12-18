@@ -15,6 +15,9 @@ holding a deal can check.
 |---|---|
 | `crates/record-core` | The formats and how to check them: lines, tags, keys, receipts, a deal's rules |
 | `crates/record-log` | The log and the store, as one service |
+| `crates/record-client` | Write and read from a service, checking what comes back; check public entries |
+| `crates/dulybound-identity` | Who signed something, checked later from what was signed alone |
+| `crates/record-dev` | For tests: the record on localhost with a made-up issuer |
 | `crates/record-gate` | The gate: a countersigner that keeps a copy of the log and stamps lines |
 | `deploy/witness` | The witness: litewitness, as it comes |
 | `js` | `@dulybound/record`: check receipts and deals, sign and write entries, from Node |

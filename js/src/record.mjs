@@ -4,7 +4,7 @@
 //
 // Formats are those of docs/design.md and docs/entries.md, and of
 // crates/record-core, which this mirrors.
-import { createHash, createHmac, createPublicKey, verify as nodeVerify } from "node:crypto";
+import { constants, createHash, createHmac, createPublicKey, randomBytes, verify as nodeVerify } from "node:crypto";
 
 const LINE_LEN = 73;
 const SIG_LEN = 2420; // an ML-DSA-44 signature
@@ -31,7 +31,7 @@ const fail = (code, detail) => { throw new RecordError(code, detail); };
 export function parseLine(bytes) {
   const b = Buffer.from(bytes);
   if (b.length !== LINE_LEN) fail("malformed", "a line is 73 bytes");
-  const kind = b[0] === 1 ? "entry" : b[0] === 2 ? "stamped" : fail("malformed", "unknown kind of line");
+  const kind = b[0] === 1 ? "entry" : b[0] === 2 ? "stamped" : b[0] === 3 ? "public" : fail("malformed", "unknown kind of line");
   return { kind, timeMs: Number(b.readBigUInt64BE(1)), tag: b.subarray(9, 41), hash: b.subarray(41, 73), bytes: b };
 }
 
@@ -82,12 +82,150 @@ export function canonical(v) {
 export function entryBytes(entry) {
   const e = { v: 1, kind: entry.kind, by: entry.by, body: entry.body ?? {} };
   if (entry.deal != null) e.deal = entry.deal;
+  if (entry.carries?.length) e.carries = entry.carries;
   return Buffer.from(canonical(e), "utf8");
 }
 /** A deal's id: the hash of its proposal's body in canonical JSON. */
 export const dealId = (proposal) => `agr_${b64u(sha256(Buffer.from(canonical(proposal.body ?? {}), "utf8")))}`;
 /** The hash of content as entries carry it. */
 export const contentHash = (bytes) => `sha256:${sha256(Buffer.from(bytes)).toString("hex")}`;
+
+// --- public entries and private halves ---------------------------------------
+
+/** The kinds the record serves to anyone. */
+export const PUBLIC_KINDS = new Set(["approved", "ended", "paid", "unpaid", "settled", "refunded", "adjudicator", "opened", "ruling"]);
+/** The kinds whose body has a public and a private half. */
+export const HALVED_KINDS = new Set(["proposal", "approved", "opened", "ruling"]);
+/** What an outsider may come to read of each kind, and nothing else. */
+const PLAIN = {
+  proposal: ["parties", "roles", "adjudicator", "paymaster"], acceptance: [], dispute: ["note"],
+  approved: [], opened: [], settled: [], refunded: [], ended: ["reason"], adjudicator: ["from", "to"], ruling: ["outcome"],
+  paid: ["accepted", "late", "value_band", "currency"], unpaid: ["debtor", "creditor", "value_band", "currency", "ruled"],
+};
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** The hash of a private half, as the entry carries it. */
+export const privateHash = (half) => contentHash(Buffer.from(canonical(half), "utf8"));
+
+/** A body of two halves → `{ body, private }`: the body to sign, and the
+ *  private half, salted, to send with the entry. */
+export function halves(publicHalf, privateFields) {
+  const half = { ...privateFields, salt: b64u(randomBytes(32)) };
+  return { body: { public: publicHalf, private: privateHash(half) }, private: half };
+}
+
+/** The body an entry shows: its public half if it has two. */
+export const plainBody = (entry) => (HALVED_KINDS.has(entry.kind) ? entry.body?.public : entry.body) ?? {};
+
+function checkPlain(entry) {
+  if (HALVED_KINDS.has(entry.kind) && (!isObject(entry.body) || Object.keys(entry.body).sort().join() !== "private,public" || typeof entry.body.private !== "string")) fail("malformed", "the body has a public half and the hash of a private one");
+  const half = plainBody(entry);
+  const known = PLAIN[entry.kind];
+  if (!isObject(half)) fail("malformed", "the body is not an object");
+  const extra = known && Object.keys(half).find((k) => !known.includes(k));
+  if (extra) fail("malformed", `${extra} has no place in what the public can read of this entry`);
+}
+
+/** Text as a note is stored: 32 random bytes, then the text. */
+export const noteBytes = (text) => Buffer.concat([randomBytes(32), Buffer.from(text, "utf8")]);
+/** The text of a stored note. */
+export const noteText = (stored) => Buffer.from(stored).subarray(32).toString("utf8");
+
+function openSigned(signed) {
+  const bytes = Buffer.from(signed.entry, "base64url");
+  const entry = JSON.parse(bytes.toString("utf8"));
+  if (!entryBytes(entry).equals(bytes)) fail("mismatch", "the entry is not in canonical form");
+  return entry;
+}
+
+// --- who signed, as of then ---------------------------------------------------
+
+/** A BrowserID key, `mldsa44:…` or `rsa3072-pss-sha256:…` (base64url). */
+function checkSignature(typed, message, signature) {
+  const at = String(typed).indexOf(":");
+  const [alg, raw] = [typed.slice(0, at), typed.slice(at + 1)];
+  if (alg === "mldsa44") return nodeVerify(null, message, createPublicKey({ format: "jwk", key: { kty: "AKP", alg: "ML-DSA-44", pub: raw } }), signature);
+  const key = createPublicKey({ format: "jwk", key: { kty: "RSA", n: raw, e: "AQAB" } });
+  if (key.asymmetricKeyDetails.modulusLength !== 3072) fail("signer", "not a key BrowserID has");
+  return nodeVerify("sha256", message, { key, padding: constants.RSA_PKCS1_PSS_PADDING, saltLength: 32 }, signature);
+}
+
+function openJws(jws, typed, what) {
+  const [h, p, s] = String(jws).split(".");
+  const header = JSON.parse(Buffer.from(h || "", "base64url").toString("utf8"));
+  if (header.alg !== (String(typed).startsWith("mldsa44:") ? "ML-DSA-44" : "PS256")) fail("signer", `${what}: signed with another algorithm than its key's`);
+  if (!checkSignature(typed, Buffer.from(`${h}.${p}`, "latin1"), Buffer.from(s || "", "base64url"))) fail("signer", `${what}: the signature does not check`);
+  return JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
+}
+const peek = (jws) => JSON.parse(Buffer.from(String(jws).split(".")[1] || "", "base64url").toString("utf8"));
+const covers = (pattern, value) => pattern === value || (pattern.includes("*") && value.startsWith(pattern.slice(0, pattern.indexOf("*"))) && value.endsWith(pattern.slice(pattern.indexOf("*") + 1)));
+
+/**
+ * Who signed an entry, from what was signed alone, as of `atMs`. Returns
+ * `{ actor, person, scopes }`. `issuerKey(issuer, identity)` gives the typed
+ * key of an issuer, or null if it may not speak for that identity: find it
+ * as BrowserID says, through DNSSEC. A managed agent's presentation (seven
+ * objects) is for the Rust client; here it fails as `managed`.
+ */
+export function signerOf(signed, { audience, atMs, issuerKey }) {
+  const parts = String(signed.presentation).split("~");
+  if (parts.length === 7) fail("managed", "a managed agent's presentation is not checked here");
+  if (parts.length !== 4) fail("signer", "not a presentation");
+  const keyOf = (iss, identity) => issuerKey(iss, identity) || fail("signer", `${iss} may not speak for ${identity}`);
+  const at = Math.floor(atMs / 1000);
+  const current = (c, what) => { if (!(c.iat <= at + 60 && at <= c.exp)) fail("signer", `${what} was not valid then`); return c; };
+  const [c0, , w0, g0] = parts.map(peek);
+  const cert = current(openJws(parts[0], keyOf(c0.iss, c0.identity), "access cert"), "access cert");
+  const assertion = current(openJws(parts[1], cert["public-key"], "assertion"), "assertion");
+  const config = current(openJws(parts[3], keyOf(g0.iss, w0.grantor), "config cert"), "config cert");
+  const warrant = current(openJws(parts[2], config["public-key"], "warrant"), "warrant");
+  if (cert.typ !== "browserid-access-cert-v1" || config.typ !== "browserid-device-cert-v1" || config.purpose !== "authorization") fail("signer", "not the certificates a presentation has");
+  if (assertion.aud !== audience || warrant.audience !== audience) fail("signer", "made for another address");
+  if (!config.identities.some((i) => covers(i, warrant.grantor))) fail("signer", "the grant is not its grantor's");
+  const bindings = [].concat(warrant.binding ?? []);
+  const holder = bindings.filter((b) => b.kind === "holder").map((b) => b.matcher).concat(warrant.holder ?? []);
+  if (warrant.grantee !== cert.identity || !holder.length || !holder.every((m) => covers(m, cert.holder))) fail("signer", "the grant is to someone else");
+  const entry = openSigned(signed);
+  const scopes = (warrant.scopes || []).map((s) => (typeof s === "string" ? s : s.scope));
+  if (entry.by !== cert.identity || !(warrant.grantor === cert.identity || scopes.includes("record:write"))) fail("signer", `not an entry ${cert.identity} may write`);
+  if (!checkSignature(cert["public-key"], Buffer.concat([CONTEXT, Buffer.from(signed.entry, "base64url")]), Buffer.from(signed.signature, "base64url"))) fail("signer", "the signature is not over this entry");
+  return { actor: cert.identity, person: warrant.grantor, scopes };
+}
+
+/**
+ * Checks a public entry (`GET /v1/public`) from public data alone: the log's
+ * receipt, that the line is this entry's, and that it carries the party
+ * entries its kind must. With `audience` (the record's address) and
+ * `issuerKey` (see `signerOf`), also who signed it and each entry it carries.
+ * Returns `{ index, timeMs, deal, entry, carries, signer?, signers? }`.
+ */
+export function checkPublic(item, trust, { audience = null, issuerKey = null } = {}) {
+  const { index, line } = trust.verify(item.receipt);
+  if (index !== item.index || line.timeMs !== item.time_ms) fail("mismatch", "the receipt is for another line");
+  if (line.kind !== "public" || !line.hash.equals(sha256(Buffer.from(canonical(item.signed), "utf8")))) fail("mismatch", "the line is not this public entry's");
+  const open = (signed) => { const e = openSigned(signed); checkPlain(e); return e; };
+  const entry = open(item.signed);
+  if (!PUBLIC_KINDS.has(entry.kind)) fail("mismatch", "that kind of entry is not public");
+  const carries = (entry.carries || []).map(open);
+  const expected = { approved: "proposal,acceptance", opened: "dispute" }[entry.kind] || "";
+  if (carries.map((e) => e.kind).join() !== expected) fail("mismatch", "the entry does not carry the party entries it should");
+  if (carries.some((e) => (e.kind === "proposal" ? dealId(e) : e.deal) !== entry.deal)) fail("mismatch", "the entry carries one of another deal");
+  if (entry.kind === "approved") {
+    const { parties, paymaster } = carries[0].body.public;
+    if (parties?.proposer !== carries[0].by || parties?.acceptor !== carries[1].by || paymaster !== entry.by) fail("mismatch", "the entries are not by those the proposal names");
+  }
+  const out = { index, timeMs: line.timeMs, deal: entry.deal, entry, carries };
+  if (issuerKey) {
+    out.signer = signerOf(item.signed, { audience, atMs: item.time_ms, issuerKey });
+    // A carried entry's own line is private; its assertion says when it was signed.
+    out.signers = (entry.carries || []).map((signed) => {
+      const atMs = peek(signed.presentation.split("~")[1]).iat * 1000;
+      if (atMs > item.time_ms + 300_000) fail("signer", "a carried entry was signed after the one that carries it");
+      return signerOf(signed, { audience, atMs, issuerKey });
+    });
+  }
+  return out;
+}
 
 // --- signed states and receipts --------------------------------------------
 
@@ -191,7 +329,7 @@ function rootFromInclusion(index, size, leaf, proof) {
  * each entry has a receipt that checks, for a line carrying that entry's tag
  * and hash under the deal's key, and the entries are numbered with no gaps
  * from `first`. Returns the entries opened:
- * `[{ n, index, timeMs, kind, by, body, entry, signed }]`.
+ * `[{ n, index, timeMs, kind, by, body, private, entry, signed }]`.
  *
  * What this cannot show is that the store gave every entry up to now: ask
  * the log (or the gate) for the tag after the last one to know.
@@ -207,15 +345,17 @@ export function checkDeal(view, trust, { first = 0 } = {}) {
     const checked = trust.verify(e.receipt);
     const signedBytes = Buffer.from(canonical(e.signed), "utf8");
     if (checked.index !== e.index) fail("mismatch", `entry ${n}: the receipt is for another line`);
-    if (checked.line.kind !== "entry" || !checked.line.tag.equals(entryTag(key, view.id, n))) fail("mismatch", `entry ${n}: the line is not this deal's entry ${n}`);
-    if (!checked.line.hash.equals(commitment(key, signedBytes))) fail("mismatch", `entry ${n}: the line is for other content`);
-    if (checked.line.timeMs < lastTime) fail("mismatch", `entry ${n}: earlier than the entry before it`);
-    lastTime = checked.line.timeMs;
     const bytes = Buffer.from(e.signed.entry, "base64url");
     const entry = JSON.parse(bytes.toString("utf8"));
+    const open = PUBLIC_KINDS.has(entry.kind);
+    if (checked.line.kind !== (open ? "public" : "entry") || !checked.line.tag.equals(entryTag(key, view.id, n))) fail("mismatch", `entry ${n}: the line is not this deal's entry ${n}`);
+    if (!checked.line.hash.equals(open ? sha256(signedBytes) : commitment(key, signedBytes))) fail("mismatch", `entry ${n}: the line is for other content`);
+    if (checked.line.timeMs < lastTime) fail("mismatch", `entry ${n}: earlier than the entry before it`);
+    lastTime = checked.line.timeMs;
     if (!entryBytes(entry).equals(bytes)) fail("mismatch", `entry ${n}: not in canonical form`);
     if (n === 0 ? dealId(entry) !== view.id : entry.deal !== view.id) fail("mismatch", `entry ${n}: belongs to another deal`);
-    out.push({ n, index: e.index, timeMs: checked.line.timeMs, kind: entry.kind, by: entry.by, body: entry.body, entry, signed: e.signed });
+    if (HALVED_KINDS.has(entry.kind) && (!e.private || privateHash(e.private) !== entry.body.private)) fail("mismatch", `entry ${n}: the private half is not the one it carries the hash of`);
+    out.push({ n, private: e.private ?? null, index: e.index, timeMs: checked.line.timeMs, kind: entry.kind, by: entry.by, body: entry.body, entry, signed: e.signed });
     n += 1;
   }
   return out;
@@ -267,15 +407,33 @@ export class Record {
     return { authorization: `BrowserID ${presentation}` };
   }
 
+  /** A read. The record takes none on a presentation that signed an entry,
+   *  and two made in one second by one key are the same: then, once more
+   *  with the next second's. */
+  async #read(path) {
+    const ask = async () => this.http(`${this.url}${path}`, { headers: await this.#auth() });
+    const res = await ask();
+    if (res.status !== 401 || (await res.clone().json().catch(() => ({}))).error !== "spent_presentation") return res;
+    await new Promise((r) => setTimeout(r, 1000));
+    return ask();
+  }
+
+  /** Public entries after the place `after`, waiting up to `wait` seconds
+   *  for one: `{ entries, next, time_ms }`. Check each with `checkPublic`. */
+  async public({ after = null, wait = 0 } = {}) {
+    return this.#json(await this.http(`${this.url}/v1/public?wait=${wait}${after == null ? "" : `&after=${after}`}`));
+  }
+
   /**
-   * Writes an entry `{ kind, deal?, body? }` by this agent. With a proposal,
-   * `key` is the deal's key (32 bytes). Returns `{ deal, n, index, time_ms,
+   * Writes an entry `{ kind, deal?, body?, private?, carries? }` by this
+   * agent; for a kind of two halves `body` and `private` are what `halves`
+   * gives. With a proposal, `key` is the deal's key (32 bytes). Returns `{ deal, n, index, time_ms,
    * receipt, status }`, or throws a RecordError whose `code` is the rule the
    * log refused it under.
    */
   async write(entry, { key = null } = {}) {
     const signed = signEntry({ ...entry, by: this.by }, await this.agent.assertionWithAccessKey(this.audience));
-    const body = key ? { ...signed, key: b64u(key) } : signed;
+    const body = { ...signed, ...(entry.private ? { private: entry.private } : {}), ...(key ? { key: b64u(key) } : {}) };
     const placed = await this.#json(await this.http(`${this.url}/v1/entries`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
     if (this.trust && placed.receipt) this.trust.verify(placed.receipt);
     return placed;
@@ -286,14 +444,14 @@ export class Record {
    *  hold the read until there is an entry past number `after`. */
   async deal(id, { after = null, wait = 0 } = {}) {
     const q = after == null ? "" : `?after=${after}&wait=${wait}`;
-    const view = await this.#json(await this.http(`${this.url}/v1/deals/${encodeURIComponent(id)}${q}`, { headers: await this.#auth() }));
+    const view = await this.#json(await this.#read(`/v1/deals/${encodeURIComponent(id)}${q}`));
     if (this.trust) view.checked = checkDeal(view, this.trust, { first: after == null ? 0 : after + 1 });
     return view;
   }
 
   /** This agent's deals, and those naming it paymaster or adjudicator. */
   async deals() {
-    return (await this.#json(await this.http(`${this.url}/v1/deals`, { headers: await this.#auth() }))).deals;
+    return (await this.#json(await this.#read("/v1/deals"))).deals;
   }
 
   /** Keeps content for a deal; returns its hash, as an entry names it. */
@@ -306,7 +464,7 @@ export class Record {
 
   /** Content by its hash, checked against it. */
   async get(deal, hash) {
-    const res = await this.http(`${this.url}/v1/deals/${encodeURIComponent(deal)}/content/${hash}`, { headers: await this.#auth() });
+    const res = await this.#read(`/v1/deals/${encodeURIComponent(deal)}/content/${hash}`);
     if (!res.ok) await this.#json(res);
     const bytes = Buffer.from(await res.arrayBuffer());
     if (contentHash(bytes) !== hash) fail("mismatch", "the store sent other content");

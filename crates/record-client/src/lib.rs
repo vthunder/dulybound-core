@@ -7,10 +7,13 @@
 
 use base64::prelude::*;
 use browserid_core::KeyPair;
+use dulybound_identity::{Issuers, Signer};
 use record_core::deal::{deal_digest, deal_id, Deal, Entry, Kind, Status};
+use record_core::full::Full;
 use record_core::signed::Signed;
+use record_core::public::{line_hash, Item, Public};
 use record_core::tags::{commitment, entry_tag};
-use record_core::{Receipt, Trust};
+use record_core::{line, Receipt, Trust};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -49,6 +52,80 @@ pub fn sign(entry: &Entry, presentation: &str, access_seed: &[u8; 32]) -> Result
     Ok(Signed { entry: BASE64_URL_SAFE_NO_PAD.encode(entry.bytes()), presentation: presentation.to_owned(), signature: BASE64_URL_SAFE_NO_PAD.encode(key.sign(&Signed::message(entry))) })
 }
 
+/// Text as a note is stored: 32 random bytes, then the text. An entry holds
+/// the hash of the whole, so a short note cannot be guessed from it.
+#[must_use]
+pub fn note(text: &str, salt: &[u8; 32]) -> Vec<u8> {
+    [salt.as_slice(), text.as_bytes()].concat()
+}
+
+/// The text of a stored note.
+#[must_use]
+pub fn note_text(stored: &[u8]) -> Option<String> {
+    String::from_utf8(stored.get(32..)?.to_vec()).ok()
+}
+
+/// Who signed an entry placed at `at_ms`, from what was signed alone.
+/// `audience` is the record's address.
+///
+/// # Errors
+///
+/// [`Error::Unreachable`] if an issuer's key could not be found for now;
+/// [`Error::Unchecked`] if the signatures do not check.
+pub async fn signer(signed: &Signed, audience: &str, at_ms: u64, issuers: &Issuers) -> Result<Signer> {
+    let bad = |why: String| Error::Unchecked(why);
+    let entry = signed.entry().map_err(|r| bad(r.to_string()))?;
+    let who = issuers.signer_at(&signed.presentation, audience, at_ms).await.map_err(|e| match e {
+        dulybound_identity::Error::Lookup(e) => Error::Unreachable(e),
+        dulybound_identity::Error::Invalid(e) => bad(e),
+    })?;
+    if who.actor != entry.by || !who.may("record:write") {
+        return Err(bad(format!("{} did not sign an entry by {}", who.actor, entry.by)));
+    }
+    let signature = BASE64_URL_SAFE_NO_PAD.decode(&signed.signature).map_err(|_| bad("the signature is not base64url".into()))?;
+    who.access_key.verify(&Signed::message(&entry), &signature).map_err(|_| bad("the signature is not over this entry".into()))?;
+    Ok(who)
+}
+
+/// A public entry, checked, with everyone who signed in it.
+#[derive(Debug, Clone)]
+pub struct Witnessed {
+    pub public: Public,
+    /// Who signed the entry.
+    pub signer: Signer,
+    /// Who signed each entry it carries, in the same order.
+    pub carried: Vec<Signer>,
+}
+
+/// Checks a public entry from public data alone: its receipt, the entries it
+/// carries, and every signature back to its issuer.
+///
+/// # Errors
+///
+/// As [`signer`].
+pub async fn witness(item: &Item, trust: &Trust, audience: &str, issuers: &Issuers) -> Result<Witnessed> {
+    let public = record_core::public::check(trust, item).map_err(|e| Error::Unchecked(e.to_string()))?;
+    let who = signer(&item.signed, audience, item.time_ms, issuers).await?;
+    let mut carried = Vec::new();
+    for signed in &public.entry.carries {
+        // A carried entry was placed earlier, at a time its own line has and
+        // an outsider cannot find. Its assertion says when it was signed.
+        let at = signed_at_ms(signed).ok_or_else(|| Error::Unchecked("a carried entry does not say when it was signed".into()))?;
+        if at > item.time_ms + 300_000 {
+            return Err(Error::Unchecked("a carried entry was signed after the one that carries it".into()));
+        }
+        carried.push(signer(signed, audience, at, issuers).await?);
+    }
+    Ok(Witnessed { public, signer: who, carried })
+}
+
+/// When a signed entry's assertion was made.
+fn signed_at_ms(signed: &Signed) -> Option<u64> {
+    let claims = signed.presentation.split('~').nth(1)?.split('.').nth(1)?;
+    let claims: Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(claims).ok()?).ok()?;
+    Some(claims.get("iat")?.as_u64()? * 1000)
+}
+
 /// What the record answers when it takes an entry.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Placed {
@@ -67,6 +144,8 @@ struct RawEntry {
     person: String,
     index: u64,
     signed: Signed,
+    #[serde(default)]
+    private: Option<Value>,
     receipt: Option<Receipt>,
 }
 
@@ -88,7 +167,23 @@ pub struct Read {
     pub index: u64,
     pub time_ms: u64,
     pub entry: Entry,
+    /// The entry's private half, if it has one.
+    pub private: Option<Value>,
     pub signed: Signed,
+}
+
+impl Read {
+    /// A member of the body, or of its public half.
+    #[must_use]
+    pub fn plain(&self, path: &str) -> Option<&Value> {
+        record_core::full::plain(&self.entry, path)
+    }
+
+    /// A member of the private half.
+    #[must_use]
+    pub fn private(&self, path: &str) -> Option<&Value> {
+        self.private.as_ref()?.pointer(path)
+    }
 }
 
 /// A deal as the record has it.
@@ -114,6 +209,25 @@ impl View {
     pub fn last(&self, kind: Kind) -> Option<&Read> {
         self.entries.iter().rev().find(|e| e.entry.kind == kind)
     }
+}
+
+/// Whether `line` is the line of this entry of the deal whose key is `key`.
+fn holds(line: &line::Line, key: &[u8; 32], signed: &Signed, kind: Kind) -> bool {
+    match line.kind {
+        line::Kind::Entry => !kind.is_public() && line.hash == commitment(key, &signed.bytes()),
+        line::Kind::Public => kind.is_public() && line.hash == line_hash(signed),
+        line::Kind::Stamped => false,
+    }
+}
+
+/// A page of the public feed.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PublicPage {
+    pub entries: Vec<Item>,
+    /// The cursor to read on from.
+    pub next: Option<u64>,
+    /// The record's time when it answered.
+    pub time_ms: u64,
 }
 
 /// A deal in the caller's list.
@@ -169,13 +283,17 @@ impl Client {
         format!("BrowserID {presentation}")
     }
 
-    /// Writes a signed entry. With a proposal, `key` is the deal's key.
+    /// Writes a signed entry, with its private half if it has one. With a
+    /// proposal, `key` is the deal's key.
     ///
     /// # Errors
     ///
     /// [`Error::Refused`] names the rule.
-    pub async fn write(&self, signed: &Signed, key: Option<&[u8; 32]>) -> Result<Placed> {
+    pub async fn write(&self, signed: &Signed, private: Option<&Value>, key: Option<&[u8; 32]>) -> Result<Placed> {
         let mut body = serde_json::to_value(signed).expect("a signed entry is JSON");
+        if let Some(private) = private {
+            body["private"] = private.clone();
+        }
         if let Some(key) = key {
             body["key"] = Value::String(BASE64_URL_SAFE_NO_PAD.encode(key));
         }
@@ -216,18 +334,33 @@ impl Client {
             if !belongs {
                 return Err(bad(format!("entry {n} belongs to another deal")));
             }
+            let full = Full::open(&e.signed, e.private.clone()).map_err(|r| bad(format!("entry {n}: {r}")))?;
             let mut time_ms = 0;
             if let Some(trust) = &self.trust {
                 let receipt = e.receipt.as_ref().ok_or_else(|| bad(format!("entry {n} has no receipt yet")))?;
                 let checked = trust.verify(receipt).map_err(|err| bad(format!("entry {n}: {err}")))?;
-                if checked.index != e.index || checked.line.tag != entry_tag(&key, &digest, n) || checked.line.hash != commitment(&key, &e.signed.bytes()) {
+                if checked.index != e.index || checked.line.tag != entry_tag(&key, &digest, n) || !holds(&checked.line, &key, &e.signed, entry.kind) {
                     return Err(bad(format!("entry {n}: its line in the log is for something else")));
                 }
                 time_ms = checked.line.time_ms;
             }
-            entries.push(Read { n, person: e.person, index: e.index, time_ms, entry, signed: e.signed });
+            entries.push(Read { n, person: e.person, index: e.index, time_ms, entry, private: full.private, signed: e.signed });
         }
         Ok(View { id: raw.id, key, time_ms: raw.time_ms, deal: raw.deal, entries })
+    }
+
+    /// Public entries after the place `after` (from the first for `None`),
+    /// waiting up to `wait_secs` for one. Not checked: see [`witness`].
+    ///
+    /// # Errors
+    ///
+    /// If the record does not answer.
+    pub async fn public(&self, after: Option<u64>, wait_secs: u64) -> Result<PublicPage> {
+        let mut req = self.http.get(format!("{}/v1/public", self.url)).query(&[("wait", wait_secs)]).timeout(std::time::Duration::from_secs(wait_secs + 30));
+        if let Some(after) = after {
+            req = req.query(&[("after", after)]);
+        }
+        Self::answer(req.send().await).await
     }
 
     /// The caller's deals, and those naming it paymaster or adjudicator.

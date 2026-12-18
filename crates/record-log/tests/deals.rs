@@ -9,6 +9,7 @@ use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatc
 use browserid_core::{Assertion, KeyPair, StatusRef};
 use record_core::deal::{deal_digest, Entry, Kind};
 use record_core::keys::key;
+use record_core::full::halves;
 use record_core::tags::{commitment, entry_tag};
 use record_core::{Receipt, Trust};
 use record_log::deals::Deals;
@@ -42,7 +43,14 @@ impl Agent {
         Self { name, person, access: KeyPair::generate(), owner: KeyPair::generate(), scopes: scopes.to_vec() }
     }
 
+    /// A presentation to read with. One to sign an entry with lives longer:
+    /// made in the same second they would otherwise be the same, and the
+    /// record takes no reads on one that signed an entry.
     fn presentation(&self, issuer: &KeyPair, audience: &str) -> String {
+        self.present(issuer, audience, 4)
+    }
+
+    fn present(&self, issuer: &KeyPair, audience: &str, minutes: i64) -> String {
         let hour = chrono::Duration::hours(1);
         let warrant = Warrant::create_v2(
             &self.person,
@@ -59,7 +67,7 @@ impl Agent {
         format!(
             "{}~{}~{}~{}",
             AccessCert::create(ISSUER, self.name, Holder::new("ag.k1").unwrap(), &self.access.public_key(), hour, issuer, None).unwrap().encoded(),
-            Assertion::create(audience, chrono::Duration::minutes(5), &self.access).unwrap().encoded(),
+            Assertion::create(audience, chrono::Duration::minutes(minutes), &self.access).unwrap().encoded(),
             warrant.encoded(),
             config.encoded(),
         )
@@ -68,7 +76,7 @@ impl Agent {
     fn sign(&self, issuer: &KeyPair, entry: &Entry) -> Signed {
         Signed {
             entry: BASE64_URL_SAFE_NO_PAD.encode(entry.bytes()),
-            presentation: self.presentation(issuer, AUDIENCE),
+            presentation: self.present(issuer, AUDIENCE, 5),
             signature: BASE64_URL_SAFE_NO_PAD.encode(self.access.sign(&Signed::message(entry))),
         }
     }
@@ -90,7 +98,7 @@ impl World {
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
         let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: Vec::new() });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
-        let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify));
+        let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into()));
         let app = App { sequencer, countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -99,8 +107,11 @@ impl World {
         Self { url, http: reqwest::Client::new(), issuer, trust, _dir: dir }
     }
 
-    async fn write(&self, by: &Agent, entry: &Entry, key: Option<&[u8; 32]>) -> (u16, Value) {
-        let mut body = serde_json::to_value(by.sign(&self.issuer, entry)).unwrap();
+    async fn write(&self, by: &Agent, e: &Draft, key: Option<&[u8; 32]>) -> (u16, Value) {
+        let mut body = serde_json::to_value(by.sign(&self.issuer, &e.entry)).unwrap();
+        if let Some(private) = &e.private {
+            body["private"] = private.clone();
+        }
         if let Some(key) = key {
             body["key"] = json!(BASE64_URL_SAFE_NO_PAD.encode(key));
         }
@@ -114,28 +125,70 @@ impl World {
     }
 }
 
-fn entry(kind: Kind, by: &str, deal: Option<&str>, body: Value) -> Entry {
-    Entry { v: 1, deal: deal.map(str::to_owned), kind, by: by.into(), body }
+/// An entry to sign, and its private half.
+#[derive(Clone)]
+struct Draft {
+    entry: Entry,
+    private: Option<Value>,
 }
 
-fn proposal(salt: &str) -> Entry {
+/// For a kind of two halves, `body` is `{"public": .., "private": ..}`.
+fn entry(kind: Kind, by: &str, deal: Option<&str>, body: Value) -> Draft {
+    let (body, private) = if kind.has_halves() {
+        let (body, half) = halves(body["public"].clone(), body["private"].clone(), &rand::random());
+        (body, Some(half))
+    } else {
+        (body, None)
+    };
+    Draft { entry: Entry { v: 1, deal: deal.map(str::to_owned), kind, by: by.into(), body, carries: Vec::new() }, private }
+}
+
+impl World {
+    /// The entries of `kinds` as the deal holds them, signed.
+    async fn signed(&self, by: &Agent, id: &str, kinds: &[&str]) -> Vec<Signed> {
+        let (_, deal) = self.get(by, &format!("/v1/deals/{id}")).await;
+        let all: Vec<Signed> = deal["entries"].as_array().unwrap().iter().map(|e| serde_json::from_value(e["signed"].clone()).unwrap()).collect();
+        kinds.iter().map(|k| all.iter().rfind(|s| serde_json::to_value(s.entry().unwrap().kind).unwrap() == *k).unwrap().clone()).collect()
+    }
+
+    async fn approval(&self, pay: &Agent, id: &str) -> Draft {
+        let mut e = entry(Kind::Approved, PAY, Some(id), json!({ "public": {}, "private": { "held": false } }));
+        e.entry.carries = self.signed(pay, id, &["proposal", "acceptance"]).await;
+        e
+    }
+
+    async fn public(&self, query: &str) -> Value {
+        self.http.get(format!("{}/v1/public{query}", self.url)).send().await.unwrap().json().await.unwrap()
+    }
+}
+
+fn paid() -> Value {
+    json!({ "accepted": "acknowledged", "late": false, "value_band": "1-10", "currency": "USD" })
+}
+
+fn proposal(salt: &str) -> Draft {
     proposal_with(salt, 1800)
 }
 
-fn proposal_with(salt: &str, review_secs: u64) -> Entry {
+fn proposal_with(salt: &str, review_secs: u64) -> Draft {
     let soon = chrono::Utc::now().timestamp() as u64 + 3600;
     entry(
         Kind::Proposal,
         BUYER,
         None,
         json!({
-            "mode": "commitment", "commitment": format!("sha256:{salt}"),
-            "parties": { "proposer": BUYER, "acceptor": SELLER },
-            "roles": { "payer": BUYER, "payee": SELLER },
-            "adjudicator": JUDGE, "paymaster": PAY, "payment": "on_completion",
-            "contribution": { "recipient": null, "fn": "max", "amount": "0.01", "percentage": 0.01 },
-            "schedule": { "deliver_secs": 3600, "review_secs": review_secs, "max_revisions": 1 },
-            "expires_at": soon,
+            "public": {
+                "parties": { "proposer": BUYER, "acceptor": SELLER },
+                "roles": { "payer": BUYER, "payee": SELLER },
+                "adjudicator": JUDGE, "paymaster": PAY,
+            },
+            "private": {
+                "mode": "commitment", "commitment": format!("sha256:{salt}"), "payment": "on_completion",
+                "price": { "amount": "5.00", "currency": "USD" },
+                "contribution": { "recipient": null, "fn": "max", "amount": "0.01", "percentage": 0.01 },
+                "schedule": { "deliver_secs": 3600, "review_secs": review_secs, "max_revisions": 1 },
+                "expires_at": soon,
+            },
         }),
     )
 }
@@ -150,18 +203,19 @@ async fn a_deal_is_written_entry_by_entry_and_read_back_with_receipts() {
     let (status, opened) = w.write(&buyer, &p, Some(&key)).await;
     assert_eq!(status, 200, "{opened}");
     let id = opened["deal"].as_str().unwrap().to_owned();
-    assert_eq!(id, record_core::deal::deal_id(&p.digest()));
+    assert_eq!(id, record_core::deal::deal_id(&p.entry.digest()));
     assert_eq!(opened["status"]["state"], "proposed");
 
     let steps: [(&Agent, Kind, Value, &str); 5] = [
         (&seller, Kind::Acceptance, json!({}), "accepted"),
-        (&pay, Kind::Approved, json!({ "held": false }), "awaiting"),
+        (&pay, Kind::Approved, json!(null), "awaiting"),
         (&seller, Kind::Delivery, json!({ "commitment": "sha256:dd" }), "review"),
         (&buyer, Kind::Acknowledgement, json!({}), "acknowledged"),
-        (&pay, Kind::Paid, json!({ "accepted": "acknowledged", "late": false }), "paid"),
+        (&pay, Kind::Paid, paid(), "paid"),
     ];
     for (i, (by, kind, body, state)) in steps.into_iter().enumerate() {
-        let (status, got) = w.write(by, &entry(kind, by.name, Some(&id), body), None).await;
+        let e = if kind == Kind::Approved { w.approval(&pay, &id).await } else { entry(kind, by.name, Some(&id), body) };
+        let (status, got) = w.write(by, &e, None).await;
         assert_eq!(status, 200, "{kind:?}: {got}");
         assert_eq!((got["n"].as_u64(), got["status"]["state"].as_str()), (Some(i as u64 + 1), Some(state)), "{got}");
     }
@@ -182,7 +236,13 @@ async fn a_deal_is_written_entry_by_entry_and_read_back_with_receipts() {
         assert_eq!(checked.index, e["index"].as_u64().unwrap());
         assert_eq!(checked.line.tag, entry_tag(&key, &digest, n as u64));
         let signed: Signed = serde_json::from_value(e["signed"].clone()).unwrap();
-        assert_eq!(checked.line.hash, commitment(&key, &signed.bytes()));
+        // A public entry's line holds its plain hash; a private one's means
+        // nothing without the deal's key.
+        if matches!(n, 2 | 5) {
+            assert_eq!((checked.line.kind, checked.line.hash), (record_core::Kind::Public, record_core::public::line_hash(&signed)));
+        } else {
+            assert_eq!((checked.line.kind, checked.line.hash), (record_core::Kind::Entry, commitment(&key, &signed.bytes())));
+        }
         assert!(checked.line.time_ms >= last_time);
         last_time = checked.line.time_ms;
         assert_eq!(Some(checked.line.time_ms), e["time_ms"].as_u64());
@@ -191,7 +251,8 @@ async fn a_deal_is_written_entry_by_entry_and_read_back_with_receipts() {
     // For the JavaScript verifier's tests (js/test/fixtures/deal.json).
     if let Ok(path) = std::env::var("RECORD_WRITE_FIXTURE") {
         let log = w.http.get(format!("{}/v1/keys", w.url)).send().await.unwrap().json::<Value>().await.unwrap();
-        std::fs::write(path, serde_json::to_string_pretty(&json!({ "keys": log, "view": deal })).unwrap()).unwrap();
+        let public = w.public("").await["entries"].clone();
+        std::fs::write(path, serde_json::to_string_pretty(&json!({ "keys": log, "audience": AUDIENCE, "issuerKey": w.issuer.public_key().to_typed(), "view": deal, "public": public })).unwrap()).unwrap();
     }
 
     // The paymaster sees it in its list; someone else sees nothing at all.
@@ -220,20 +281,20 @@ async fn the_log_refuses_what_does_not_fit_and_says_which_rule() {
 
     // Out of turn, by the wrong party, for no deal.
     let accept = entry(Kind::Acceptance, SELLER, Some(&id), json!({}));
-    assert_eq!(rule(w.write(&pay, &entry(Kind::Approved, PAY, Some(&id), json!({ "held": false })), None).await), (409, "wrong_state".into()));
+    assert_eq!(rule(w.write(&pay, &entry(Kind::Approved, PAY, Some(&id), json!({ "public": {}, "private": { "held": false } })), None).await), (409, "wrong_state".into()));
     assert_eq!(rule(w.write(&buyer, &entry(Kind::Acceptance, BUYER, Some(&id), json!({})), None).await), (409, "wrong_writer".into()));
     assert_eq!(rule(w.write(&seller, &entry(Kind::Acceptance, SELLER, Some("agr_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), json!({})), None).await), (404, "no_deal".into()));
 
     // Signed by someone other than `by`; a signature over another entry; a
     // grant without the scope; a presentation for another address.
     assert_eq!(rule(w.write(&buyer, &accept, None).await), (401, "wrong_signer".into()));
-    let mut forged = serde_json::to_value(seller.sign(&w.issuer, &accept)).unwrap();
+    let mut forged = serde_json::to_value(seller.sign(&w.issuer, &accept.entry)).unwrap();
     forged["signature"] = json!(BASE64_URL_SAFE_NO_PAD.encode(seller.access.sign(b"something else")));
     let r = w.http.post(format!("{}/v1/entries", w.url)).json(&forged).send().await.unwrap();
     assert_eq!((r.status().as_u16(), r.json::<Value>().await.unwrap()["error"].clone()), (401, json!("bad_signature")));
     let reader = Agent { scopes: vec!["record:read"], ..Agent::new(SELLER, &[]) };
     assert_eq!(rule(w.write(&reader, &accept, None).await), (403, "no_scope".into()));
-    let mut elsewhere = serde_json::to_value(seller.sign(&w.issuer, &accept)).unwrap();
+    let mut elsewhere = serde_json::to_value(seller.sign(&w.issuer, &accept.entry)).unwrap();
     elsewhere["presentation"] = json!(seller.presentation(&w.issuer, "https://elsewhere.test"));
     let r = w.http.post(format!("{}/v1/entries", w.url)).json(&elsewhere).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
@@ -309,7 +370,7 @@ async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() 
     let (_, opened) = w.write(&buyer, &proposal_with("e5", 1), Some(&key)).await;
     let id = opened["deal"].as_str().unwrap().to_owned();
     w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await;
-    w.write(&pay, &entry(Kind::Approved, PAY, Some(&id), json!({ "held": false })), None).await;
+    w.write(&pay, &w.approval(&pay, &id).await, None).await;
     let (_, delivered) = w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await;
     let delivered_ms = delivered["time_ms"].as_u64().unwrap();
 
@@ -318,7 +379,7 @@ async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() 
     let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
     let stamp = json!({
         "tag": hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), 0)),
-        "hash": hex::encode(record_core::tags::stamp_commitment(&key, &dispute.bytes())),
+        "hash": hex::encode(record_core::tags::stamp_commitment(&key, &dispute.entry.bytes())),
         "time_ms": delivered_ms + 500,
     });
     tokio::time::sleep(Duration::from_millis(1300)).await;
@@ -349,15 +410,15 @@ async fn a_service_writes_and_reads_through_the_client_and_checks_what_it_reads(
     let key = [4u8; 32];
     let keys: Value = w.http.get(format!("{}/v1/keys", w.url)).send().await.unwrap().json().await.unwrap();
     let client = record_client::Client::new(&w.url, Some(Trust::new(keys["log"].as_str().unwrap(), &[]).unwrap()));
-    let write = |by: &Agent, e: Entry| record_client::sign(&e, &by.presentation(&w.issuer, AUDIENCE), by.access.secret_bytes()).unwrap();
+    let send = async |by: &Agent, e: Draft, key: Option<&[u8; 32]>| client.write(&record_client::sign(&e.entry, &by.present(&w.issuer, AUDIENCE, 5), by.access.secret_bytes()).unwrap(), e.private.as_ref(), key).await;
 
-    let opened = client.write(&write(&buyer, proposal("f6")), Some(&key)).await.unwrap();
+    let opened = send(&buyer, proposal("f6"), Some(&key)).await.unwrap();
     let id = opened.deal.clone();
-    client.write(&write(&seller, entry(Kind::Acceptance, SELLER, Some(&id), json!({}))), None).await.unwrap();
+    send(&seller, entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.unwrap();
     // A refusal carries its rule.
-    let early = client.write(&write(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))), None).await.unwrap_err();
+    let early = send(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await.unwrap_err();
     assert_eq!(early.rule(), Some("wrong_state"));
-    client.write(&write(&pay, entry(Kind::Approved, PAY, Some(&id), json!({ "held": false }))), None).await.unwrap();
+    send(&pay, w.approval(&pay, &id).await, None).await.unwrap();
 
     // The paymaster finds the deal in its list and reads it, checked.
     let me = pay.presentation(&w.issuer, AUDIENCE);
@@ -366,6 +427,7 @@ async fn a_service_writes_and_reads_through_the_client_and_checks_what_it_reads(
     assert_eq!((view.key, view.entries.len()), (key, 3));
     assert!(matches!(view.status(), record_core::deal::Status::Awaiting { .. }));
     assert_eq!(view.last(Kind::Approved).unwrap().n, 2);
+    assert_eq!(view.entries[0].private("/price/amount"), Some(&json!("5.00")));
     assert!(view.entries.iter().all(|e| e.time_ms > 0));
 
     // Content goes in and comes back under its hash.
@@ -375,4 +437,140 @@ async fn a_service_writes_and_reads_through_the_client_and_checks_what_it_reads(
     // A client that trusts another log refuses what this one serves.
     let other = record_client::Client::new(&w.url, Some(Trust::new(&record_core::keys::key("record.test/log", &[1; 32]).unwrap().verifier_key, &[]).unwrap()));
     assert!(matches!(other.deal(&me, &id, None, 0).await, Err(record_client::Error::Unchecked(_))));
+}
+
+/// Opens a deal and has it approved; returns its id.
+async fn approved(w: &World, buyer: &Agent, seller: &Agent, pay: &Agent, salt: &str) -> String {
+    let (status, opened) = w.write(buyer, &proposal(salt), Some(&rand::random())).await;
+    assert_eq!(status, 200, "{opened}");
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    assert_eq!(w.write(seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.0, 200);
+    let (status, got) = w.write(pay, &w.approval(pay, &id).await, None).await;
+    assert_eq!(status, 200, "{got}");
+    id
+}
+
+#[tokio::test]
+async fn anyone_reads_the_public_entries_and_checks_them_back_to_the_parties() {
+    let w = World::start().await;
+    let (buyer, seller, pay, judge) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]), Agent::new(JUDGE, &["record:write"]));
+    let client = record_client::Client::new(&w.url, None);
+    let issuers = dulybound_identity::Issuers::pinned([(ISSUER.to_owned(), w.issuer.public_key())]);
+
+    // A deal that was only proposed and accepted shows nowhere.
+    let (_, quiet) = w.write(&buyer, &proposal("q0"), Some(&[1; 32])).await;
+    w.write(&seller, &entry(Kind::Acceptance, SELLER, quiet["deal"].as_str(), json!({})), None).await;
+    let none = client.public(None, 0).await.unwrap();
+    assert!(none.entries.is_empty());
+    assert_eq!(none.next, Some(1));
+
+    // Approved, disputed, opened, ruled, paid: four public entries.
+    let id = approved(&w, &buyer, &seller, &pay, "p1").await;
+    let note = record_client::note("the work is wrong", &rand::random());
+    let hash = record_core::signed::content_hash(&note);
+    assert_eq!(w.write(&buyer, &entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": hash })), None).await.0, 200);
+    let mut opened = entry(Kind::Opened, JUDGE, Some(&id), json!({ "public": {}, "private": { "window_secs": 600 } }));
+    assert_eq!(w.write(&judge, &opened, None).await.1["error"], "bad_carries");
+    opened.entry.carries = w.signed(&judge, &id, &["dispute"]).await;
+    assert_eq!(w.write(&judge, &opened, None).await.0, 200);
+    let ruling = json!({ "public": { "outcome": "split" }, "private": { "split": { "payee": "0.50", "payer": "4.50" }, "fee": "payer", "reasoning": "sha256:rr", "considered": [] } });
+    assert_eq!(w.write(&judge, &entry(Kind::Ruling, JUDGE, Some(&id), ruling), None).await.0, 200);
+    let pays = |band: &str| entry(Kind::Paid, PAY, Some(&id), json!({ "accepted": "ruled", "late": false, "value_band": band, "currency": "USD" }));
+    assert_eq!(w.write(&pay, &pays("1-10"), None).await.1["error"], "wrong_band");
+    assert_eq!(w.write(&pay, &pays("lt1"), None).await.0, 200);
+
+    let page = client.public(none.next, 0).await.unwrap();
+    let mut kinds = Vec::new();
+    for item in &page.entries {
+        let seen = record_client::witness(item, &w.trust, AUDIENCE, &issuers).await.unwrap();
+        assert_eq!(seen.public.deal, id);
+        kinds.push(seen.public.entry.kind);
+        match seen.public.entry.kind {
+            Kind::Approved => {
+                // Both parties' people, from their own signatures.
+                let people: Vec<_> = seen.carried.iter().map(|s| (s.actor.as_str(), s.person.as_str())).collect();
+                assert_eq!(people, [(BUYER, "person@buyer.test"), (SELLER, "person@seller.test")]);
+                assert_eq!(record_core::full::plain(&seen.public.carries[0], "/adjudicator"), Some(&json!(JUDGE)));
+            }
+            Kind::Opened => assert_eq!(seen.carried[0].actor, BUYER),
+            Kind::Ruling => assert_eq!(seen.public.str("/outcome"), Some("split")),
+            _ => assert_eq!(seen.public.str("/value_band"), Some("lt1")),
+        }
+        // No price, share or note in what is served.
+        let raw = String::from_utf8(base64::prelude::BASE64_URL_SAFE_NO_PAD.decode(&item.signed.entry).unwrap()).unwrap();
+        assert!(!raw.contains("5.00") && !raw.contains("4.50") && !raw.contains("wrong"), "{raw}");
+        // One alone is the same.
+        let alone = w.public(&format!("/{}", item.index)).await;
+        assert_eq!(alone["signed"], serde_json::to_value(&item.signed).unwrap());
+    }
+    assert_eq!(kinds, [Kind::Approved, Kind::Opened, Kind::Ruling, Kind::Paid]);
+    assert!(client.public(page.next, 0).await.unwrap().entries.is_empty());
+    assert_eq!(w.public("/0").await["error"], "not_public");
+
+    // Anything changed does not check: another issuer, another signature,
+    // a carried entry swapped.
+    let nobody = dulybound_identity::Issuers::pinned([(ISSUER.to_owned(), KeyPair::generate().public_key())]);
+    assert!(record_client::witness(&page.entries[0], &w.trust, AUDIENCE, &nobody).await.is_err());
+    let mut other = page.entries[0].clone();
+    other.signed.signature = page.entries[1].signed.signature.clone();
+    assert!(record_client::witness(&other, &w.trust, AUDIENCE, &issuers).await.is_err());
+    let mut other = page.entries[0].clone();
+    other.receipt = page.entries[1].receipt.clone();
+    assert!(record_client::witness(&other, &w.trust, AUDIENCE, &issuers).await.is_err());
+
+    // The note is the parties' and the adjudicator's, not the paymaster's.
+    client.put(&buyer.presentation(&w.issuer, AUDIENCE), &id, note.clone()).await.unwrap();
+    let read = client.get(&judge.presentation(&w.issuer, AUDIENCE), &id, &hash).await.unwrap();
+    assert_eq!(record_client::note_text(&read).as_deref(), Some("the work is wrong"));
+    assert_eq!(client.get(&pay.presentation(&w.issuer, AUDIENCE), &id, &hash).await.unwrap_err().rule(), Some("not_yours"));
+}
+
+#[tokio::test]
+async fn a_presentation_read_out_of_an_entry_opens_nothing() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    approved(&w, &buyer, &seller, &pay, "r1").await;
+    let item = w.public("").await["entries"][0].clone();
+    let public: Signed = serde_json::from_value(item["signed"].clone()).unwrap();
+    let get = async |presentation: &str| {
+        let r = w.http.get(format!("{}/v1/deals", w.url)).header("authorization", format!("BrowserID {presentation}")).send().await.unwrap();
+        r.json::<Value>().await.unwrap()["error"].clone()
+    };
+    // The paymaster's, off the public feed, and the buyer's, carried in it.
+    assert_eq!(get(&public.presentation).await, "spent_presentation");
+    let carried = public.entry().unwrap().carries[0].presentation.clone();
+    assert_eq!(get(&carried).await, "spent_presentation");
+    // The same assertion under the same signer's other papers is no better.
+    let mut parts: Vec<&str> = carried.split('~').collect();
+    let fresh = buyer.presentation(&w.issuer, AUDIENCE);
+    let others: Vec<&str> = fresh.split('~').collect();
+    (parts[0], parts[2], parts[3]) = (others[0], others[2], others[3]);
+    assert_eq!(get(&parts.join("~")).await, "spent_presentation");
+}
+
+#[tokio::test]
+async fn retiring_an_identity_withdraws_its_public_entries_all_at_once() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    approved(&w, &buyer, &seller, &pay, "x1").await;
+    let id = approved(&w, &buyer, &seller, &pay, "x2").await;
+    let before = w.public("").await;
+    assert_eq!(before["entries"].as_array().unwrap().len(), 2);
+    let index = before["entries"][0]["index"].as_u64().unwrap();
+
+    let retire = async |token: &'static str, who: &str| w.http.post(format!("{}/v1/retired", w.url)).bearer_auth(token).json(&json!({ "identity": who })).send().await.unwrap();
+    assert_eq!(retire("guess", "person@buyer.test").await.status(), 401);
+    // A service is in both deals, but is a party to neither.
+    assert_eq!(retire("admin-token", PAY).await.json::<Value>().await.unwrap()["deals"], 0);
+    // A person goes with the deals of every agent acting for them.
+    assert_eq!(retire("admin-token", "person@buyer.test").await.json::<Value>().await.unwrap()["deals"], 2);
+
+    assert_eq!(w.public("").await["entries"], json!([]));
+    assert_eq!(w.public(&format!("/{index}")).await["error"], "withdrawn");
+    // The line and its receipt stay; the other party still has its deal.
+    let receipt: Receipt = w.http.get(format!("{}/v1/receipt/{index}", w.url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(w.trust.verify(&receipt).unwrap().line.kind, record_core::Kind::Public);
+    assert_eq!(w.get(&seller, &format!("/v1/deals/{id}")).await.0, 200);
+    // Nothing more is taken from the retired identity.
+    assert_eq!(w.write(&buyer, &proposal("x3"), Some(&[2; 32])).await.1["error"], "retired");
 }

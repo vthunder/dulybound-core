@@ -146,7 +146,7 @@ files (C2SP tlog-tiles). This is the structure MTC's issuance log uses.
 One log line per entry, fixed size:
 
 ```
-version   1 byte
+version   1 byte    1 private entry, 2 stamped dispute, 3 public entry
 time      8 bytes   set by the log, UNIX milliseconds
 tag      32 bytes   HMAC(deal key, deal id, entry number in the deal)
 hash     32 bytes   HMAC(deal key, the signed entry)
@@ -156,7 +156,7 @@ Version 1 is a private entry's line. The public sees that there was an
 entry and when. It cannot tell which lines belong to one deal, who wrote
 them, or what they say.
 
-Version 2 is a public entry's line: the same, but `hash` is the plain
+Version 3 is a public entry's line: the same, but `hash` is the plain
 SHA-256 of the signed entry, which the record serves to anyone. An outsider
 checks the entry against the line, and its signatures against their issuers.
 Public entries name their deal, so an outsider can follow a deal's public
@@ -359,9 +359,7 @@ Where the code is behind this design:
   It does not yet ask for a signed-in identity.
 - **The gate does not serve its copy** yet.
 - **The gate hands lines to the log with a token** the log gave it.
-- **Notes are readable by the paymaster** too, not only the parties and the
-  adjudicator.
-- **Public entries, two-half bodies and the entries feed** are not built.
+- **The entries feed** is not built.
 - **A stamped line's hash is of the dispute entry, not its signed form**, so
   the buyer's agent can sign the dispute again when the log takes it. This
   one is a change to the design, not a gap.

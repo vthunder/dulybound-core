@@ -479,6 +479,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "dulybound-identity"
+version = "0.1.0"
+dependencies = [
+ "browserid-core",
+ "browserid-dnssec",
+ "browserid-verifier",
+ "chrono",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "ed25519"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1742,6 +1755,7 @@ version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "browserid-core",
+ "dulybound-identity",
  "record-core",
  "reqwest",
  "serde",
@@ -1820,6 +1834,7 @@ dependencies = [
  "browserid-dnssec",
  "browserid-rp",
  "chrono",
+ "dulybound-identity",
  "hex",
  "rand 0.10.5",
  "record-client",

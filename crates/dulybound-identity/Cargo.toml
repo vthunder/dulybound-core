@@ -1,0 +1,18 @@
+[package]
+name = "dulybound-identity"
+description = "Who signed something, checked later and from what was signed alone: a BrowserID presentation as of a past moment"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+browserid-core.workspace = true
+browserid-dnssec.workspace = true
+browserid-verifier.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true

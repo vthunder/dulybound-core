@@ -277,6 +277,43 @@ presentation for the log's address; under a grant, it needs the scope
   delivery deadline holds the deal, as it does for `silence`.
 - **`failed` follows the same three entries as `paid`** (`acknowledgement`,
   `silence`, `ruling`).
+- **Which bodies have halves.** Only the kinds whose row above names a
+  private half: `proposal`, `approved`, `opened`, `ruling`. Their body is
+  always exactly `{public, private}`; `public` may be empty. Every other
+  body is flat, as in its row. `salt` in the private half is base64url. A
+  private half is sent beside the signed entry as `private`.
+- **Nothing extra in public.** The log refuses a member it does not know in
+  what an outsider may come to read: public bodies and public halves, and the
+  `proposal`, `acceptance` and `dispute` that others carry. So a price cannot
+  end up there by mistake.
+- **`price`** (`{amount, currency}`) is in the proposal's private half. The
+  log needs it to check `value_band`, and the terms themselves are content,
+  which can be deleted. It must match the terms' own; whoever reads the terms
+  checks that. Amounts are text with at most two decimals.
+- **The amount charged**, for `value_band`, is the price; on a split the
+  payee's share; after a ruling for the payer, nothing (`lt1`). Fees are left
+  out. The log checks that a split's shares add up to the price.
+- **`late`** in `paid` must be true exactly when a `failed` came first, and
+  `ruled` in `unpaid` when the debt follows a ruling. `debtor` is a party.
+- **A ruling's private half** has `split{payee, payer}` (only on a split),
+  `fee` (`payer` or `payee`), `reasoning` (a hash) and `considered`.
+- **A presentation that signed an entry opens nothing.** A signed entry holds
+  its writer's BrowserID presentation, good for a few minutes, and others
+  read it: the deal's other party, and for a public entry anyone. The record
+  remembers it and refuses reads made with it (`spent_presentation`). Two
+  presentations made by one key in the same second for the same length of
+  time are the same one, so a client gives those it reads with another
+  length of time, or asks again a second later.
+- **Retiring an identity** is an operator's call (`POST /v1/retired`, with
+  the admin token). It withdraws the public entries of every deal in which
+  the identity was a party, itself or through an agent acting for it. Not
+  those where it was only the paymaster or the adjudicator. The other party
+  can still read the deal. A withdrawn place answers `withdrawn`.
+- **Notes** are refused to the paymaster once an entry names them.
+- **Checking a carried entry's signer**: its own line is private, so an
+  outsider judges its certificates as of the time its assertion was made.
+- **An issuer's key** is the one it has now. After an issuer changes keys,
+  what it signed before does not check, until there are evidence lines.
 - **States as the record names them**: `proposed`, `expired` (not accepted in
   time), `accepted`, `lapsed` (not approved within the hour), `declined`,
   `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has

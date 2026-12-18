@@ -16,6 +16,7 @@ use record_core::deal::{Entry, Refusal};
 pub const WRITE: &str = "record:write";
 /// The scope a grant must carry for its holder to read its grantor's deals.
 pub const READ: &str = "record:read";
+pub use dulybound_identity::mark;
 pub use record_core::signed::{Signed, CONTEXT};
 
 /// Who a presentation speaks for.

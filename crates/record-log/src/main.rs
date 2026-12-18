@@ -10,7 +10,8 @@
 //!   or separated by `;`: `<submission url> <verifier key>`.
 //! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
 //!   (default 250).
-//! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
+//! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given, and retire
+//!   an identity. Unset: off.
 //! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
 //!   which every BrowserID presentation must name. Unset: the log takes no
@@ -97,7 +98,7 @@ async fn main() -> anyhow::Result<()> {
             if settings.dev {
                 tracing::warn!("RECORD_DEV is on: pinned issuers, no revocation checks");
             }
-            let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?);
+            let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?).with_admin(env("RECORD_ADMIN_TOKEN").unwrap_or_default());
             deals.repair()?;
             tracing::info!(audience, "taking entries");
             Some(std::sync::Arc::new(deals))

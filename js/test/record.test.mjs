@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Trust, checkDeal, parseLine, entryTag, stampTag, commitment, dealId, entryBytes, canonical, signEntry, RecordError } from "../src/record.mjs";
+import { Trust, checkDeal, parseLine, entryTag, stampTag, commitment, dealId, entryBytes, canonical, signEntry, checkPublic, halves, privateHash, noteBytes, noteText, RecordError } from "../src/record.mjs";
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"));
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof RecordError, String(e)); return e.code; } return "ok"; };
@@ -24,8 +24,9 @@ test("a deal from the store checks against the log, entry by entry", () => {
     const line = parseLine(Buffer.from(view.entries[e.n].receipt.line, "base64"));
     assert.ok(line.tag.equals(entryTag(key, view.id, e.n)));
     assert.ok(!line.tag.equals(stampTag(key, view.id, e.n)));
-    assert.ok(line.hash.equals(commitment(key, Buffer.from(canonical(e.signed)))));
+    assert.ok(line.hash.equals(commitment(key, Buffer.from(canonical(e.signed)))) !== ["approved", "paid"].includes(e.kind));
   }
+  assert.equal(entries[0].private.price.amount, "5.00");
 });
 
 test("a deal that was tampered with does not check", () => {
@@ -43,6 +44,11 @@ test("a deal that was tampered with does not check", () => {
   // Content changed after the fact: another signed entry under the same receipt.
   v = clone(view);
   v.entries[3].signed.signature = v.entries[4].signed.signature;
+  assert.equal(code(() => checkDeal(v, trust)), "mismatch");
+
+  // A price changed in the private half, which the signed entry only hashes.
+  v = clone(view);
+  v.entries[0].private.price.amount = "4.00";
   assert.equal(code(() => checkDeal(v, trust)), "mismatch");
 
   // A receipt for another line, a proof that leads elsewhere, another deal's key.
@@ -98,4 +104,35 @@ test("an entry is signed over its canonical bytes, under the record's label", ()
   assert.equal(signedOver.toString(), `dulybound-record/v1/entry\n${entryBytes(entry)}`);
   assert.deepEqual(Object.keys(signed).sort(), ["entry", "presentation", "signature"]);
   assert.equal(Buffer.from(signed.entry, "base64url").toString(), entryBytes(entry).toString());
+});
+
+test("a public entry checks from public data alone, back to both parties' people", () => {
+  const { keys, audience, view, public: items } = fixture("deal");
+  const trust = Trust.fromKeys(keys);
+  const { issuerKey: typed } = fixture("deal");
+  const opts = { audience, issuerKey: (iss) => (iss === "idp.test" ? typed : null) };
+  const [approved, paid] = items.map((i) => checkPublic(i, trust, opts));
+  assert.equal(approved.deal, view.id);
+  assert.deepEqual(approved.carries.map((e) => e.kind), ["proposal", "acceptance"]);
+  assert.deepEqual(approved.signers.map((s) => s.person), ["person@buyer.test", "person@seller.test"]);
+  assert.deepEqual(paid.entry.body, { accepted: "acknowledged", currency: "USD", late: false, value_band: "1-10" });
+  assert.equal(paid.signer.actor, "paymaster@pay.test");
+
+  const bad = (change, o = {}) => { const i = clone(items[0]); change(i); return code(() => checkPublic(i, trust, o)); };
+  assert.equal(bad((i) => { i.signed.signature = items[1].signed.signature; }), "mismatch");
+  assert.equal(bad((i) => { i.receipt = items[1].receipt; }), "mismatch");
+  assert.equal(bad(() => {}, { audience, issuerKey: () => null }), "signer");
+  assert.equal(bad(() => {}, { audience: "https://elsewhere.test", issuerKey: opts.issuerKey }), "signer");
+  // Another issuer of the same name: none of its signatures are there.
+  const impostor = JSON.parse(Buffer.from(items[0].signed.presentation.split("~")[0].split(".")[1], "base64url"))["public-key"];
+  assert.equal(bad(() => {}, { audience, issuerKey: () => impostor }), "signer");
+});
+
+test("a private half is salted, and so is a note", () => {
+  const [a, b] = [halves({}, { held: false }), halves({}, { held: false })];
+  assert.equal(a.body.private, privateHash(a.private));
+  assert.notEqual(a.body.private, b.body.private);
+  const stored = noteBytes("redo the last page");
+  assert.equal(stored.length, 32 + 18);
+  assert.equal(noteText(stored), "redo the last page");
 });

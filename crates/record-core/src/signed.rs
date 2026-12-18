@@ -10,7 +10,7 @@ use crate::deal::{canonical, Entry, Refusal};
 /// What the access key signs: this, then the entry's bytes.
 pub const CONTEXT: &[u8] = b"dulybound-record/v1/entry\n";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signed {
     /// The entry's canonical JSON, base64url.
     pub entry: String,
