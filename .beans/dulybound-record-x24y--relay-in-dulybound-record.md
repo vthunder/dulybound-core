@@ -20,4 +20,4 @@ parent: dulybound-record-tj1d
 
 Built and tested: crates relay-core, relay, relay-client; record-dev runs one; docs/relay.md.
 
-Blocked: the staging app. Creating an app on the hobby host needs the admin key, which is only on Dan's laptop. CI builds and pushes the image; the deploy waits for the repo variable RELAY_STAGING=yes. Steps: copy deploy/relay/relay-staging.conf to sandmill-infra/apps/hobby/, PROFILE=hobby bin/apply-apps.sh root@sandmill.org relay-staging, dokku config:set relay-staging RELAY_AUDIENCE=https://relay-staging.dulybound.org, gh variable set RELAY_STAGING -b yes, run the stage workflow.
+Staging: relay-staging is created on the hobby host (2026-12-18, with Dan's laptop-admin key) and declared in sandmill-infra. CI deploys it.

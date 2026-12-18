@@ -8,9 +8,7 @@
 #
 # One-time setup: sandmill-infra apps/hobby/record-staging.conf,
 # record-witness-staging.conf, record-gate-staging.conf and
-# relay-staging.conf (a copy waits in deploy/relay/). The relay is only built
-# until the repo variable RELAY_STAGING is "yes": set it once its app exists.
-# Repo secrets: DOKKU_SSH_KEY (the
+# relay-staging.conf. Repo secrets: DOKKU_SSH_KEY (the
 # dulybound-record-ci key), TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET (the host's
 # SSH is tailnet-only). Repo variables: DOKKU_HOST, DOKKU_KNOWN_HOSTS.
 name: stage
@@ -64,7 +62,7 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
       - name: Join the tailnet (the host's SSH is not reachable from the internet)
-        if: ${{ vars.DOKKU_HOST != '' && (matrix.image != 'relay' || vars.RELAY_STAGING == 'yes') }}
+        if: ${{ vars.DOKKU_HOST != '' }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -73,7 +71,7 @@ jobs:
           version: 1.106.3
           ping: ${{ vars.DOKKU_HOST }}
       - name: Deploy to staging
-        if: ${{ vars.DOKKU_HOST != '' && (matrix.image != 'relay' || vars.RELAY_STAGING == 'yes') }}
+        if: ${{ vars.DOKKU_HOST != '' }}
         env:
           DOKKU_SSH_KEY: ${{ secrets.DOKKU_SSH_KEY }}
           DOKKU_HOST: ${{ vars.DOKKU_HOST }}
@@ -91,7 +89,7 @@ jobs:
                  || { echo "$out" | tail -30; exit 1; }; }
           echo "$out" | tail -5
       - name: Staging answers
-        if: ${{ vars.DOKKU_HOST != '' && (matrix.image != 'relay' || vars.RELAY_STAGING == 'yes') }}
+        if: ${{ vars.DOKKU_HOST != '' }}
         env:
           PROBE: ${{ matrix.probe }}
         run: |
