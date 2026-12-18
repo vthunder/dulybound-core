@@ -493,13 +493,11 @@ impl Deal {
             Ruling => {
                 by(&self.adjudicator, "a ruling")?;
                 phase(matches!(self.phase, Phase::Disputed { .. }), "a ruling")?;
-                if !matches!(e.str("/fee"), Some("payer" | "payee")) {
-                    return refuse("bad_entry", "a ruling says which side pays the adjudicator's fee");
-                }
+                // Who gets what, and who pays the adjudicator, may be sealed
+                // to the parties and the paymaster: only the outcome is plain.
                 match e.str("/outcome") {
-                    Some("payee" | "payer") => Ok(()),
-                    Some("split") if e.body.pointer("/split/payee").is_some() && e.body.pointer("/split/payer").is_some() => Ok(()),
-                    _ => refuse("bad_entry", "a ruling's outcome is payee, payer, or split with both shares"),
+                    Some("payee" | "payer" | "split") => Ok(()),
+                    _ => refuse("bad_entry", "a ruling's outcome is payee, payer or split"),
                 }
             }
         }
@@ -846,8 +844,9 @@ mod tests {
         d.apply(&e(Kind::Response, SELLER), T + 15 * MIN).unwrap();
 
         let ruling = |body| entry(Kind::Ruling, JUDGE, body);
-        assert_eq!(rule(d.admit(&ruling(json!({ "outcome": "split", "fee": "payer" })), T + 20 * MIN)), "bad_entry");
-        assert_eq!(rule(d.admit(&ruling(json!({ "outcome": "payee" })), T + 20 * MIN)), "bad_entry");
+        assert_eq!(rule(d.admit(&ruling(json!({ "outcome": "both" })), T + 20 * MIN)), "bad_entry");
+        // The shares and the fee's side may be sealed.
+        d.admit(&ruling(json!({ "outcome": "split", "sealed": {} })), T + 20 * MIN).unwrap();
         d.apply(&ruling(json!({ "outcome": "split", "split": { "payee": "6.00", "payer": "4.00" }, "fee": "payer" })), T + 20 * MIN).unwrap();
         assert_eq!(d.status(T + 21 * MIN), Status::Ruled { outcome: Outcome::Split });
         d.apply(&entry(Kind::Paid, PAY, json!({ "accepted": "ruled" })), T + 21 * MIN).unwrap();

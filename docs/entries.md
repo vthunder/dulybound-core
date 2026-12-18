@@ -140,7 +140,7 @@ Adjudicator entries (by the adjudicator the deal currently names):
 | kind | body | when |
 |---|---|---|
 | `opened` | `window_secs` | disputed, not yet opened |
-| `ruling` | `outcome` (`payee`, `payer`, `split`), `split?{payee, payer}`, `fee` (`payer` or `payee`), `considered[]` (numbers of the entries it read), `reasoning` (hash) | disputed |
+| `ruling` | `outcome` (`payee`, `payer`, `split`); the shares of a split, which side pays the adjudicator's fee and the reasoning, in the clear or `sealed` to the parties and the paymaster; `considered` (what it read) | disputed |
 
 Content (terms, a delivery, a note, a ruling's reasoning) is never in an
 entry. The entry carries its hash, `sha256:` and hex, of the bytes as
