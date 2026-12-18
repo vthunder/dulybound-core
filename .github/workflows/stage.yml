@@ -29,6 +29,8 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
+      # One deploy at a time: the host is small, and pulls in parallel have failed.
+      max-parallel: 1
       matrix:
         include:
           - { image: record-log, app: record-staging, probe: "https://record-staging.dulybound.org/healthz" }
