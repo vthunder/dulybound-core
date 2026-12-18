@@ -1,11 +1,11 @@
 ---
 # dulybound-record-pwt0
 title: Agreements SDK on the record
-status: in-progress
+status: scrapped
 type: task
 priority: normal
 created_at: 2026-12-18T12:32:18Z
-updated_at: 2026-12-18T12:54:01Z
+updated_at: 2026-12-18T19:12:25Z
 parent: dulybound-record-6sh3
 ---
 
@@ -25,3 +25,7 @@ On branch `record` of browserid-pay (pushed, not on main):
 - [ ] Make RecordChain the default; drop DaemonChain, envelope, forum
 
 Found on the way, for the paymaster and adjudicator beans: the record returns bodies in canonical key order, so compare money terms canonically, never by JSON text; entries of one deal often share a second, so order by place in the log, never by time.
+
+## Reasons for Scrapping
+
+Superseded 2026-12-18: Dan decided the services are written fresh on a new Rust SDK (docs/architecture.md), not moved from browserid-pay. The work done here stays on browserid-pay's branch `record` as a reference.

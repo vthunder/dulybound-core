@@ -1,10 +1,11 @@
 ---
 # dulybound-record-6sh3
 title: Move Dulybound onto the record
-status: in-progress
+status: scrapped
 type: epic
+priority: normal
 created_at: 2026-12-18T12:32:08Z
-updated_at: 2026-12-18T12:32:08Z
+updated_at: 2026-12-18T19:12:25Z
 ---
 
 Everything that reads or writes deals on SBO today moves to the record (dulybound-record). SBO and Mingo work is frozen (Dan, 2026-12-18). No data is migrated: fresh databases.
@@ -23,3 +24,7 @@ Things on SBO that are not deals and need a new home:
 - Forum: out, to be built separately later (Dan).
 
 SBO notions that go away: blocks and positions, landed/confirmed/preconfirmed, submission ids, evidence refresh, the sbo+raw audience, path scopes (now record:write / record:read), seconds (now milliseconds), and every client's own copy of the deal clock (the record computes status).
+
+## Reasons for Scrapping
+
+Superseded 2026-12-18: Dan decided the services are written fresh on a new Rust SDK (docs/architecture.md), not moved from browserid-pay. The work done here stays on browserid-pay's branch `record` as a reference. The speed run moves to the new epic.

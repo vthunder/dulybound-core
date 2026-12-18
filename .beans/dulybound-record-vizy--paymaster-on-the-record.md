@@ -1,11 +1,11 @@
 ---
 # dulybound-record-vizy
 title: Paymaster on the record
-status: in-progress
+status: scrapped
 type: task
 priority: normal
 created_at: 2026-12-18T12:32:18Z
-updated_at: 2026-12-18T12:57:50Z
+updated_at: 2026-12-18T19:12:25Z
 parent: dulybound-record-6sh3
 ---
 
@@ -21,3 +21,7 @@ On branch `record` of browserid-pay (pushed, not on main; all workspace tests pa
 - [ ] Order by place in the log wherever it still compares times of entries in one deal
 - [ ] Staging: point the staging service at record-staging. Its identity needs a new grant for the record, which a person approves at the broker (Dan)
 - [ ] Remove the SBO path once the move is done; then browserid-pay can pin the same browserid-ng rev as the record (today record-client brings a second copy of browserid-core)
+
+## Reasons for Scrapping
+
+Superseded 2026-12-18: Dan decided the services are written fresh on a new Rust SDK (docs/architecture.md), not moved from browserid-pay. The work done here stays on browserid-pay's branch `record` as a reference.
