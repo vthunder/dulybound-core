@@ -1,6 +1,6 @@
 # The Dulybound record: design
 
-Draft 1, 2026-12-18. For review; nothing here is built.
+Draft 2, 2026-12-18. For review; nothing here is built.
 
 The record is the list of everything that happened in every deal: who
 proposed what, who accepted, what was delivered, who was paid, who disputed,
@@ -38,8 +38,8 @@ Does not promise:
 
 ### 1. A party writes an entry
 
-1. The agent signs an entry (say, an acceptance) with its BrowserID key and
-   sends it to the log.
+1. The agent signs an entry (say, an acceptance) with its BrowserID key
+   (ML-DSA-44) and sends it to the log.
 2. The log checks it: the signature, that the signer has a role in the deal,
    and that this kind of entry is allowed in the deal's current state. A
    wrong entry is refused and never logged.
@@ -81,30 +81,46 @@ and then charge because the buyer "said nothing".
 
 1. The buyer's agent submits the dispute. The log refuses it or does not
    answer.
-2. The agent hands the signed dispute to one of the deal's witnesses. The
-   witness stamps the time, keeps it, and returns a signed note saying so.
-3. Before a paymaster charges on silence, or an adjudicator rules, it asks
-   the deal's witnesses whether they hold anything for the deal, and gets a
-   signed answer.
-4. A held dispute counts from the witness's time, as if the log had taken
-   it. A `charged` entry made on silence cites the witnesses' "nothing held"
-   answers, so anyone with the deal can check the paymaster asked.
+2. The agent sends the dispute's hash to any one of the deal's witnesses.
+   The witness signs "I saw this hash at this time, after log state N" and
+   returns it: a **stamp**. The witness keeps nothing and learns nothing
+   about the deal.
+3. The agent gets the dispute and its stamp to the adjudicator by whatever
+   route works: the log again later, a relay, or by hand.
+4. A dispute with a stamp from before the deadline counts as made on time,
+   whenever it arrives. If the deal was already charged on silence, the
+   adjudicator can still rule, and the paymaster must follow the ruling
+   (a refund) for a set period after the charge.
 
-A witness already has to be reachable (the log calls it), so this adds no
-new server anywhere. Adjudicators and paymasters stay outbound-only.
+So refusing a dispute gains Dulybound nothing: the buyer can prove it was
+on time, and the charge can be undone.
 
-"Directly" could mean other things; the options, and why this one:
+Answers to the obvious questions:
 
-| option | adjudicator needs | weakness |
+- **Which witness?** Any one the deal names. A proposal lists its witnesses;
+  one valid stamp is enough.
+- **Does anyone poll witnesses?** No. Witnesses hold nothing, so there is
+  nothing to ask them for. The adjudicator only checks a stamp's signature
+  against the witnesses the deal names.
+- **Is a witness more work to run?** One more thing to sign, with the same
+  key and no storage: a hash and the time, where its main job is signing the
+  log's state and the time.
+
+What this leaves open is step 3, the route. Today every message goes
+through Dulybound's relay, so a Dulybound that is refusing disputes can
+also drop the message. The stamp makes that a delay and not a loss, but a
+real second route needs something Dulybound does not run:
+
+| route | adjudicator needs | notes |
 |---|---|---|
 | Adjudicator serves an API | a public server | more to deploy; ruled out |
-| Second message relay, named in the deal | to poll it | someone must run it; proves delivery but not time |
-| **Witness keeps refused entries** | to ask witnesses | the witness sees the entry |
-| Witness only stamps the time; delivery by any route later | nothing new | the charge may already have happened, so it needs an undo period |
+| **Other relays, named in the deal** | to poll each relay it has agreed to | the relay is the small mailbox service we already have; anyone can run one |
+| Witness keeps the dispute | to poll witnesses | makes a witness a data store; ruled out |
+| By hand (email to the adjudicator's operator) | nothing | the fallback while there is one relay |
 
-The witness option is the second relay in its smallest form, run by someone
-who is already there. If relays are opened up later, a deal would name its
-relays the same way it names its witnesses, and this flow would not change.
+The proposal: a deal names its relays as it names its witnesses. For now
+that list is Dulybound's relay alone, and "by hand" is the fallback. Adding
+a second relay later changes no rule, only the list.
 
 ### 5. Deleting a deal's data
 
@@ -170,8 +186,9 @@ An entry holds the deal id, its kind, hashes of any content it refers to
 (terms, a delivery), the signer's BrowserID certificate chain, and the
 signature. Content is never in an entry.
 
-The log gives each entry its number within the deal. A deal's first entry
-is its proposal, and the deal id is the proposal's hash, as now.
+The log gives each entry its number within the deal (decided: simpler than
+having writers sign it). A deal's first entry is its proposal, and the deal
+id is the proposal's hash, as now.
 
 The rules the log applies on the way in are the deal's state machine: who
 may write which kind, in which state, by which deadline. They are published
@@ -190,27 +207,64 @@ same trust it has today as relay and store.
 
 ### The store
 
-Entries, receipts, terms and delivered content, readable by a deal's
-parties and named services (BrowserID presentation, as now). Ordinary
-database and object storage; deletable. Content is encrypted under the deal
-key. This is also where large deliveries go: the relay carries a pointer,
-not the work.
+Entries, receipts, terms and delivered content. Not world-readable: only a
+deal's parties and the services it names can read its data, proving who
+they are with a BrowserID presentation, as now. It is an ordinary database
+and object storage, and deletable. It is also where large deliveries go:
+the relay carries a pointer, not the work.
+
+Who can read what:
+
+| data | Dulybound | parties and named services | the public |
+|---|---|---|---|
+| Log lines (time, tag, hash) | yes | yes | yes |
+| Entries (who, what kind, money and schedule, hashes) | yes: it must apply the rules | yes | no |
+| Content (full terms, deliveries) | yes by default | yes | no |
+
+Content at rest is encrypted under the deal key, which the store holds. So
+by default Dulybound can read content, and parties do nothing special. That
+matches what Dulybound does today (it shows both people their deal's
+details, and its hosted agents handle the content in the clear), and it
+lets an adjudicator read a disputed deal without a key hand-off.
+
+**Sealed content** is possible without changing the record: the store never
+needs to read content, because entries carry only its hash. A party would
+encrypt content under a key the store does not hold and give that key to
+the other party, and to the adjudicator on a dispute. Dulybound's web pages
+could not show sealed content. Proposal: not in the first version, but
+nothing in the formats should prevent it.
+
+The store is not trusted to be honest, only to be there. Whatever it
+returns is checked against the hashes in the entries, and the entries
+against the log. If it withholds content, the parties' own copies still
+verify (the SDK keeps what it sent and received).
+
+Deleting from the store does not reach copies held by the other party or by
+an outside paymaster or adjudicator. A deletion request has to be passed on
+to the services the deal named.
 
 ### Witnesses
 
-A witness implements C2SP tlog-witness (`add-checkpoint`, and
-`sign-subtree` for receipts), plus the small keep-and-answer service of
-flow 4. It holds one ML-DSA key and the last state it signed.
+A witness does two things, with one ML-DSA-44 key, and stores only the last
+log state it signed:
+
+- countersigns the log's states (C2SP tlog-witness: `add-checkpoint`, and
+  `sign-subtree` for receipts);
+- stamps a hash with the time (flow 4).
+
+It holds no deal data and answers no questions about deals.
 
 ## Post-quantum
 
-- **The log and witnesses:** ML-DSA-44 and SHA-256 from day one. No
-  classical signatures to migrate later.
-- **Party signatures:** whatever BrowserID certificates use (Ed25519 today).
-  An entry's place and time are fixed by post-quantum signatures, so a
-  classical signature that was sound when logged stays good evidence after
-  such signatures can be forged. Moving BrowserID keys to ML-DSA is its own
-  work, and the entry format names the algorithm so it needs no change here.
+- **The log and witnesses:** ML-DSA-44 and SHA-256 from day one.
+- **Party signatures:** BrowserID protocol v2 already signs with ML-DSA-44
+  for issuers and agents, so an agent's entry and its certificates are
+  post-quantum. The one classical signature that can appear in an entry's
+  chain is a person's browser key (RSA-3072-PSS, because browsers cannot do
+  ML-DSA yet), which signs the grant to their agent. The log covers that:
+  an entry's place and time are fixed by post-quantum signatures, so an RSA
+  signature that was sound when logged stays good evidence later. Entries
+  name their algorithm, as BrowserID keys do.
 - **Keys and content:** HMAC-SHA-256 and a 256-bit symmetric cipher. Deal
   keys travel over TLS; if they are ever wrapped for a recipient, with
   ML-KEM.
@@ -225,7 +279,8 @@ Gone for Dulybound: the SBO daemon, Avail and TurboDA, preconfirmations,
 provisional approvals, the separate indexer (the store answers its
 questions), the forum on the record.
 
-SBO and mingo are not touched by this.
+SBO and mingo are not touched by this. Nothing is carried over: there are
+only test deals, so the record starts with empty databases.
 
 ## Stack
 
@@ -239,24 +294,34 @@ SBO and mingo are not touched by this.
 
 ## Open questions
 
-1. **Who assigns an entry's number in its deal?** Above, the log does. If
-   the writer signed the number, the log could not reorder within a deal,
-   but two parties writing at once would collide and one would retry.
-2. **What may a witness see?** In flow 4 it sees a refused entry, which
-   names its signer. It could instead hold it encrypted to the adjudicator.
+1. **Reopening a charge made on silence.** Flow 4 needs a period in which a
+   stamped dispute can still lead to a refund. How long, and whether the
+   paymaster holds the seller's payout until it ends.
+2. **Relays as a named list.** Whether to put `relays` in the proposal from
+   the first version (one entry), and what an adjudicator agrees to poll.
 3. **Checking absence at scale.** Listing a deal means looking for a tag in
    the public log. Fine by scanning while the log is small; later it needs
    an index a verifier can check.
 4. **How much of MTC's wire format to copy.** MTC-07 is a draft (October
    2026) and treats the C2SP specs as informative. Proposal: follow C2SP
    tlog-tiles, tlog-witness and tlog-cosignature exactly, copy MTC's proof
-   layout for receipts, and pin the versions.
+   layout for receipts, and pin the versions. The stamp is ours: no spec
+   defines one.
 5. **An existing witness to run.** Whether any published witness already
    does ML-DSA-44 and `sign-subtree`, or we write a small one.
-6. **Old deals.** Whether deals on SBO are carried over or left to finish
-   there.
-7. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
+6. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
    decides who gets in; the rule should be written down.
+
+## Decided
+
+- The log orders entries, within a deal and overall (Dan, 2026-12-18).
+- The log holds only hashes; content and entries live in the store.
+- Outside paymasters and adjudicators are first-class; they trust Dulybound
+  for order.
+- Witnesses hold no data.
+- The forum is not part of the record.
+- One demo witness at first.
+- No migration from SBO.
 
 ## Sources
 
