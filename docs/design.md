@@ -1,6 +1,6 @@
 # The Dulybound record: design
 
-Draft 2, 2026-12-18. For review; nothing here is built.
+Draft 3, 2026-12-18. For review; nothing here is built.
 
 The record is the list of everything that happened in every deal: who
 proposed what, who accepted, what was delivered, who was paid, who disputed,
@@ -16,9 +16,10 @@ signatures from the start.
 Promises:
 
 - **Nothing is changed or removed.** An entry, once given a place, stays
-  there. A change would break hashes that independent witnesses have signed.
+  there. A change would break hashes that independent countersigners have
+  signed.
 - **One history for everyone.** Dulybound cannot show one party a record
-  that differs from what it shows another: witnesses sign each new state
+  that differs from what it shows another: a witness signs each new state
   only after checking that it extends the last one.
 - **Order and time are fixed at once.** An entry's place is final when its
   receipt is issued, in about a second.
@@ -28,9 +29,9 @@ Promises:
 
 Does not promise:
 
-- **Dulybound must accept your entry.** It can refuse or stall. One case
-  matters (a dispute refused so that silence is charged) and has a way round
-  it: see "A refused entry" below.
+- **Dulybound must accept your entry.** It can refuse or stall, with one
+  exception: it cannot ignore a dispute and carry on. See "A refused
+  dispute" below.
 - **Order is Dulybound's.** Among entries that arrive together, Dulybound
   picks. Outside paymasters and adjudicators accept this.
 
@@ -46,8 +47,8 @@ Does not promise:
 3. The log gives it the next place in the deal and the next place in the
    log, stamps the time, and appends one small line to the log: the time, a
    tag only the deal's parties can recognise, and a hash of the entry.
-4. Within about a second the log signs its new state and the witnesses
-   countersign it.
+4. Within about a second the log signs its new state, and the witness and
+   the gate countersign it.
 5. The log returns a **receipt**: the entry's place, a short proof that it
    is in the log, and the signatures. The receipt can be checked offline by
    anyone, for ever, with no call to Dulybound.
@@ -57,10 +58,11 @@ The entry counts from step 5. There is no "pending".
 ### 2. A party reads its deal
 
 1. The agent asks the store for the deal's entries and their receipts.
-2. It checks each receipt against the witnesses' keys.
+2. It checks each receipt against the countersigners' keys.
 3. To be sure nothing is withheld, it works out the tag of the next entry
-   the deal would have and looks for it in the public log. Absent means the
-   deal has no further entry as of that log state.
+   the deal would have, and the deal's stamped-dispute tag, and looks for
+   them in the public log (Dulybound's copy or the gate's). Absent means
+   the deal has nothing further as of that log state.
 
 ### 3. A paymaster or adjudicator that is not Dulybound's
 
@@ -74,67 +76,48 @@ The entry counts from step 5. There is no "pending".
 They trust Dulybound for order and for accepting their entries; nothing
 else.
 
-### 4. A refused entry (the dispute case)
+### 4. A refused dispute
 
 Dulybound runs the log and a paymaster. It could refuse a buyer's dispute
-and then charge because the buyer "said nothing".
+and then charge because the buyer "said nothing". The gate, a countersigner
+Dulybound's log cannot do without, stops that.
 
 1. The buyer's agent submits the dispute. The log refuses it or does not
    answer.
-2. The agent sends the dispute's hash to any one of the deal's witnesses.
-   The witness signs "I saw this hash at this time, after log state N" and
-   returns it: a **stamp**. The witness keeps nothing and learns nothing
-   about the deal.
-3. The agent gets the dispute and its stamp to the adjudicator by whatever
-   route works: the log again later, a relay, or by hand.
-4. A dispute with a stamp from before the deadline counts as made on time,
-   whenever it arrives. If the deal was already charged on silence, the
-   adjudicator can still rule, and the paymaster must follow the ruling
-   (a refund) for a set period after the charge.
+2. The agent sends the gate one log line: the deal's stamped-dispute tag
+   (worked out from the deal key) and the dispute's hash. The gate cannot
+   read either.
+3. The gate signs "I took this line at this time" and returns it (a
+   **stamp**), and hands the line to the log's ordinary submit API.
+4. From about a minute later, the gate refuses to countersign any log state
+   that does not contain the line. Dulybound logs the line, or the whole
+   log stops being countersigned and every receipt after that fails, which
+   everyone sees.
+5. Anyone holding the deal finds the line when listing it (flow 2). A
+   paymaster lists the deal before charging on silence, waits a few minutes
+   past the deadline to be sure, and does not charge if the line is there.
+6. The dispute itself still has to reach the adjudicator: through the log
+   once it relents, or by hand (email to the adjudicator's operator). A
+   stamped line whose dispute has not arrived within 48 hours lapses, and
+   the deal goes on as if it had not been made.
 
-So refusing a dispute gains Dulybound nothing: the buyer can prove it was
-on time, and the charge can be undone.
+A dispute counts from the gate's time on the stamp. The line's place in the
+log fixes that time to within about a minute, so it cannot be backdated,
+and it is visible to the seller and the paymaster at once, so it cannot be
+held back in secret.
 
-Answers to the obvious questions:
+Limits:
 
-- **Which witness?** Any one the deal names. A proposal lists its witnesses;
-  one valid stamp is enough.
-- **Does anyone poll witnesses?** No. Witnesses hold nothing, so there is
-  nothing to ask them for. The adjudicator only checks a stamp's signature
-  against the witnesses the deal names.
-- **Is a witness more work to run?** One more thing to sign, with the same
-  key and no storage: a hash and the time, where its main job is signing the
-  log's state and the time.
-
-What a stamp can be misused for, and what limits it:
-
-- **A longer review window, in secret.** Nothing proves the log refused
-  anything. A buyer can stamp a dispute before every deadline, stay silent,
-  and decide later whether to bring it out. The effect is that a charge on
-  silence is not final until the reopening period ends. It is bounded by
-  that period; the claim is fixed when stamped (the stamp is of its hash);
-  the dispute still costs its fee and still has to win on the merits; and
-  an explicit `accepted` entry beats any stamp.
-- **Backdating.** A witness working with a buyer could stamp a late dispute
-  as early. Without stamps a witness can cheat only together with the log;
-  with them, one witness and one buyer can. What they gain is a hearing,
-  not money: the adjudicator still decides. Limits: only witnesses the deal
-  names count, and both parties agreed to those by proposing and accepting;
-  the reopening period caps how far back it can reach.
-- **A signing service for anyone.** A witness signs any hash it is sent. The
-  stamp is signed under its own label, so it can never be passed off as the
-  witness's signature on a log state, and the endpoint is rate-limited.
-
-Stamps are for disputes only. A refused dispute is the one case where
-refusing an entry moves money away from the party refused; other deadlines
-stay hard.
-
-Step 3, the route: today every message goes through Dulybound's relay, so
-a Dulybound that refuses disputes can also drop the message. With a stamp
-that is a delay, not a loss; the fallback is by hand (email to the
-adjudicator's operator). Other relays named in the deal would be a proper
-second route, but every party and the adjudicator would have to use them.
-Deferred: not in the first version.
+- **Disputes only.** A refused dispute is the one case where refusing an
+  entry moves money away from the party refused. Other deadlines stay hard.
+- **Anyone can push lines into the log through the gate.** It takes a line
+  only from a signed-in identity and rate-limits each.
+- **A stamp can never pass as a signature on a log state**: it is signed
+  under its own label.
+- **A faulty gate can stall the log.** So can a witness, by not signing.
+- **Other relays are deferred.** A second relay would give the dispute a
+  route that is not Dulybound's or by hand, but every party and the
+  adjudicator would have to use it.
 
 ### 5. Deleting a deal's data
 
@@ -166,20 +149,20 @@ lines belong to one deal, who wrote them, or what they say.
 
 Taken from MTC and the C2SP specs it builds on, unchanged where possible:
 
-- The log signs its state about once a second. Witnesses countersign after
-  checking that the new state extends the old (C2SP tlog-witness).
+- The log signs its state about once a second. The witness countersigns
+  after checking that the new state extends the old (C2SP tlog-witness);
+  the gate after checking every line (C2SP tlog-mirror).
 - Signatures are **ML-DSA-44** over the `CosignedSubtree` structure
   (`subtree/v1`), which is what MTC and C2SP tlog-cosignature define.
 - A receipt is MTC's standalone certificate with a deal entry in place of a
-  certificate: a place in the log, a proof up to a signed subtree, and the
-  signatures on that subtree.
+  certificate: a place in the log, a proof up to a signed state, and the
+  signatures on that state. (MTC proves up to a signed subtree; with a state
+  every second a whole state is enough, and a stock witness can sign it.)
 - Later, MTC's **landmarks**: a signed state published rarely (say, daily)
   and shipped with the SDK. A receipt older than a landmark is then checked
   with hashes alone, no signatures. Not needed at first.
 
-A verifier accepts a receipt signed by the log and by enough witnesses. How
-many is the verifier's choice; at first there is one demo witness, run on
-separate infrastructure.
+A verifier accepts a receipt signed by the log, a witness and the gate.
 
 ### Time
 
@@ -257,16 +240,27 @@ Deleting from the store does not reach copies held by the other party or by
 an outside paymaster or adjudicator. A deletion request has to be passed on
 to the services the deal named.
 
-### Witnesses
+### The countersigners
 
-A witness does two things, with one ML-DSA-44 key, and stores only the last
-log state it signed:
+Two, with different jobs, as MTC has several cosigner roles. A verifier
+requires both signatures on a receipt.
 
-- countersigns the log's states (C2SP tlog-witness: `add-checkpoint`, and
-  `sign-subtree` for receipts);
-- stamps a hash with the time (flow 4).
+- **The witness** checks only that each log state extends the last. It is
+  a stock C2SP tlog-witness, unchanged; litewitness (Go, ML-DSA-44) is the
+  candidate. It holds one key and the last state it signed. Outside
+  witnesses can be stock too.
+- **The gate** is a C2SP tlog-mirror with two additions. A mirror receives
+  and checks every log line before it signs, and serves its copy of the
+  log. The additions: a `stamp` endpoint, and one rule before signing, that
+  every line it stamped more than a minute ago is in its copy. Nothing on
+  the wire of either protocol changes.
 
-It holds no deal data and answers no questions about deals.
+The gate's copy is the public log only: lines of a time, a tag and a hash.
+It holds no deal data. It is an independent place to list a deal from, and
+an archive of the log outside Dulybound.
+
+At first Dulybound runs one witness and one gate, on infrastructure apart
+from the log's.
 
 ## Post-quantum
 
@@ -299,7 +293,7 @@ only test deals, so the record starts with empty databases.
 ## Stack
 
 - **Rust**, one workspace: `log` (accept, order, sign, publish), `store`,
-  `witness`, `verify` (library). One binary can run log and store at first.
+  `gate`, `verify` (library). The witness is litewitness, as it comes. One binary can run log and store at first.
 - **SQLite** for the log's working state (one writer by design) and the
   store; **S3-compatible object storage** for the published log files and
   for content.
@@ -308,66 +302,39 @@ only test deals, so the record starts with empty databases.
 
 ## Open questions
 
-1. **Stamped lines the log must include** (proposed, not decided). The
-   buyer has the witness stamp a whole log line, not a bare hash: a tag
-   that marks "stamped dispute" for the deal (the buyer can compute it from
-   the deal key) and the dispute's hash. The witness then refuses to sign
-   any new log state that lacks a line it stamped more than about a minute
-   ago. Dulybound can no longer ignore one buyer and carry on: it logs the
-   line or the whole log stops being countersigned, which everyone sees.
-   Anyone holding the deal finds the line when listing the deal, so a
-   paymaster sees it before charging on silence. It would replace the 48 h
-   hold with a wait of minutes, and remove the secret-review-window and
-   backdating problems. Costs: the witness keeps a short list of hashes for
-   about a minute; it is our own addition to the witness protocol; a faulty
-   witness can stall the log (it already can, by not signing); the line
-   shows a dispute exists but the dispute itself still has to reach the
-   adjudicator.
-   **How to build it on existing protocols** (proposed): split the two
-   jobs between two countersigners, as MTC does with its cosigner roles.
-   - A plain **witness**, unchanged: C2SP tlog-witness, for example
-     litewitness (Go, has ML-DSA-44). Outside witnesses stay stock.
-   - A **gate**: a C2SP tlog-mirror with two additions. A mirror already
-     receives and checks every log line before it signs, so "is the line I
-     stamped in the log?" is a lookup in its own copy. The additions are a
-     `stamp` endpoint, and one rule before signing: every line stamped more
-     than a minute ago is present. It also hands each stamped line to the
-     log's ordinary submit API, so the log needs no new way to learn of it.
-   Nothing on the wire of either protocol changes. Verifiers require both
-   signatures. The mirror is also an independent copy of the public log
-   (lines only, no deal data) that parties can list their deal from.
-   To check: tlog-mirror's status; whether litewitness does `sign-subtree`
-   (if receipts prove up to a whole signed state, about one a second,
-   `add-checkpoint` alone is enough); no Rust implementation of either was
-   found, so the gate is ours to write, in Rust or on Go's torchwood.
-2. **How many witnesses a stamp needs** once there are several: one (easy
-   for the buyer) or more (harder to backdate).
-3. **Checking absence at scale.** Listing a deal means looking for a tag in
+1. **Several gates or witnesses.** With more than one, which must sign a
+   receipt, and whether a buyer's stamp from one gate binds the others.
+2. **Checking absence at scale.** Listing a deal means looking for a tag in
    the public log. Fine by scanning while the log is small; later it needs
    an index a verifier can check.
-4. **How much of MTC's wire format to copy.** MTC-07 is a draft (October
+3. **How much of MTC's wire format to copy.** MTC-07 is a draft (October
    2026) and treats the C2SP specs as informative. Proposal: follow C2SP
-   tlog-tiles, tlog-witness and tlog-cosignature exactly, copy MTC's proof
-   layout for receipts, and pin the versions. The stamp is ours: no spec
-   defines one.
-5. **An existing witness to run.** Whether any published witness already
-   does ML-DSA-44 and `sign-subtree`, or we write a small one.
-6. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
+   tlog-tiles, tlog-witness, tlog-mirror and tlog-cosignature exactly, copy
+   MTC's proof layout for receipts, and pin the versions. The stamp is
+   ours: no spec defines one.
+4. **To check before building:** whether tlog-mirror is stable; whether
+   litewitness runs as we need it; whether to write the gate in Rust (no
+   Rust implementation of either protocol was found) or in Go on torchwood.
+5. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
    decides who gets in; the rule should be written down.
 
 ## Decided
 
-- The log orders entries, within a deal and overall (Dan, 2026-12-18).
-- The log holds only hashes; content and entries live in the store.
+Dan, 2026-12-18:
+
+- The log orders entries, within a deal and overall.
+- The log holds only hashes; entries and content live in the store, which
+  only a deal's parties and named services can read.
 - Outside paymasters and adjudicators are first-class; they trust Dulybound
   for order.
-- Witnesses hold no data. They stamp dispute hashes with the time.
+- A refused dispute goes through the gate, which makes the log carry it
+  (flow 4). A stock witness beside it. Neither holds deal data.
+- A paymaster waits a few minutes past the deadline before charging on
+  silence. A stamped line lapses if its dispute has not reached the
+  adjudicator in 48 hours.
 - Other relays are deferred.
-- A charge on silence can be reopened by a stamped dispute for 48 hours;
-  the seller's payout on a silent acceptance is held until then. Explicit
-  acceptances pay at once.
 - The forum is not part of the record.
-- One demo witness at first.
+- One witness and one gate at first, run by Dulybound.
 - No migration from SBO.
 
 ## Sources

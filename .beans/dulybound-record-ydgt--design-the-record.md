@@ -5,13 +5,15 @@ status: in-progress
 type: epic
 priority: normal
 created_at: 2026-12-18T10:21:27Z
-updated_at: 2026-12-18T10:49:00Z
+updated_at: 2026-12-18T11:21:30Z
 ---
 
 Clean-slate design for the Dulybound record (docs/design.md), replacing SBO and Avail for Dulybound. Decided by Dan 2026-12-18: transparency log reusing MTC machinery, post-quantum from the start; log holds only hashes; outside paymasters and adjudicators first-class; Dulybound trusted for order; forum not in the record; one demo witness for now.
 
 - [x] Draft 1 of the design
 - [x] Draft 2: store access, stamps in place of witness storage, BrowserID's real algorithms, Dan's decisions
-- [ ] Dan reviews; settle the open questions in the design
+- [x] Draft 3: the gate (a mirror that makes the log carry a refused dispute) beside a stock witness; decisions recorded
+- [ ] Check before building: tlog-mirror's status, litewitness as we need it, gate in Rust or Go
+- [ ] Remaining open questions in the design
 - [ ] Entry spec (kinds, fields, the deal's state machine)
 - [ ] Wire formats pinned against C2SP and MTC versions
