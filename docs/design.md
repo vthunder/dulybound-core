@@ -293,7 +293,25 @@ only test deals, so the record starts with empty databases.
 ## Stack
 
 - **Rust**, one workspace: `log` (accept, order, sign, publish), `store`,
-  `gate`, `verify` (library). The witness is litewitness, as it comes. One binary can run log and store at first.
+  `gate`, `verify` (library). One binary can run log and store at first.
+- **Building blocks** (checked 2026-12-18):
+  - C2SP specs, all tagged: tlog-tiles v1.0.0, tlog-checkpoint v1.1.0,
+    signed-note v1.1.0, tlog-witness v1.1.0 (has `sign-subtree`),
+    tlog-cosignature v1.1.0 (has ML-DSA-44 over `subtree/v1`). tlog-mirror
+    is v0.1.0: early, and may change under us.
+  - Cloudflare's `azul` repository (BSD-3-Clause, active) has plain Rust
+    library crates for all of it, with no tie to Cloudflare Workers:
+    `tlog_core` (tree maths and MTC subtree proofs), `tlog_tiles`,
+    `tlog_checkpoint`, `signed_note`, `tlog_cosignature` (Ed25519 and
+    ML-DSA-44), `tlog_witness`, `tlog_mirror` (wire format). Several are
+    not published to crates.io, so they would be git dependencies pinned to
+    a commit. They use the same `ml-dsa` crate as browserid-core.
+  - The witness is **litewitness** v0.11.0 (Go, BSD-3-Clause), as it comes:
+    SQLite, ML-DSA-44 keys through its own key agent, logs registered with
+    `witnessctl`. Whether it serves `sign-subtree` is not known; we do not
+    need it.
+  - No ready-made mirror to run: Cloudflare's is bound to Workers, and
+    torchwood has none. The gate is ours, on the `azul` crates.
 - **SQLite** for the log's working state (one writer by design) and the
   store; **S3-compatible object storage** for the published log files and
   for content.
@@ -312,9 +330,12 @@ only test deals, so the record starts with empty databases.
    tlog-tiles, tlog-witness, tlog-mirror and tlog-cosignature exactly, copy
    MTC's proof layout for receipts, and pin the versions. The stamp is
    ours: no spec defines one.
-4. **To check before building:** whether tlog-mirror is stable; whether
-   litewitness runs as we need it; whether to write the gate in Rust (no
-   Rust implementation of either protocol was found) or in Go on torchwood.
+4. **The log's own signature.** Stock witnesses check the log's signature
+   on each state before countersigning, and the usual key type for that is
+   Ed25519. Whether litewitness takes an ML-DSA-44 log key is not known. If
+   not, the log signs each state twice (Ed25519 for the witness to take it
+   in, ML-DSA-44 for verifiers), and verifiers count only the ML-DSA-44
+   signatures. The first spike must answer this.
 5. **Who may open a deal.** Today anyone can write to SBO. Here Dulybound
    decides who gets in; the rule should be written down.
 
@@ -344,3 +365,6 @@ Dan, 2026-12-18:
 - C2SP tlog-cosignature: https://github.com/C2SP/C2SP/blob/main/tlog-cosignature.md
 - C2SP tlog-witness: https://github.com/C2SP/C2SP/blob/main/tlog-witness.md
 - C2SP tlog-tiles: https://github.com/C2SP/C2SP/blob/main/tlog-tiles.md
+- C2SP tlog-mirror: https://github.com/C2SP/C2SP/blob/main/tlog-mirror.md
+- Cloudflare azul (Rust tlog crates): https://github.com/cloudflare/azul
+- torchwood / litewitness: https://github.com/FiloSottile/torchwood
