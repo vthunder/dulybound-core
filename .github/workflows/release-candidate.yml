@@ -1,0 +1,111 @@
+# The checks every push to main must pass before anything is staged, and
+# every pull request runs.
+name: release-candidate
+
+on:
+  workflow_call: {}
+  pull_request:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-candidate-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  rust:
+    name: rc / rust
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@633c1125191e55c620c8ae7d364073c0ead621c1 # 1.93.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: toolchain is exactly the one the Dockerfile's pinned image carries
+        run: |
+          set -euo pipefail
+          a="$(sed -nE 's/^FROM (rust:[^ ]+) AS chef.*/\1/p' deploy/record-log/Dockerfile | head -1)"
+          [ -n "$a" ] || { echo "::error::no pinned rust image in deploy/record-log/Dockerfile"; exit 1; }
+          tag="$(sed -nE 's/^rust:([0-9.]+)-.*/\1/p' <<<"$a")"
+          have="$(rustc --version | awk '{print $2}')"
+          echo "Dockerfile tag $tag, this job runs $have"
+          [ "$tag" = "$have" ] || { echo "::error::toolchain mismatch: Dockerfile $tag, CI $have"; exit 1; }
+      - name: workspace tests
+        run: cargo test --workspace --locked
+
+  # The witness image, and our log against it: a real litewitness countersigns
+  # states signed with the log's ML-DSA-44 key, and receipts check.
+  witness:
+    name: rc / log against litewitness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@633c1125191e55c620c8ae7d364073c0ead621c1 # 1.93.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: build the witness image
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: deploy/witness/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: rc-witness
+          cache-from: type=gha,scope=witness
+          cache-to: type=gha,mode=max,scope=witness
+      - name: run the log's test against it
+        run: |
+          set -euo pipefail
+          cargo test -p record-log --test litewitness --locked --no-run
+          key="$(cargo test -p record-log --test litewitness --locked -- --ignored --nocapture print_log_key 2>/dev/null | grep '^record.test/log+')"
+          docker run -d --name w -p 7380:5000 -e WITNESS_NAME=witness.test/w -e WITNESS_LOGS="record.test/log $key" rc-witness
+          for i in $(seq 1 30); do curl -sf -o /dev/null http://localhost:7380/ && break; sleep 1; done
+          vkey="$(docker logs w 2>&1 | grep -o 'witness.test/w+[A-Za-z0-9+/=]*' | head -1)"
+          [ -n "$vkey" ] || { echo "::error::the witness printed no verifier key"; docker logs w 2>&1 | tail -30; exit 1; }
+          WITNESS_URL=http://localhost:7380 WITNESS_VKEY="$vkey" \
+            cargo test -p record-log --test litewitness --locked -- --ignored --nocapture a_stock_witness \
+            || { docker logs w 2>&1 | tail -30; exit 1; }
+
+  image:
+    name: rc / image record-log
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: build (as the staging workflow will, loaded instead of pushed)
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+        with:
+          context: .
+          file: deploy/record-log/Dockerfile
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: rc-record-log
+          cache-from: type=gha,scope=record-log
+          cache-to: type=gha,mode=max,scope=record-log
+      - name: start offline and probe
+        run: |
+          set -uo pipefail
+          docker run -d --name rc --network none -e RECORD_ORIGIN=record.test/rc -e RECORD_DATA=/tmp/rc rc-record-log
+          pid="$(docker inspect -f '{{.State.Pid}}' rc)"
+          probe() { sudo nsenter -t "$pid" -n curl -sf -o /dev/null "http://127.0.0.1:5000$1"; }
+          up=0
+          for i in $(seq 1 60); do
+            probe /healthz && { echo "/healthz answered after ${i}s"; up=1; break; }
+            [ "$(docker inspect -f '{{.State.Running}}' rc)" = true ] || break
+            sleep 1
+          done
+          [ "$up" = 1 ] || { echo "::error::record-log image did not answer /healthz"; docker logs rc 2>&1 | tail -60; exit 1; }
+          probe /v1/keys || { echo "::error::/v1/keys did not answer 200"; docker logs rc 2>&1 | tail -60; exit 1; }
+          sleep 3
+          [ "$(docker inspect -f '{{.State.Running}}' rc)" = true ] || { echo "::error::record-log exited after starting"; docker logs rc 2>&1 | tail -60; exit 1; }
+          docker rm -f rc >/dev/null
