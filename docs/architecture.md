@@ -294,12 +294,38 @@ documents, the approval request, and the "manager" as a separate web service
 6. Dulybound app and the MCP server on the new pieces.
 7. End-to-end speed run on staging, against run 12 (123 s).
 
+## Chosen while building
+
+Where this file left something open, the simplest thing that fits it was
+chosen, 2026-12-18. The record's and the relay's are in
+[entries.md](entries.md) and [relay.md](relay.md); each other repo's README
+has its own, under this heading. The ones that touch this design:
+
+- **A service enrols itself** (open question 6): it asks the broker for its
+  grants, writes the link to its log, and works once a person has approved.
+  `DULYBOUND_IDENTITY` says which identity alone may approve.
+- **The MCP server lives in `dulybound-services`**, not in the app's repo: it
+  is built on the private SDK and the app is public.
+- **The app is asked before signing and told after** (open question 2).
+  `check` holds each agent's limits and asks the person; `signed` counts the
+  deal. The SDK's guard calls both. An agent that keeps its own key and does
+  not ask is stopped only by the paymaster's ceiling.
+- **A person allows Dulybound one thing**, managing their agents. The
+  paymaster is known to the app only by its card, and its settings are on its
+  own pages.
+- **A person sees the private part of a deal only from their own agent**,
+  which shares what it read.
+- **The forum and written reviews are gone**: the record has no place for
+  either.
+- **A proposal's terms arrive just after it**, as the store belongs to the
+  deal. A reader waits up to ten seconds for them.
+
 ## Starting a fresh session
 
 - Read this file, then `docs/design.md` and `docs/entries.md`.
 - Beans: epic "Services on one SDK" in this repo has the steps.
-- Staging is up: `record-staging`, `witness-staging`, `gate-staging` under
-  `dulybound.org`. Apps are declared in `~/src/sandmill-infra/apps/hobby/`.
+- What was built, and what waits on whom: `docs/overnight-report.md`.
+  Staging's addresses: `docs/staging.md`. Apps are declared in `~/src/sandmill-infra/apps/hobby/`.
 - Run cargo through `ssh localtest`. Built binaries stall if started from the
   normal shell, so tests that spawn `record-dev` go through it too.
 - For the rules a paymaster and adjudicator keep, read browserid-pay's

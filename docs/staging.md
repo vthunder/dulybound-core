@@ -13,6 +13,10 @@ What a client of the staging record needs. All of it is public.
 | Adjudicator | https://adjudicator-staging.dulybound.org |
 | Broker | https://id-staging.dsp.fyi |
 | App | https://staging.dulybound.org |
+| MCP server | https://mcp-staging.dulybound.org |
+
+The services' identities: `test-paymaster@users.staging.dulybound.org` and
+`test-adjudicator@users.staging.dulybound.org`.
 
 The log's verifier key, for `DULYBOUND_LOG_KEY`:
 
