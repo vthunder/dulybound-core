@@ -180,16 +180,13 @@ async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, 
     }
 }
 
+/// Whether the log has lines that no published state covers.
 fn unpublished(log: &Arc<Mutex<Log>>) -> bool {
     let log = log.lock().expect("the log's lock");
-    match (log.last_signed(), log.published(), log.size()) {
-        (Ok(signed), Ok(published), Ok(size)) => signed.map(|s| s.size) != published.map(|s| s.size) || signed_size_differs(size, &log),
+    match (log.published(), log.size()) {
+        (Ok(published), Ok(size)) => published.map_or(0, |s| s.size) != size,
         _ => true,
     }
-}
-
-fn signed_size_differs(size: u64, log: &Log) -> bool {
-    log.last_signed().ok().flatten().is_none_or(|s| s.size != size)
 }
 
 /// Gives the batch its places. An entry's time is the log's clock, never
