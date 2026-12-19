@@ -17,7 +17,9 @@ What a client of the staging record needs. All of it is public.
 
 The services' identities: `services+paymaster@users.staging.dulybound.org` and
 `services+adjudicator@users.staging.dulybound.org`, both under the account
-`services`.
+`services`. They are approved at the staging broker, while the app
+signs people in through `browserid.me`: the app's
+`DULYBOUND_SERVICE_BROKERS` names the staging broker for that.
 
 The log's verifier key, for `DULYBOUND_LOG_KEY`:
 

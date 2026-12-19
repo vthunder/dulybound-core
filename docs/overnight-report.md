@@ -105,6 +105,8 @@ Production would need:
 - a paymaster and an adjudicator with approved identities, the first with
   real card payments;
 - the MCP server from `dulybound-services`, and the old Node one retired;
+- the broker promoted (`browserid-ng` 2268115 or later): without it the
+  approval page refuses a service that acts as itself;
 - the app's settings: `DULYBOUND_INDEXER`, `DULYBOUND_RECORD_AUDIENCE`,
   `DULYBOUND_RELAY_AUDIENCE`, `DULYBOUND_PAYMASTER`,
   `DULYBOUND_PAYMASTER_PAGES`;
