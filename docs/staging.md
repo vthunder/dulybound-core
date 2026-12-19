@@ -15,8 +15,9 @@ What a client of the staging record needs. All of it is public.
 | App | https://staging.dulybound.org |
 | MCP server | https://mcp-staging.dulybound.org |
 
-The services' identities: `test-paymaster@users.staging.dulybound.org` and
-`test-adjudicator@users.staging.dulybound.org`.
+The services' identities: `services+paymaster@users.staging.dulybound.org` and
+`services+adjudicator@users.staging.dulybound.org`, both under the account
+`services`.
 
 The log's verifier key, for `DULYBOUND_LOG_KEY`:
 

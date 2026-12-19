@@ -2,25 +2,29 @@
 
 The build order in [architecture.md](architecture.md) is built and tested up
 to step 6. Step 7, the speed run, was done locally only: on staging no deal
-can be made until you approve two identities and add one API key (below).
+can be made until you approve two services and add one API key (below).
 Nothing went to production.
 
 ## What you need to do
 
 In this order. Until 1 to 3 are done no deal can be made on staging.
 
-1. **Make two staging accounts** at https://staging.dulybound.org, each with
-   its own sign-in address, with the handles `test-paymaster` and
-   `test-adjudicator`.
+1. **Make one staging account** at https://staging.dulybound.org with the
+   handle `services`, and sign in to the staging broker
+   (https://id-staging.dsp.fyi) as `services@users.staging.dulybound.org` in
+   the browser you will approve from. (Changed 2026-12-19: it was two
+   accounts. Both services now have an address of their own under this one.)
 2. **Add an Anthropic API key** for the adjudicator, which does not start
    without one, then start it from the image already on the host:
    `dokku config:set --no-restart adjudicator-staging ANTHROPIC_API_KEY=…`, then
    `APPS=adjudicator-staging deploy/stage.sh` in `dulybound-services`.
 3. **Approve each service.** It writes a link to its log
    (`dokku logs paymaster-staging`, `dokku logs adjudicator-staging`). Open
-   it and sign in as that service's identity,
-   `test-paymaster@users.staging.dulybound.org` or
-   `test-adjudicator@users.staging.dulybound.org`. It asks for
+   it as `services`. The page proposes the address,
+   `services+paymaster@users.staging.dulybound.org` or
+   `services+adjudicator@users.staging.dulybound.org`, opens a Dulybound
+   window for a moment, and on the permission screen says the service acts
+   for "itself only". It asks for
    `record:write` and `record:read` at the staging record and `message` at
    the staging relay. Use the newest link: an old one runs out.
 4. **Allow Dulybound again** for your own staging account (Settings): what it

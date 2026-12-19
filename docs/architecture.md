@@ -303,7 +303,11 @@ has its own, under this heading. The ones that touch this design:
 
 - **A service enrols itself** (open question 6): it asks the broker for its
   grants, writes the link to its log, and works once a person has approved.
-  `DULYBOUND_IDENTITY` says which identity alone may approve.
+  `DULYBOUND_IDENTITY` says which identity alone may approve. One account
+  can run several services: `ada+paymaster@…` is an address of its own that
+  `ada@…` approves, and it acts as itself, so nothing it writes is charged to
+  or counted for `ada`. The app certifies such an address only for the
+  broker's window, and never gives its name to an agent.
 - **The MCP server lives in `dulybound-services`**, not in the app's repo: it
   is built on the private SDK and the app is public.
 - **The app is asked before signing and told after** (open question 2).
