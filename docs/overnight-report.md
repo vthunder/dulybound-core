@@ -122,6 +122,9 @@ Production would need:
 
 - the record with its gate and witness, the relay and the index, with their
   own keys, backups and addresses;
+- the web server in front of the record and the relay taking large request
+  headers (`large_client_header_buffers 8 64k;`): credentials travel in the
+  `Authorization` header and are over nginx's 8 KB default;
 - `dulybound.org` hosted at browserid.me, with `manager`, `paymaster` and
   `adjudicator` registered there as services, the paymaster with real card
   payments;

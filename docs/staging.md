@@ -22,6 +22,11 @@ The services' identities are `paymaster@staging.dulybound.org`,
 there by the key its log prints, under Domains, `staging.dulybound.org`,
 Users. People's handles are `@users.staging.dulybound.org`, issued by the app.
 
+The record and the relay take credentials in the `Authorization` header,
+which runs to tens of kilobytes. nginx in front of each allows it
+(`nginx.conf.d/headers.conf`: `large_client_header_buffers 8 64k;`); with the
+8 KB default every read is refused with a bare 400.
+
 The log's verifier key, for `DULYBOUND_LOG_KEY`:
 
 ```
