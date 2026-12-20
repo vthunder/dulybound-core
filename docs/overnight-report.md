@@ -9,17 +9,13 @@ Nothing went to production.
 
 In this order. Until 1 to 3 are done no deal can be made on staging.
 
-1. **Make one staging account** at https://staging.dulybound.org with the
-   handle `services`, and sign in to the staging broker
-   (https://id-staging.dsp.fyi) as `services@users.staging.dulybound.org` in
-   the browser you will approve from. (Changed 2026-12-19: it was two
-   accounts. Both services now have an address of their own under this one.)
-   Sign in for it with `vthunder@gmail.com`: staging's one account, `dan`,
-   already uses `danmills@sandmill.org`, and no other `sandmill.org` address
-   has a password at its identity provider. A `sandmill.org` address is never
-   used at the staging broker, which that provider does not serve; the
-   `services@users.staging.dulybound.org` address is issued by staging
-   Dulybound itself, to a browser signed in there as `services`.
+1. **Make the staging account the services run under.**
+   1. At https://browserid.me/account open Domains, then `sandmill.org`, and
+      add `hello` with a password.
+   2. At https://staging.dulybound.org sign out, sign in as
+      `hello@sandmill.org`, and choose the handle `services`.
+   3. In the same browser, sign in at https://id-staging.dsp.fyi/account as
+      `services@users.staging.dulybound.org`.
 2. **Add an Anthropic API key** for the adjudicator, which does not start
    without one, then start it from the image already on the host:
    `dokku config:set --no-restart adjudicator-staging ANTHROPIC_API_KEY=…`, then
@@ -102,7 +98,7 @@ a dispute.
 
 ## Open in production now
 
-Found 2026-12-20, fixed on staging, not in production:
+Found 2026-12-20, fixed on staging, not in production.
 
 - **app.dulybound.org hands a signed-in person's handle certs to any page
   that asks.** A page that opens `/device-authorize` with keys of its own
@@ -111,10 +107,6 @@ Found 2026-12-20, fixed on staging, not in production:
   answered). It reaches production only with a promote, which the section
   below says not to run yet, or with a fix made on top of what production
   runs. Your call.
-- **browserid.me/account loops back to its sign-in form** for an address of
-  another issuer, such as `danmills@sandmill.org`. Fixed in `browserid-ng`
-  05072e6; production gets it when the broker is promoted. Until then, sign
-  in there with `vthunder@gmail.com`, which is on the same account.
 
 ## Before production
 
@@ -127,10 +119,6 @@ Production would need:
 - a paymaster and an adjudicator with approved identities, the first with
   real card payments;
 - the MCP server from `dulybound-services`, and the old Node one retired;
-- the broker promoted (`browserid-ng` 05072e6 or later): without 2268115
-  the approval page refuses a service that acts as itself, and without
-  05072e6 the broker's account page sends a person who signs in with a
-  `sandmill.org` address back to its sign-in form;
 - the app's settings: `DULYBOUND_INDEXER`, `DULYBOUND_RECORD_AUDIENCE`,
   `DULYBOUND_RELAY_AUDIENCE`, `DULYBOUND_PAYMASTER`,
   `DULYBOUND_PAYMASTER_PAGES`;
