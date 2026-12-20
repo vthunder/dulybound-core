@@ -308,6 +308,17 @@ has its own, under this heading. The ones that touch this design:
   `ada@…` approves, and it acts as itself, so nothing it writes is charged to
   or counted for `ada`. The app certifies such an address only for the
   broker's window, and never gives its name to an agent.
+- **The site's own services are nobody's** (Dan, 2026-12-20): the paymaster,
+  the adjudicator and the manager are `paymaster@`, `adjudicator@` and
+  `manager@` the site's domain. The domain is hosted at browserid.me's
+  provider. Each service makes its keys and prints a public key; an admin of
+  the domain registers it there once (Domains, Users, "Add a service"). From
+  then on the service fetches and renews its own certificates and signs its
+  own grants for the record and the relay. No account stands behind it, no
+  one approves it at a broker, and nothing has to be renewed by hand.
+  Disabling the entry stops it. `DULYBOUND_PROVIDER` names the provider; a
+  service without it still enrols as above. The app's own key now issues for
+  people's handles only (`users.<site>`).
 - **The MCP server lives in `dulybound-services`**, not in the app's repo: it
   is built on the private SDK and the app is public.
 - **The app is asked before signing and told after** (open question 2).

@@ -2,41 +2,46 @@
 
 The build order in [architecture.md](architecture.md) is built and tested up
 to step 6. Step 7, the speed run, was done locally only: on staging no deal
-can be made until you approve two services and add one API key (below).
+can be made until three services are registered and one API key added (below).
 Nothing went to production.
 
 ## What you need to do
 
-In this order. Until 1 to 3 are done no deal can be made on staging.
+In this order. Until 1 to 4 are done no deal can be made on staging, and
+the staging app's agents cannot act: its manager waits for step 3.
 
-1. **Make the staging account the services run under.**
-   1. At https://browserid.me/account open Domains, then `sandmill.org`, and
-      add `hello` with a password.
-   2. At https://staging.dulybound.org sign out, sign in as
-      `hello@sandmill.org`, and choose the handle `services`.
-   3. In the same browser, sign in at https://id-staging.dsp.fyi/account as
-      `services@users.staging.dulybound.org`.
-2. **Add an Anthropic API key** for the adjudicator, which does not start
-   without one, then start it from the image already on the host:
+1. **Promote the broker** (say so and I run it): the service accounts and
+   the staging-broker switch are in what is staged, not in production.
+2. **Host `staging.dulybound.org` at browserid.me.** At
+   https://browserid.me/domains add the domain, and put the record it shows
+   at `_browserid.staging.dulybound.org` in place of the one there. Wait
+   until the page says Active.
+3. **Register the three services.** Under Domains, `staging.dulybound.org`,
+   Users, "Add a service", once each. The key is in each one's log; this
+   copies it:
+
+   | Name | Copy its key with |
+   |---|---|
+   | `manager` | `ssh root@sandmill.org dokku logs dulybound-staging -n 2000 \| grep -A1 "with this key" \| tail -1 \| awk '{print $NF}' \| pbcopy` |
+   | `paymaster` | the same, with `paymaster-staging` |
+   | `adjudicator` | the same, with `adjudicator-staging`, after step 4 |
+
+   Within half a minute each log says it is running, or at work.
+4. **Add an Anthropic API key** for the adjudicator, which does not start
+   without one, then start it from the image CI built:
    `dokku config:set --no-restart adjudicator-staging ANTHROPIC_API_KEY=…`, then
    `APPS=adjudicator-staging deploy/stage.sh` in `dulybound-services`.
-3. **Approve each service.** It writes a link to its log
-   (`dokku logs paymaster-staging`, `dokku logs adjudicator-staging`). Open
-   it as `services`. The page proposes the address,
-   `services+paymaster@users.staging.dulybound.org` or
-   `services+adjudicator@users.staging.dulybound.org`, opens a Dulybound
-   window for a moment, and on the permission screen says the service acts
-   for "itself only". It asks for
-   `record:write` and `record:read` at the staging record and `message` at
-   the staging relay. Use the newest link: an old one runs out.
-4. **Allow Dulybound again** for your own staging account (Settings): what it
+5. **Allow Dulybound again** for your own staging account (Settings): what it
    holds is for the old record.
-5. **Run the speed test**: `node e2e/agents/run.mjs` in `dulybound-app`.
-6. **Card payments**, when you want them: a card processor's test account and
+6. **Run the speed test**: `node e2e/agents/run.mjs` in `dulybound-app`.
+7. **Card payments**, when you want them: a card processor's test account and
    key. Not started.
-7. **Decide on `sandmill-infra`**: four local commits are not pushed, three of
+8. **Decide on `sandmill-infra`**: four local commits are not pushed, three of
    mine and one that was there before. The encrypted settings files there do
    not have the new staging settings; those are set on the host only.
+
+Optional, after step 2: under Settings for a domain, "Staging broker" lets
+its addresses sign in at `id-staging.dsp.fyi`.
 
 ## What is built, and how it was tested
 
@@ -81,7 +86,8 @@ Addresses are in [staging.md](staging.md).
 |---|---|
 | Record, gate, witness, relay, index | up. The index has read the record; there are no deals yet |
 | Paymaster | up, waiting for step 3 |
-| Adjudicator | **down**, waiting for step 2 |
+| Manager (in the app) | waiting for step 3 |
+| Adjudicator | **down**, waiting for step 4 |
 | App | up, on the staging record, relay and index |
 | MCP server | up. Signing in, the sessions and the list of your agents were tried against the app and work |
 
@@ -90,7 +96,7 @@ a dispute.
 
 ## What is blocked
 
-- **A deal on staging, and step 7 there**: on steps 1 to 4 above.
+- **A deal on staging, and the speed run there**: on steps 1 to 5 above.
 - **Card payments**: on a processor's test account.
 - Deploys from the private repos are not automatic. `deploy/stage.sh` in each
   puts the image CI built on the host. I gave those repos' CI read-only
@@ -116,12 +122,13 @@ Production would need:
 
 - the record with its gate and witness, the relay and the index, with their
   own keys, backups and addresses;
-- a paymaster and an adjudicator with approved identities, the first with
-  real card payments;
+- `dulybound.org` hosted at browserid.me, with `manager`, `paymaster` and
+  `adjudicator` registered there as services, the paymaster with real card
+  payments;
 - the MCP server from `dulybound-services`, and the old Node one retired;
 - the app's settings: `DULYBOUND_INDEXER`, `DULYBOUND_RECORD_AUDIENCE`,
   `DULYBOUND_RELAY_AUDIENCE`, `DULYBOUND_PAYMASTER`,
-  `DULYBOUND_PAYMASTER_PAGES`;
+  `DULYBOUND_PAYMASTER_PAGES`, `DULYBOUND_PROVIDER`;
 - everyone to allow Dulybound again, for the new record.
 
 ## Chosen while building
@@ -136,6 +143,11 @@ The full lists, each under that heading:
 
 Those most worth your eye:
 
+- **The site's own services are nobody's** (2026-12-20): `paymaster@`,
+  `adjudicator@` and `manager@` the site's domain, hosted at browserid.me and
+  registered there by a key each prints. No services account, no approval
+  links, nothing to renew. On staging this is built and set, and has not run
+  yet: it waits for steps 1 to 3.
 - **The forum and written reviews are gone** from the app. The record has no
   place for either.
 - **The app no longer keeps a person's ceiling.** It is the paymaster's. An

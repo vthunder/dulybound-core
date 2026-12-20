@@ -15,11 +15,12 @@ What a client of the staging record needs. All of it is public.
 | App | https://staging.dulybound.org |
 | MCP server | https://mcp-staging.dulybound.org |
 
-The services' identities: `services+paymaster@users.staging.dulybound.org` and
-`services+adjudicator@users.staging.dulybound.org`, both under the account
-`services`. They are approved at the staging broker, while the app
-signs people in through `browserid.me`: the app's
-`DULYBOUND_SERVICE_BROKERS` names the staging broker for that.
+The services' identities are `paymaster@staging.dulybound.org`,
+`adjudicator@staging.dulybound.org` and `manager@staging.dulybound.org`.
+`staging.dulybound.org` is hosted at browserid.me's provider
+(`DULYBOUND_PROVIDER=https://idp.browserid.me`); each service is registered
+there by the key its log prints, under Domains, `staging.dulybound.org`,
+Users. People's handles are `@users.staging.dulybound.org`, issued by the app.
 
 The log's verifier key, for `DULYBOUND_LOG_KEY`:
 
