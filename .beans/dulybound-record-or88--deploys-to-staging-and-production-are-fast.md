@@ -28,3 +28,9 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 
 - Services: tests and images side by side; dependencies optimised in tests (payments 40 s to 3, disputes 48 to 3, mcp 146 to 51); one image per service, and only what changed is deployed (an MCP-only change leaves the other two programs byte-identical, checked).
 - Core: an app whose image did not change is not deployed again.
+
+## Results, 2026-12-22
+
+- Core, a push that changes no app: 4 apps at 25 s each, about 3 min in all (was over 10).
+- Services: checks and images 3:10 (was 8 min), and the host pulls the private image itself with the login it has: 2:12 for one app, no upload.
+- Left: Dan authorizes keys/dokku/dulybound-services-ci.pub on the hobby host (root takes only the ML-DSA laptop-admin key); then set the repo variable DOKKU_HOST=100.86.117.108, which switches CI's deploys on. Then the host's own 2 min per deploy (one core): measure its load as root.
