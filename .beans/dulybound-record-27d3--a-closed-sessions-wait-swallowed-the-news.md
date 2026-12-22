@@ -1,7 +1,7 @@
 ---
 # dulybound-record-27d3
 title: A closed session's wait swallowed the news
-status: in-progress
+status: completed
 type: bug
 priority: high
 created_at: 2026-12-22T21:10:56Z
@@ -14,6 +14,10 @@ Dan's run, 2026-12-22 21:00 UTC: Bandwise's session was closed and started again
 - [x] A wait whose app has stopped looking stops listening, until it looks again
 - [x] Test: a_wait_left_behind_keeps_nothing_to_itself
 - [x] On staging (672a427)
-- [ ] In production (Dan's go-ahead)
+- [x] In production (672a427, 2026-12-22)
 
 When the old wait hears first, the new session may be told the same news once more: harmless, and `next_step` clears it.
+
+## Summary of Changes
+
+In dulybound-services: news ends every open wait of an agent, and a wait nobody follows stops listening until its app looks again.
