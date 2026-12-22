@@ -29,6 +29,12 @@ After a `delivery`, the payer may write `changes` (before the review
 deadline, and at most `max_revisions` times). The deal is then awaiting
 delivery again, with a fresh delivery deadline counted from that entry.
 
+### Taken back
+
+Until the offer is accepted or expires, its proposer may write `withdrawal`.
+The deal is then over and the log refuses an `acceptance`. If the acceptance
+is placed first, the log refuses the withdrawal and the deal stands.
+
 ### Not approved
 
 The paymaster may write `declined`, with the reason, in place of `approved`.
@@ -157,6 +163,7 @@ Party entries:
 |---|---|---|
 | `proposal` | proposer | public half: `parties{proposer, acceptor}`, `roles{payer, payee}`, `adjudicator`, `paymaster`. Private half: `mode` (`commitment` or `public`), `commitment` or `terms`, `witnesses[]`, `fees{paymaster, adjudicator}`, `contribution`, `payment`, `schedule{deliver_secs, review_secs, max_revisions}`, `expires_at` |
 | `acceptance` | acceptor | empty |
+| `withdrawal` | proposer | empty |
 | `delivery` | payee | `commitment` (hash of the content), `obligation?` |
 | `acknowledgement` | payer | empty |
 | `changes` | payer | `note` (hash of the note) |
@@ -210,7 +217,8 @@ All times are the log's. With A the time of `approved`:
 - **Under review** from the `delivery`. Deadline: its time + `review_secs`.
 - **Accepted** by an `acknowledgement`, or by the paymaster's `silence`.
 - **Disputed** from a `dispute`. Deadlines stop.
-- **Ended** by `ended` or `declined`, by a proposal that expired unaccepted,
+- **Ended** by `ended` or `declined`, by a proposal that expired unaccepted
+  or was taken back (`withdrawal`),
   or by an acceptance not approved within the hour.
 
 An entry at exactly its deadline is in time.
@@ -322,7 +330,7 @@ presentation for the log's address; under a grant, it needs the scope
   named in a deal later (a new adjudicator) reads its earlier entries from
   the deal itself.
 - **States as the record names them**: `proposed`, `expired` (not accepted in
-  time), `accepted`, `lapsed` (not approved within the hour), `declined`,
+  time), `withdrawn` (taken back before that), `accepted`, `lapsed` (not approved within the hour), `declined`,
   `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has
   passed; `silence` is due), `held`, `acknowledged`, `accepted_by_silence`,
   `disputed`, `ruled`, `paid`.

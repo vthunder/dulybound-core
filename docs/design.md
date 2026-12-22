@@ -191,8 +191,8 @@ by the line's time.
 
 ### Entries
 
-Typed, and only what a deal needs: `proposal`, `acceptance`, `approved`,
-`declined`, `delivery`, `acknowledgement`, `changes`, `silence`, `dispute`,
+Typed, and only what a deal needs: `proposal`, `acceptance`, `withdrawal`,
+`approved`, `declined`, `delivery`, `acknowledgement`, `changes`, `silence`, `dispute`,
 `opened`, `response`, `ruling`, `paid`, `ended` and a few more, all listed in
 [entries.md](entries.md). No paths, no general objects, no policies.
 

@@ -35,6 +35,7 @@ pub const MIN_CONTRIBUTION_PERCENTAGE: f64 = 0.01;
 pub enum Kind {
     Proposal,
     Acceptance,
+    Withdrawal,
     Delivery,
     Acknowledgement,
     Changes,
@@ -176,6 +177,8 @@ pub enum Phase {
     Accepted {
         at_ms: u64,
     },
+    /// The proposer took the offer back before it was accepted.
+    Withdrawn,
     /// The paymaster would not approve it.
     Declined,
     /// Awaiting a delivery, since `since_ms` (the approval, or the latest
@@ -236,6 +239,8 @@ pub struct Deal {
 pub enum Status {
     Proposed { expires_ms: u64 },
     Expired,
+    /// Taken back by its proposer before it was accepted: the deal is over.
+    Withdrawn,
     Accepted { approve_by_ms: u64 },
     /// Accepted, but not approved within the hour: the deal is over.
     Lapsed,
@@ -416,7 +421,7 @@ impl Deal {
     }
 
     fn fits(&self, full: &Full, now_ms: u64) -> Result<(), Refusal> {
-        use Kind::{Acceptance, Acknowledgement, Adjudicator, Approved, Changes, Declined, Delivery, Dispute, Ended, Failed, Handoff, Opened, Paid, Proposal, Receipt, Refunded, ReplaceAdjudicator, Response, Ruling, Settled, Silence, Unpaid};
+        use Kind::{Acceptance, Acknowledgement, Adjudicator, Approved, Changes, Declined, Delivery, Dispute, Ended, Failed, Handoff, Opened, Paid, Proposal, Receipt, Refunded, ReplaceAdjudicator, Response, Ruling, Settled, Silence, Unpaid, Withdrawal};
         let e = &full.entry;
         let by = |who: &str, what: &str| if e.by == who { Ok(()) } else { refuse("wrong_writer", format!("{what} is written by {who}")) };
         let party = |what: &str| if self.is_party(&e.by) { Ok(()) } else { refuse("wrong_writer", format!("{what} is written by a party to the deal")) };
@@ -425,7 +430,7 @@ impl Deal {
             _ => Ok(()),
         };
         let phase = |ok: bool, what: &str| if ok { Ok(()) } else { refuse("wrong_state", format!("{what} does not fit the deal as it stands")) };
-        let settled_up = self.paid.is_some() || matches!(self.phase, Phase::Ended | Phase::Declined);
+        let settled_up = self.paid.is_some() || matches!(self.phase, Phase::Ended | Phase::Declined | Phase::Withdrawn);
 
         match e.kind {
             Proposal => refuse("wrong_state", "the deal already has its proposal"),
@@ -436,6 +441,12 @@ impl Deal {
                     return refuse("expired", "the proposal had expired");
                 }
                 Ok(())
+            }
+            // Whichever of an acceptance and a withdrawal is placed first stands.
+            Withdrawal => {
+                by(&self.terms.proposer, "a withdrawal")?;
+                phase(self.phase == Phase::Proposed, "a withdrawal")?;
+                in_time("the withdrawal")
             }
             Approved => {
                 by(&self.terms.paymaster, "the approval")?;
@@ -625,6 +636,7 @@ impl Deal {
                 self.phase = Phase::Accepted { at_ms: now_ms };
                 self.acceptance = Some(full.hash.clone());
             }
+            Kind::Withdrawal => self.phase = Phase::Withdrawn,
             Kind::Declined => self.phase = Phase::Declined,
             Kind::Silence => self.phase = Phase::AcceptedBySilence,
             Kind::Approved => self.phase = Phase::Awaiting { since_ms: now_ms },
@@ -734,6 +746,7 @@ impl Deal {
             Phase::Proposed => Status::Proposed { expires_ms: self.terms.expires_at.saturating_mul(1000) },
             Phase::Accepted { .. } if past(self.deadline_ms()) => Status::Lapsed,
             Phase::Accepted { at_ms } => Status::Accepted { approve_by_ms: at_ms + APPROVAL_WINDOW_MS },
+            Phase::Withdrawn => Status::Withdrawn,
             Phase::Declined => Status::Declined,
             Phase::Awaiting { .. } | Phase::Review { .. } => {
                 let deadline = self.deadline_ms().unwrap_or(u64::MAX);
@@ -911,6 +924,22 @@ mod tests {
         assert_eq!(with("/private/price/amount", json!("ten")), "bad_price");
         assert_eq!(Deal::open(&entry(Kind::Proposal, SELLER, terms()), T).unwrap_err().rule, "wrong_writer");
         assert_eq!(Deal::open(&proposal(), T + 3601_000).unwrap_err().rule, "expired");
+    }
+
+    #[test]
+    fn an_offer_is_taken_back_only_before_it_is_accepted() {
+        let mut d = Deal::open(&proposal(), T).unwrap();
+        let mut taken = d.clone();
+        assert_eq!(rule(d.admit(&e(Kind::Withdrawal, SELLER), T + 1)), "wrong_writer");
+        assert_eq!(rule(d.admit(&e(Kind::Withdrawal, BUYER), T + 3600_001)), "too_late");
+        d.apply(&e(Kind::Withdrawal, BUYER), T + 1).unwrap();
+        assert_eq!((d.status(T + 2), d.status(T + 3600_001)), (Status::Withdrawn, Status::Withdrawn));
+        assert_eq!(rule(d.admit(&e(Kind::Acceptance, SELLER), T + 2)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Withdrawal, BUYER), T + 2)), "wrong_state");
+        assert_eq!(rule(d.admit(&e(Kind::Handoff, BUYER), T + 2)), "wrong_state");
+        // The acceptance came first: the deal stands.
+        taken.apply(&e(Kind::Acceptance, SELLER), T + 1).unwrap();
+        assert_eq!(rule(taken.admit(&e(Kind::Withdrawal, BUYER), T + 2)), "wrong_state");
     }
 
     #[test]

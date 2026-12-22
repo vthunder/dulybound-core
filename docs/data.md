@@ -56,6 +56,7 @@ Dulybound's record sees every entry, because it applies the rules.
 | Schedule (delivery, review, revisions) | `proposal` | parties | parties | |
 | Proposal expiry | `proposal` | parties | parties | |
 | That it was accepted | `acceptance` | parties | parties | Public once approved. |
+| That the offer was withdrawn | `withdrawal` | parties | parties | |
 | That it was approved; hold placed | `approved` | parties | **public**: approved, and when. Hold: parties | |
 | That it was declined, and why | `declined` | parties | parties | A decline says something about the payer's money. |
 | Delivery's hash, which obligation | `delivery` | parties | parties | |
@@ -108,7 +109,7 @@ Decided (Dan, 2026-12-18): at `approved`. Both parties have signed by then
 and a paymaster has agreed to it. Publishing at `proposal` would be
 acceptable too, but it would let one party put another's name in the public
 log unasked. A deal that is proposed and then
-expires, goes unaccepted or is declined never shows.
+expires, goes unaccepted, is withdrawn or is declined never shows.
 
 ## Content
 
