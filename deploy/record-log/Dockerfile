@@ -33,6 +33,8 @@ RUN apt-get update \
     && mkdir -p /data
 COPY --from=build /record-log /usr/local/bin/record-log
 WORKDIR /app
+# Dokku reads its health check from here.
+COPY deploy/app.json app.json
 # /data is the dokku storage mount: the database, the log's key and the
 # public files. RECORD_ORIGIN has no default: a log must be told its name.
 ENV RECORD_BIND=0.0.0.0:5000 \

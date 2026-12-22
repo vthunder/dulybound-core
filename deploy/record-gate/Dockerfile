@@ -33,6 +33,8 @@ RUN apt-get update \
     && mkdir -p /data
 COPY --from=build /record-gate /usr/local/bin/record-gate
 WORKDIR /app
+# Dokku reads its health check from here.
+COPY deploy/app.json app.json
 # /data is the dokku storage mount: the gate's key, its copy of the log and
 # its stamps.
 ENV GATE_BIND=0.0.0.0:5000 \

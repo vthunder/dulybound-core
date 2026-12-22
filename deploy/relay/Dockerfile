@@ -33,6 +33,8 @@ RUN apt-get update \
     && mkdir -p /data
 COPY --from=build /dulybound-relay /usr/local/bin/dulybound-relay
 WORKDIR /app
+# Dokku reads its health check from here.
+COPY deploy/app.json app.json
 # /data is the dokku storage mount: the database. RELAY_AUDIENCE has no
 # default: a relay must be told its address.
 ENV RELAY_BIND=0.0.0.0:5000 \
