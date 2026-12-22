@@ -16,6 +16,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  # As in stage.yml, or its builds would not find what these cached.
+  SOURCE_DATE_EPOCH: 0
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
 
