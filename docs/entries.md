@@ -334,3 +334,9 @@ presentation for the log's address; under a grant, it needs the scope
   `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has
   passed; `silence` is due), `held`, `acknowledged`, `accepted_by_silence`,
   `disputed`, `ruled`, `paid`.
+- **An issuer is not looked up for every request.** The record and the relay
+  keep what they found about an issuer (its keys, or that a domain has none)
+  for 5 minutes, as they keep revocation lists, and never past its proof's
+  validity. New keys work at once: what fails against something kept is
+  checked again against fresh lookups. Keys an issuer withdrew work for up
+  to 5 minutes more.

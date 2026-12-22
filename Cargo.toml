@@ -25,10 +25,10 @@ relay-core = { path = "crates/relay-core" }
 relay-client = { path = "crates/relay-client" }
 dulybound-relay = { path = "crates/relay" }
 # BrowserID: who signed an entry, and who is asking to read a deal.
-browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
-browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
-browserid-verifier = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
-browserid-dnssec = { git = "https://github.com/vthunder/browserid-ng", rev = "51ad3be986d49b00f01f65860c93cd554b41e315" }
+browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "39f2c5b085e3ca2d9b72c93332e4c72caa0118f7" }
+browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "39f2c5b085e3ca2d9b72c93332e4c72caa0118f7" }
+browserid-verifier = { git = "https://github.com/vthunder/browserid-ng", rev = "39f2c5b085e3ca2d9b72c93332e4c72caa0118f7" }
+browserid-dnssec = { git = "https://github.com/vthunder/browserid-ng", rev = "39f2c5b085e3ca2d9b72c93332e4c72caa0118f7" }
 chrono = "0.4"
 
 anyhow = "1"

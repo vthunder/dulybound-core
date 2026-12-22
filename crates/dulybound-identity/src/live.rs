@@ -5,7 +5,7 @@
 use anyhow::{anyhow, ensure};
 use browserid_core::device::AccessCert;
 use browserid_core::PublicKey;
-use browserid_rp::Verifier;
+use browserid_rp::{Verifier, KEEP_ISSUERS_MAX};
 
 use crate::Signer;
 
@@ -32,7 +32,8 @@ impl Verify {
     ///
     /// If the settings pin issuers outside development, or a key is malformed.
     pub fn new(s: &Settings) -> anyhow::Result<Self> {
-        let mut v = Verifier::new(s.audience.clone());
+        // A service is asked by the same few issuers' people all day.
+        let mut v = Verifier::new(s.audience.clone()).keep_issuers(KEEP_ISSUERS_MAX);
         for d in &s.accepted_fallbacks {
             v = v.accept_fallback(d.clone());
         }
