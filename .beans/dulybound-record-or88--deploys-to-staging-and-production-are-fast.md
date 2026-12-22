@@ -44,5 +44,5 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 - sbo-daemon, mingo, da-staging and mingo-staging stopped at Dan's word: the host idles at 14% (was 42%); a rebuild of one app took 95 s (a deploy with its pull was 125 to 132 s).
 
 - dulybound-services promoted through its own pipeline: 5:46 for all three; `:production` tags set.
-- dulybound-index has the same pipeline (tests and image green). Its deploys wait for the Tailscale secrets (Dan) and then the DOKKU_HOST variable.
+- dulybound-index has the same pipeline (tests and image green). Secrets and DOKKU_HOST set: its first automatic staging deploy went through. Production has no :production tag until its first promote.
 - index, relay (browserid-pay) and 1b-signup stopped too; the seven stopped apps' data deleted; browserid-pay's workflows disabled.
