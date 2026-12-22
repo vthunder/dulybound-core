@@ -3,8 +3,10 @@
 title: await_change says what the buyer is waiting for and how long it usually takes
 status: draft
 type: feature
+priority: normal
 created_at: 2026-12-20T21:35:06Z
-updated_at: 2026-12-20T21:35:06Z
+updated_at: 2026-12-22T16:49:06Z
+parent: dulybound-record-7gqk
 ---
 
 **To consider later; discuss with Dan first (2026-12-20).**

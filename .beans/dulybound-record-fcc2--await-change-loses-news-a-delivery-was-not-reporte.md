@@ -1,0 +1,24 @@
+---
+# dulybound-record-fcc2
+title: 'await_change loses news: a delivery was not reported for 9 minutes'
+status: in-progress
+type: bug
+priority: critical
+created_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T16:49:06Z
+parent: dulybound-record-7gqk
+---
+
+Production, 2026-12-22 (UTC), deal agr_21dVtL_0COcbaYpuIP9cPu-RSHLnU4_djQs1-Kj8igQ. bandwise accepted 16:29:45 and delivered 16:31:34. The buyer (dan+claude-code-21354c) had four waits open as tasks; none answered. It learned of the delivery from `next_step` at 16:40:42.
+
+Causes, in dulybound-services src/mcp/tools.rs `wait`:
+- At its time limit a wait looks once more with `hear(all)`, which marks what it finds as told, and then answers `changed: false` whatever it found. `wait_as_task` throws away an answer with `changed: false`. So news found by that last look is lost to every wait.
+- Waits of one agent block each other: `messages` holds the SDK's mailbox lock for a long read (25 s), and `hear` waits for that lock while holding `heard`. Four waits took 190 to 290 s instead of 120, which makes the last look the likely one to find the news.
+- The app keeps every wait it started. The buyer's agent began eight and never cancelled one; news ends only one of them.
+
+## Checklist
+- [ ] A test that fails today: news that lands on the last look is reported
+- [ ] The last look says `changed: true` when it found something
+- [ ] A look does not wait behind another wait's long read
+- [ ] Several waits of one agent: decide and build (share one wait, or end the older ones), checked with claude.ai and Claude Code
+- [ ] Tests; staging; promote when Dan says
