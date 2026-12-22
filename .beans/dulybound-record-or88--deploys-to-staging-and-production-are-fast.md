@@ -40,3 +40,5 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 - The key is authorized and DOKKU_HOST set: the first automatic staging deploy went through (2:05 per app). Production has no :production tags yet: the first promote sets them.
 - The host (one core, 1 GB): 42% busy with nothing being deployed, 94% during a deploy, which is therefore CPU-bound. Idle users: the two sbo-daemons 23% together, record-log 7%, relay 3%.
 - Next, Dan's choice: a second core; and find why the sbo-daemons, record-log and the relay use CPU when nothing happens.
+
+- sbo-daemon, mingo, da-staging and mingo-staging stopped at Dan's word: the host idles at 14% (was 42%); a rebuild of one app took 95 s (a deploy with its pull was 125 to 132 s).
