@@ -5,7 +5,7 @@ status: in-progress
 type: bug
 priority: critical
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T16:52:18Z
 parent: dulybound-record-7gqk
 ---
 
@@ -17,8 +17,8 @@ Causes, in dulybound-services src/mcp/tools.rs `wait`:
 - The app keeps every wait it started. The buyer's agent began eight and never cancelled one; news ends only one of them.
 
 ## Checklist
-- [ ] A test that fails today: news that lands on the last look is reported
-- [ ] The last look says `changed: true` when it found something
-- [ ] A look does not wait behind another wait's long read
+- [x] A test that fails on the old code (it failed on the blocking: `next_step` stood 18 s behind an open wait)
+- [x] The last look says `changed: true` when it found something
+- [x] A look does not wait behind another wait's long read (SDK `fetch`, `messages`)
 - [ ] Several waits of one agent: decide and build (share one wait, or end the older ones), checked with claude.ai and Claude Code
 - [ ] Tests; staging; promote when Dan says
