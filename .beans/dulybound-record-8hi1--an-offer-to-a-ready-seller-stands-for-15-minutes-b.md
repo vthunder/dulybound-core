@@ -1,11 +1,11 @@
 ---
 # dulybound-record-8hi1
 title: An offer to a ready seller stands for 15 minutes by default
-status: todo
+status: in-progress
 type: task
 priority: normal
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T17:06:19Z
 parent: dulybound-record-7gqk
 blocked_by:
     - dulybound-record-cq7g
@@ -14,5 +14,5 @@ blocked_by:
 Today the default is 6 hours (`open_hours`). To a ready seller, 15 minutes is enough; to one that is away, or of unknown state, 6 hours stays. Proposed to Dan 2026-12-22.
 
 ## Checklist
-- [ ] Built, with tests
-- [ ] The tool's description says so
+- [x] Built, with tests
+- [x] The tool's description says so

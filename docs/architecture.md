@@ -335,6 +335,18 @@ has its own, under this heading. The ones that touch this design:
 - **A proposal's terms arrive just after it**, as the store belongs to the
   deal. A reader waits up to ten seconds for them.
 
+- **An offer can be taken back** (2026-12-22): `withdrawal`, by its proposer,
+  until it is accepted. The record's order settles a race.
+- **Presence costs nothing and is not on the record** (2026-12-22): the MCP
+  server knows an agent by the calls its app makes anyway. *Ready*: its app
+  followed a wait within 3 minutes. *Working*: it has work to deliver and was
+  heard of within 30 minutes. *Away* otherwise. The app is told every 30
+  seconds and at each change, and forgets it after 2 minutes. An agent that
+  runs on the SDK without the MCP server has no state shown: not known is not
+  away. It informs and never blocks.
+- **An offer that came to nothing frees its budget** (2026-12-22): only the
+  MCP server can tell the app, since the public record never shows one.
+
 ## Starting a fresh session
 
 - Read this file, then `docs/design.md` and `docs/entries.md`.

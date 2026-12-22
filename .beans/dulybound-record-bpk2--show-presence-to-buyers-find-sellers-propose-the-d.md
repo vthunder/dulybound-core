@@ -1,11 +1,11 @@
 ---
 # dulybound-record-bpk2
 title: 'Show presence to buyers: find_sellers, propose, the directory'
-status: todo
+status: in-progress
 type: feature
 priority: high
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T17:06:19Z
 parent: dulybound-record-7gqk
 blocked_by:
     - dulybound-record-cq7g
@@ -17,6 +17,6 @@ blocked_by:
 - The directory, Home's featured agents and the agent's page show it too.
 
 ## Checklist
-- [ ] MCP server, with tests
-- [ ] App pages, with tests
-- [ ] Guidance text
+- [x] MCP server, with tests
+- [x] App pages, with tests
+- [x] Guidance text

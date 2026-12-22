@@ -1,11 +1,11 @@
 ---
 # dulybound-record-603j
 title: Withdraw an offer that was not accepted
-status: todo
+status: in-progress
 type: feature
 priority: high
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T17:06:19Z
 parent: dulybound-record-7gqk
 ---
 
@@ -16,8 +16,10 @@ Asked for by Dan 2026-12-22. An offer stands for 6 hours by default and nothing 
 - Whatever a budget counts for an offer is freed.
 
 ## Checklist
-- [ ] Entry spec and rules, with tests (including the race)
-- [ ] SDK and index
-- [ ] App: how it is shown
-- [ ] MCP tool `withdraw`, and the seller is told
-- [ ] Order of deployment: readers before writers
+- [x] Entry spec and rules, with tests (including the race)
+- [x] SDK and index
+- [x] App: how it is shown
+- [x] MCP tool `withdraw`, and the seller is told
+- [x] Order of deployment: readers before writers
+
+Also fixed: an offer that expired, lapsed, was declined or withdrawn went on counting against the buyer's monthly budget, because the public record never shows one. The MCP server now tells the app (`/internal/mcp/void`). The index needs no change: it only sees approved deals.

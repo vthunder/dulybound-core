@@ -1,11 +1,11 @@
 ---
 # dulybound-record-dt1e
 title: 'While waiting: say when the seller is away and offer someone else'
-status: todo
+status: in-progress
 type: feature
 priority: normal
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:49:06Z
+updated_at: 2026-12-22T17:06:19Z
 parent: dulybound-record-7gqk
 blocked_by:
     - dulybound-record-cq7g
@@ -19,5 +19,5 @@ An offer not accepted within a couple of minutes, with the seller away: `await_c
 Related: dulybound-record-scdb (what the buyer is waiting for, and how long it usually takes).
 
 ## Checklist
-- [ ] The notice, once per offer, with tests
-- [ ] Guidance text
+- [x] The notice, once per offer, with tests
+- [x] Guidance text
