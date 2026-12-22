@@ -1,0 +1,30 @@
+---
+# dulybound-record-or88
+title: Deploys to staging and production are fast
+status: in-progress
+type: feature
+priority: high
+created_at: 2026-12-22T20:36:20Z
+updated_at: 2026-12-22T20:36:20Z
+---
+
+Dan, 2026-12-22: a handful of small changes took almost an hour to get out. After the 7p9m promote.
+
+- [x] Time each stage of a deploy per repo: checks, image build, host pull, release, restart
+- [ ] dulybound-services deploys as the other repos do: CI pushes the image, the host pulls it, staging on push, production by a promote (its package is private: the host needs a way to read it)
+- [ ] Cut what is slow, longest first
+- [ ] Time a small change again, push to staging and staging to production
+
+Known: about half an hour of that hour was the services image (52 MB) going up from the Mac at about 59 KB/s, once stopped and restarted by mistake.
+
+## Measured, 2026-12-22
+
+- App: checks 1:40, then stage 2:35, of which the host 2:10 to 2:30; about 5 min in all. Promote 2:45, the host 2:30.
+- Core: checks up to 4 min; then four apps one after another, 2:20 to 5:30 each, whether changed or not.
+- Services: tests 4:45, THEN the image 3:10, then by hand from the Mac, three apps.
+- The host's own work for one deploy, with the image already pulled: git steps 25 s, start and health check 30 s, nginx written twice 20 s, after-deploy hooks 25 s.
+
+## Changed
+
+- Services: tests and images side by side; dependencies optimised in tests (payments 40 s to 3, disputes 48 to 3, mcp 146 to 51); one image per service, and only what changed is deployed (an MCP-only change leaves the other two programs byte-identical, checked).
+- Core: an app whose image did not change is not deployed again.

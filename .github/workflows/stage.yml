@@ -41,6 +41,7 @@ jobs:
           - { image: relay, app: relay-staging, probe: "https://relay-staging.dulybound.org/healthz" }
     env:
       IMAGE: ghcr.io/vthunder/dulybound-core/${{ matrix.image }}
+      SOURCE_DATE_EPOCH: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
@@ -54,15 +55,25 @@ jobs:
           context: .
           file: deploy/${{ matrix.image }}/Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: |
-            ${{ env.IMAGE }}:${{ github.sha }}
-            ${{ env.IMAGE }}:staging
+          # File times are fixed, so the same program gives the same layers.
+          outputs: type=registry,rewrite-timestamp=true
+          provenance: false
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
           labels: org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=${{ matrix.image }}
+      # What runs is compared, the layers and the settings: not the labels or
+      # the build time. An app a push did not change is not deployed again.
+      - name: Does staging run this already
+        id: same
+        run: |
+          runs() { docker buildx imagetools inspect "$1" --format '{{json .Image}}' | jq -ceS '{l: .rootfs.diff_ids, c: (.config | del(.Labels))} | select(.l | length > 0)'; }
+          new="$(runs "$IMAGE:$GITHUB_SHA")"
+          if old="$(runs "$IMAGE:staging")" && [ "$new" = "$old" ]; then
+            echo "staging runs this already: not deployed" | tee -a "$GITHUB_STEP_SUMMARY"; echo "yes=true" >> "$GITHUB_OUTPUT"
+          fi
       - name: Join the tailnet (the host's SSH is not reachable from the internet)
-        if: ${{ vars.DOKKU_HOST != '' }}
+        if: ${{ vars.DOKKU_HOST != '' && steps.same.outputs.yes != 'true' }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
@@ -71,7 +82,7 @@ jobs:
           version: 1.106.3
           ping: ${{ vars.DOKKU_HOST }}
       - name: Deploy to staging
-        if: ${{ vars.DOKKU_HOST != '' }}
+        if: ${{ vars.DOKKU_HOST != '' && steps.same.outputs.yes != 'true' }}
         env:
           DOKKU_SSH_KEY: ${{ secrets.DOKKU_SSH_KEY }}
           DOKKU_HOST: ${{ vars.DOKKU_HOST }}
@@ -89,7 +100,7 @@ jobs:
                  || { echo "$out" | tail -30; exit 1; }; }
           echo "$out" | tail -5
       - name: Staging answers
-        if: ${{ vars.DOKKU_HOST != '' }}
+        if: ${{ vars.DOKKU_HOST != '' && steps.same.outputs.yes != 'true' }}
         env:
           PROBE: ${{ matrix.probe }}
         run: |
@@ -98,3 +109,7 @@ jobs:
             sleep 2
           done
           echo "::error::$PROBE did not answer"; exit 1
+      # Tagged once it runs there: a failed deploy is tried again.
+      - name: Tag it :staging
+        if: ${{ steps.same.outputs.yes != 'true' }}
+        run: docker buildx imagetools create -t "$IMAGE:staging" "$IMAGE:$GITHUB_SHA"
