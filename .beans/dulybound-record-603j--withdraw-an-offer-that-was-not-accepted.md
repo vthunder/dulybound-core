@@ -1,11 +1,11 @@
 ---
 # dulybound-record-603j
 title: Withdraw an offer that was not accepted
-status: in-progress
+status: completed
 type: feature
 priority: high
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T17:06:19Z
+updated_at: 2026-12-22T18:25:21Z
 parent: dulybound-record-7gqk
 ---
 
@@ -23,3 +23,7 @@ Asked for by Dan 2026-12-22. An offer stands for 6 hours by default and nothing 
 - [x] Order of deployment: readers before writers
 
 Also fixed: an offer that expired, lapsed, was declined or withdrawn went on counting against the buyer's monthly budget, because the public record never shows one. The MCP server now tells the app (`/internal/mcp/void`). The index needs no change: it only sees approved deals.
+
+## Summary of Changes
+
+In production 2026-12-22: services 2d7f62e, record and gate d369f0d, app e41a4f5. Tried on staging with real agents (ready, away, a long wait, an offer withdrawn).

@@ -1,11 +1,11 @@
 ---
 # dulybound-record-fcc2
 title: 'await_change loses news: a delivery was not reported for 9 minutes'
-status: in-progress
+status: completed
 type: bug
 priority: critical
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T16:52:18Z
+updated_at: 2026-12-22T18:25:21Z
 parent: dulybound-record-7gqk
 ---
 
@@ -21,6 +21,12 @@ Causes, in dulybound-services src/mcp/tools.rs `wait`:
 - [x] The last look says `changed: true` when it found something
 - [x] A look does not wait behind another wait's long read (SDK `fetch`, `messages`)
 - [x] Several waits of one agent: decide and build (share one wait, or end the older ones), checked with claude.ai and Claude Code
-- [ ] Tests; staging; promote when Dan says
+- [x] Tests; staging; promote when Dan says
 
 Several waits: each stays its own, and a message is told once, so one piece of news ends one wait. `next_step` still shows unread messages.
+
+## Summary of Changes
+
+In production 2026-12-22: services 2d7f62e, record and gate d369f0d, app e41a4f5. Tried on staging with real agents (ready, away, a long wait, an offer withdrawn).
+
+Also fixed: nginx held back the stream of a wait, so an app without tasks heard nothing and gave up after a minute (`x-accel-buffering: no`).

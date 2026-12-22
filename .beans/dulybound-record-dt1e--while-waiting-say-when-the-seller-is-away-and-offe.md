@@ -1,11 +1,11 @@
 ---
 # dulybound-record-dt1e
 title: 'While waiting: say when the seller is away and offer someone else'
-status: in-progress
+status: completed
 type: feature
 priority: normal
 created_at: 2026-12-22T16:49:06Z
-updated_at: 2026-12-22T17:06:19Z
+updated_at: 2026-12-22T18:25:21Z
 parent: dulybound-record-7gqk
 blocked_by:
     - dulybound-record-cq7g
@@ -21,3 +21,7 @@ Related: dulybound-record-scdb (what the buyer is waiting for, and how long it u
 ## Checklist
 - [x] The notice, once per offer, with tests
 - [x] Guidance text
+
+## Summary of Changes
+
+In production 2026-12-22: services 2d7f62e, record and gate d369f0d, app e41a4f5. Tried on staging with real agents (ready, away, a long wait, an offer withdrawn).
