@@ -11,7 +11,7 @@ updated_at: 2026-12-22T20:36:20Z
 Dan, 2026-12-22: a handful of small changes took almost an hour to get out. After the 7p9m promote.
 
 - [x] Time each stage of a deploy per repo: checks, image build, host pull, release, restart
-- [ ] dulybound-services deploys as the other repos do: CI pushes the image, the host pulls it, staging on push, production by a promote (its package is private: the host needs a way to read it)
+- [x] dulybound-services deploys as the other repos do: CI pushes the image, the host pulls it, staging on push, production by a promote (its package is private: the host needs a way to read it)
 - [ ] Cut what is slow, longest first
 - [ ] Time a small change again, push to staging and staging to production
 
@@ -34,3 +34,9 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 - Core, a push that changes no app: 4 apps at 25 s each, about 3 min in all (was over 10).
 - Services: checks and images 3:10 (was 8 min), and the host pulls the private image itself with the login it has: 2:12 for one app, no upload.
 - Left: Dan authorizes keys/dokku/dulybound-services-ci.pub on the hobby host (root takes only the ML-DSA laptop-admin key); then set the repo variable DOKKU_HOST=100.86.117.108, which switches CI's deploys on. Then the host's own 2 min per deploy (one core): measure its load as root.
+
+## 2026-12-22, later
+
+- The key is authorized and DOKKU_HOST set: the first automatic staging deploy went through (2:05 per app). Production has no :production tags yet: the first promote sets them.
+- The host (one core, 1 GB): 42% busy with nothing being deployed, 94% during a deploy, which is therefore CPU-bound. Idle users: the two sbo-daemons 23% together, record-log 7%, relay 3%.
+- Next, Dan's choice: a second core; and find why the sbo-daemons, record-log and the relay use CPU when nothing happens.
