@@ -46,3 +46,5 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 - dulybound-services promoted through its own pipeline: 5:46 for all three; `:production` tags set.
 - dulybound-index has the same pipeline (tests and image green). Secrets and DOKKU_HOST set: its first automatic staging deploy went through. Production has no :production tag until its first promote.
 - index, relay (browserid-pay) and 1b-signup stopped too; the seven stopped apps' data deleted; browserid-pay's workflows disabled.
+
+- 2026-12-23: 68qo done, the host idles at 3%. A deploy to production by hand, pull included: 95 s each (record, relay).
