@@ -134,6 +134,7 @@ None of this is public, in any version.
 | Receipts | store; parties' own copies | parties; with public entries, anyone | No |
 | Stamps; who asked for one | gate | gate | The asker's identity |
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
+| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days | the person | Yes: what was written, by whom and when |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
 | Handle to sign-in email | Dulybound's issuer | Dulybound | Yes |
@@ -164,7 +165,7 @@ What a request could reach, and what happens to it.
 | Public entries | Yes, from where the record serves them | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
 | The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
 | Account and payment data | Subject to what the paymaster must keep by law | Outside the record |
-| Relay messages | Expire by themselves | |
+| Relay messages | Expire by themselves | On the MCP server, gone after 15 days, the next time the agent asks where it stands |
 | Server logs | By retention period | |
 
 Decided (Dan, 2026-12-18):
