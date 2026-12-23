@@ -1,19 +1,19 @@
 ---
 # dulybound-record-or88
 title: Deploys to staging and production are fast
-status: in-progress
+status: completed
 type: feature
 priority: high
 created_at: 2026-12-22T20:36:20Z
-updated_at: 2026-12-22T20:36:20Z
+updated_at: 2026-12-23T00:48:24Z
 ---
 
 Dan, 2026-12-22: a handful of small changes took almost an hour to get out. After the 7p9m promote.
 
 - [x] Time each stage of a deploy per repo: checks, image build, host pull, release, restart
 - [x] dulybound-services deploys as the other repos do: CI pushes the image, the host pulls it, staging on push, production by a promote (its package is private: the host needs a way to read it)
-- [ ] Cut what is slow, longest first
-- [ ] Time a small change again, push to staging and staging to production
+- [x] Cut what is slow, longest first
+- [x] Time a small change again, push to staging and staging to production
 
 Known: about half an hour of that hour was the services image (52 MB) going up from the Mac at about 59 KB/s, once stopped and restarted by mistake.
 
@@ -48,3 +48,16 @@ Known: about half an hour of that hour was the services image (52 MB) going up f
 - index, relay (browserid-pay) and 1b-signup stopped too; the seven stopped apps' data deleted; browserid-pay's workflows disabled.
 
 - 2026-12-23: 68qo done, the host idles at 3%. A deploy to production by hand, pull included: 95 s each (record, relay).
+
+## Summary of Changes
+
+2026-12-23, warm caches, from the push:
+
+- Tests: services 172 s -> 72 s (each test its own process, `test.sh`), app 102 -> 42, index 63 -> 28, core 81 -> 34. No debug info in CI; the crypto optimised in the app and core as in the others.
+- Dokku asks `/healthz` (`app.json` in every image but the witness) instead of waiting 10 s. Core's three are on staging only; production gets them with its next deploy.
+- Comparing images: 17 s -> about 2 s. Tests, docs and workflows no longer rebuild the images of services and index.
+- browserid-ng: the browser tests in six shards; checks 3:24 when the broker is not recompiled. A change to the broker was not timed.
+- A small code change to staging: index 4:01; services 7:59 with all three services changed. To production: index 2:10, app 2:03, services 4:51 for three.
+- What is left is Dokku: 75 to 95 s for each app, nearly all of it its own scripts on one core.
+
+Dan's choice: a second core; destroying the seven stopped apps (about 3 s a deploy); removing the 296 old images no container uses (6 GB; up to 7 s a deploy, not measured).
