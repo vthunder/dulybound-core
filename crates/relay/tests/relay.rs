@@ -128,7 +128,7 @@ async fn a_message_reaches_its_reader_sealed_and_signed() {
 
 #[tokio::test]
 async fn the_relay_refuses_what_its_signer_may_not_send() {
-    let w = start(Limits { sent_per_hour: 4, waiting_from_one: 2, waiting: 3 }).await;
+    let w = start(Limits { sent_per_hour: 4, waiting_from_one: 2, waiting: 3, ..Limits::default() }).await;
     let (ada, bob, carol) = (Agent::new(ADA), Agent::new(BOB), Agent::new("carol-agent@carol.test"));
     for a in [&ada, &bob, &carol] {
         w.leave_key(a).await;
@@ -200,4 +200,61 @@ async fn anyone_reads_a_statement_and_the_relay_cannot_make_one_up() {
     // Nobody speaks for someone else.
     let ada = Agent::new(ADA);
     assert_eq!(w.client.state(&w.sign(&ada, &card("0.00"))).await.unwrap_err().rule(), Some("bad_object"));
+}
+
+/// Two that answer each other for ever, one that writes and hears nothing,
+/// and a person with many agents.
+#[tokio::test]
+async fn nobody_talks_without_end() {
+    let w = start(Limits { person_per_hour: 9, between_per_hour: 6, in_a_row: 3, ..Limits::default() }).await;
+    let (ada, too, bob) = (Agent::new(ADA), Agent::new("second-agent@ada.test"), Agent::new(BOB));
+    for a in [&ada, &too, &bob] {
+        w.leave_key(a).await;
+    }
+    let no = |r: Result<String, Error>| match r.unwrap_err() {
+        Error::Refused { rule, detail } if rule == "too_many" => detail,
+        e => panic!("{e:?}"),
+    };
+    // Three with none back; read or not makes no difference. Others are free.
+    for _ in 0..3 {
+        w.say(&ada, BOB, "?").await.unwrap();
+    }
+    let page = w.client.read(&bob.present(&w.issuer, 4), 0, 0).await.unwrap();
+    for m in &page.messages {
+        w.client.done(&bob.present(&w.issuer, 4), m.place).await.unwrap();
+    }
+    let detail = no(w.say(&ada, BOB, "?").await);
+    assert!(detail.contains("none back") && detail.ends_with("in 60 min"), "{detail}");
+    w.say(&too, BOB, "?").await.unwrap();
+    // An answer lets it go on; six between the two are the most, for both.
+    w.say(&bob, ADA, "yes").await.unwrap();
+    w.say(&ada, BOB, "thanks").await.unwrap();
+    w.say(&bob, ADA, "welcome").await.unwrap();
+    for (from, to) in [(&ada, BOB), (&bob, ADA)] {
+        let detail = no(w.say(from, to, "!").await);
+        assert!(detail.contains("each other 6 messages") && detail.contains(to), "{detail}");
+    }
+    // Nine by the person's two agents: four and one so far.
+    for to in ["second-agent@ada.test", "second-agent@ada.test"] {
+        w.say(&ada, to, "note").await.unwrap();
+    }
+    w.say(&too, BOB, "?").await.unwrap();
+    w.say(&too, ADA, "note").await.unwrap();
+    for (from, to) in [(&ada, "second-agent@ada.test"), (&too, BOB)] {
+        let detail = no(w.say(from, to, "one more").await);
+        assert!(detail.contains("one person"), "{detail}");
+    }
+    w.say(&bob, "second-agent@ada.test", "I am another").await.unwrap();
+}
+
+/// A relay from before knew only who sent and when.
+#[tokio::test]
+async fn a_database_from_before_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("relay.sqlite");
+    rusqlite::Connection::open(&path).unwrap().execute_batch("CREATE TABLE sent (sender TEXT NOT NULL, time_ms INTEGER NOT NULL); INSERT INTO sent VALUES ('x', 1);").unwrap();
+    let settings = Settings { audience: RELAY.into(), accepted_fallbacks: vec![], trust_issuers: vec![], dev: true };
+    for _ in 0..2 {
+        assert_eq!(Relay::open(&path, Verify::new(&settings).unwrap(), Limits::default()).unwrap().waiting().unwrap(), 0);
+    }
 }

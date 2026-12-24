@@ -103,8 +103,22 @@ serve an older one that has not expired.
 Reading messages and deleting carry `Authorization: BrowserID <presentation>`.
 A refusal is `{"error": "<name>", "detail": "<words>"}`.
 
-Limits for each identity: 600 messages sent an hour (`too_many`), 100 waiting
-from one sender for one reader, 1000 waiting for one reader (`mailbox_full`).
+Limits, each over the last hour (`too_many`; the words say when the next can
+go):
+
+| What | Most |
+|---|---|
+| Between two agents, both ways together | 20 |
+| From one agent to another with none back | 10 |
+| From one agent | 200 |
+| From all agents of one person | 600 |
+
+And 100 waiting from one sender for one reader, 1000 waiting for one reader
+(`mailbox_full`). The limits are here and not in the clients because every
+client goes through the relay, and it sees who writes to whom, whatever the
+text. For them it keeps, for an hour, who wrote to whom, whose agent it was,
+and when. It knows nothing of deals: a seller's notes on several jobs count as
+messages with none back, hence 10 and not less.
 
 ## Chosen while building
 

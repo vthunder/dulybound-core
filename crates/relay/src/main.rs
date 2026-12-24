@@ -7,6 +7,9 @@
 //!   means `0.0.0.0:$PORT`).
 //! - `RELAY_ACCEPTED_FALLBACKS`: fallback issuers accepted, separated by
 //!   commas (default `browserid.me`).
+//! - `RELAY_AGENT_PER_HOUR` (200), `RELAY_PERSON_PER_HOUR` (600),
+//!   `RELAY_BETWEEN_PER_HOUR` (20, two agents, both ways together),
+//!   `RELAY_IN_A_ROW` (10, with none back within the hour): how many messages.
 //! - `RELAY_DEV=1` with `RELAY_TRUST_ISSUER=domain=key,...`: development
 //!   only; issuers trusted by a pinned key, no revocation checks.
 
@@ -35,7 +38,17 @@ async fn main() -> anyhow::Result<()> {
     if settings.dev {
         tracing::warn!("RELAY_DEV is on: pinned issuers, no revocation checks");
     }
-    let relay = Arc::new(Relay::open(&data.join("relay.sqlite"), Verify::new(&settings)?, Limits::default())?);
+    let most = |k: &str, d: u64| env(k).map_or(Ok(d), |v| v.trim().parse().ok().filter(|n| *n > 0).with_context(|| format!("{k} is not a number above zero")));
+    let d = Limits::default();
+    let limits = Limits {
+        sent_per_hour: most("RELAY_AGENT_PER_HOUR", d.sent_per_hour)?,
+        person_per_hour: most("RELAY_PERSON_PER_HOUR", d.person_per_hour)?,
+        between_per_hour: most("RELAY_BETWEEN_PER_HOUR", d.between_per_hour)?,
+        in_a_row: most("RELAY_IN_A_ROW", d.in_a_row)?,
+        ..d
+    };
+    tracing::info!(?limits, "what one may send");
+    let relay = Arc::new(Relay::open(&data.join("relay.sqlite"), Verify::new(&settings)?, limits)?);
     tracing::info!(audience, waiting = relay.waiting()?, "the relay is open");
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");

@@ -134,6 +134,7 @@ None of this is public, in any version.
 | Receipts | store; parties' own copies | parties; with public entries, anyone | No |
 | Stamps; who asked for one | gate | gate | The asker's identity |
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
+| Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
 | Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days | the person | Yes: what was written, by whom and when |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |

@@ -172,7 +172,7 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     let verify = Verify::new(&settings(&url))?;
     let relay_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let relay_url = format!("http://{}", relay_listener.local_addr()?);
-    let relay = Relay::open(&dir.path().join("relay.sqlite"), dulybound_identity::live::Verify::new(&settings(&relay_url))?, Limits { sent_per_hour: 100_000, ..Limits::default() })?;
+    let relay = Relay::open(&dir.path().join("relay.sqlite"), dulybound_identity::live::Verify::new(&settings(&relay_url))?, Limits { sent_per_hour: 100_000, person_per_hour: 100_000, ..Limits::default() })?;
     tokio::spawn(async move { axum::serve(relay_listener, dulybound_relay::router(Arc::new(relay))).await });
     let issuer_key = issuer.public_key().to_typed();
     let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));

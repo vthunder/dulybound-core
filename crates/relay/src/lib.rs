@@ -42,8 +42,15 @@ const STATEMENT_BODY_MAX: usize = 16 * 1024;
 /// What one identity may use up.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Messages sent in any one hour.
+    /// Messages one agent sends in any one hour.
     pub sent_per_hour: u64,
+    /// Messages all agents of one person send in any one hour.
+    pub person_per_hour: u64,
+    /// Messages between two agents in any one hour, both ways together: two
+    /// that answer each other for ever are stopped here.
+    pub between_per_hour: u64,
+    /// Messages one agent sends another in an hour with none coming back.
+    pub in_a_row: u64,
     /// Messages from one sender waiting for one reader.
     pub waiting_from_one: u64,
     /// Messages waiting for one reader.
@@ -52,7 +59,7 @@ pub struct Limits {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { sent_per_hour: 600, waiting_from_one: 100, waiting: 1000 }
+        Self { sent_per_hour: 200, person_per_hour: 600, between_per_hour: 20, in_a_row: 10, waiting_from_one: 100, waiting: 1000 }
     }
 }
 
@@ -66,6 +73,17 @@ pub struct Relay {
 
 /// Why something was refused: a stable name, and words for people.
 struct No(StatusCode, &'static str, String);
+
+const HOUR_MS: u64 = 3_600_000;
+
+/// Refused if as many messages as `most` are among those of the last hour
+/// that `which` picks; says when one of them is an hour old.
+fn within(tx: &rusqlite::Transaction<'_>, now: u64, most: u64, which: &str, p: &[&dyn rusqlite::ToSql], say: impl FnOnce(u64) -> String) -> Result<(), No> {
+    let mut st = tx.prepare_cached(&format!("SELECT time_ms FROM sent WHERE {which} ORDER BY time_ms DESC, rowid DESC LIMIT 1 OFFSET {}", most.saturating_sub(1)))?;
+    let Some(at) = st.query_row(p, |r| r.get::<_, i64>(0)).optional()? else { return Ok(()) };
+    let minutes = (at as u64 + HOUR_MS).saturating_sub(now).div_ceil(60_000).max(1);
+    Err(No(StatusCode::TOO_MANY_REQUESTS, "too_many", say(minutes)))
+}
 
 impl From<rusqlite::Error> for No {
     fn from(e: rusqlite::Error) -> Self {
@@ -127,6 +145,15 @@ impl Relay {
              );
              CREATE TABLE IF NOT EXISTS spent (mark BLOB PRIMARY KEY) WITHOUT ROWID;",
         )?;
+        // Whom it was to, and whose agent sent it: not known of those from before.
+        if db.prepare("SELECT reader FROM sent LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE sent ADD COLUMN reader TEXT NOT NULL DEFAULT ''; ALTER TABLE sent ADD COLUMN person TEXT NOT NULL DEFAULT '';")?;
+        }
+        db.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sent_between ON sent (sender, reader);
+             CREATE INDEX IF NOT EXISTS sent_person ON sent (person, time_ms);
+             CREATE INDEX IF NOT EXISTS sent_time ON sent (time_ms);",
+        )?;
         Ok(Self { db: Mutex::new(db), verify, limits, waiting: Mutex::default() })
     }
 
@@ -162,13 +189,14 @@ impl Relay {
     }
 
     /// Checks who signed what came in.
-    async fn signed<T: Object>(&self, signed: &Signed) -> Result<T, No> {
+    async fn signed<T: Object>(&self, signed: &Signed) -> Result<(T, Signer), No> {
         let who = self.who(&signed.presentation).await?;
-        signed.check::<T>(&who).map_err(|e| No(StatusCode::BAD_REQUEST, "bad_object", e.to_string()))
+        let object = signed.check::<T>(&who).map_err(|e| No(StatusCode::BAD_REQUEST, "bad_object", e.to_string()))?;
+        Ok((object, who))
     }
 
     async fn send(&self, signed: &Signed) -> Answer {
-        let m: Message = self.signed(signed).await?;
+        let (m, who): (Message, _) = self.signed(signed).await?;
         let now = now_ms();
         if m.v != 1 {
             return Err(bad("v must be 1"));
@@ -184,18 +212,24 @@ impl Relay {
             let mut db = self.db();
             let tx = db.transaction()?;
             tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", params![int(now)])?;
-            tx.execute("DELETE FROM sent WHERE time_ms <= ?1", params![int(now.saturating_sub(3_600_000))])?;
+            tx.execute("DELETE FROM sent WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
             let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n as u64);
             if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND id = ?2", &[&m.from, &m.id])? > 0 {
                 return Err(No(StatusCode::CONFLICT, "repeated", "the relay already has this message".into()));
             }
-            if count("SELECT COUNT(*) FROM sent WHERE sender = ?1", &[&m.from])? >= self.limits.sent_per_hour {
-                return Err(No(StatusCode::TOO_MANY_REQUESTS, "too_many", format!("at most {} messages an hour", self.limits.sent_per_hour)));
-            }
+            let l = &self.limits;
+            within(&tx, now, l.sent_per_hour, "sender = ?1", &[&m.from], |t| format!("an agent sends at most {} messages an hour; the next can go in {t} min", l.sent_per_hour))?;
+            within(&tx, now, l.person_per_hour, "person = ?1", &[&who.person], |t| format!("all agents of one person send at most {} messages an hour together; the next can go in {t} min", l.person_per_hour))?;
+            within(&tx, now, l.between_per_hour, "((sender = ?1 AND reader = ?2) OR (sender = ?2 AND reader = ?1))", &[&m.from, &m.to], |t| {
+                format!("you and {} have sent each other {} messages within an hour, which is the most; the next can go in {t} min", m.to, l.between_per_hour)
+            })?;
+            within(&tx, now, l.in_a_row, "sender = ?1 AND reader = ?2 AND rowid > (SELECT COALESCE(MAX(rowid), 0) FROM sent WHERE sender = ?2 AND reader = ?1)", &[&m.from, &m.to], |t| {
+                format!("you sent {} the last {} messages with none back, which is the most in an hour; the next can go when they write to you, or in {t} min", m.to, l.in_a_row)
+            })?;
             if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND reader = ?2", &[&m.from, &m.to])? >= self.limits.waiting_from_one || count("SELECT COUNT(*) FROM messages WHERE reader = ?1", &[&m.to])? >= self.limits.waiting {
                 return Err(No(StatusCode::CONFLICT, "mailbox_full", format!("{} has too many messages waiting", m.to)));
             }
-            tx.execute("INSERT INTO sent (sender, time_ms) VALUES (?1, ?2)", params![m.from, int(now)])?;
+            tx.execute("INSERT INTO sent (sender, time_ms, reader, person) VALUES (?1, ?2, ?3, ?4)", params![m.from, int(now), m.to, who.person])?;
             tx.execute("INSERT OR IGNORE INTO spent (mark) VALUES (?1)", params![mark(&signed.presentation).as_slice()])?;
             tx.execute(
                 "INSERT INTO messages (sender, reader, id, time_ms, expires_ms, signed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -239,7 +273,7 @@ impl Relay {
     }
 
     async fn state(&self, signed: &Signed) -> Answer {
-        let s: Statement = self.signed(signed).await?;
+        let (s, _): (Statement, _) = self.signed(signed).await?;
         let now = now_ms();
         let name = s.name().map_err(|e| bad(e.to_string()))?;
         let expires_ms = s.expires_at.saturating_mul(1000);
