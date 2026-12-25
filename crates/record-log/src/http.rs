@@ -185,8 +185,10 @@ async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<S
         // The token alone does not make a stamp: a line no gate stamped would
         // also keep the gate from ever signing again.
         let line = Line { kind: Kind::Stamped, time_ms: l.time_ms, tag, hash };
+        // Lines that wait at the gate come again and again: look first.
+        let known = || app.sequencer.read(|log| log.find_line(&line)).is_ok_and(|at| at.is_some());
         let signature = l.signature.as_deref().and_then(|s| BASE64_STANDARD.decode(s).ok()).unwrap_or_default();
-        if !app.countersigners.is_empty() && !app.countersigners.iter().any(|c| record_core::stamp::verify(c, &line, &signature)) {
+        if !app.countersigners.is_empty() && !known() && !app.countersigners.iter().any(|c| record_core::stamp::verify(c, &line, &signature)) {
             return refuse(StatusCode::FORBIDDEN, "unsigned", "a stamped line carries the signature of the gate that stamped it");
         }
         submissions.push(Submission { kind: Kind::Stamped, time_ms: Some(l.time_ms), tag, hash, check: None });

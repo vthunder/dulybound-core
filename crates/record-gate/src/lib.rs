@@ -139,6 +139,7 @@ impl Gate {
                hash BLOB NOT NULL,
                time_ms INTEGER NOT NULL,
                idx INTEGER,
+               signature BLOB,
                PRIMARY KEY (tag, hash)
              );",
         )?;
@@ -148,8 +149,8 @@ impl Gate {
             db.execute_batch(
                 "BEGIN;
                  ALTER TABLE stamps RENAME TO stamps_by_tag;
-                 CREATE TABLE stamps (tag BLOB NOT NULL, hash BLOB NOT NULL, time_ms INTEGER NOT NULL, idx INTEGER, PRIMARY KEY (tag, hash));
-                 INSERT INTO stamps SELECT tag, hash, time_ms, idx FROM stamps_by_tag;
+                 CREATE TABLE stamps (tag BLOB NOT NULL, hash BLOB NOT NULL, time_ms INTEGER NOT NULL, idx INTEGER, signature BLOB, PRIMARY KEY (tag, hash));
+                 INSERT INTO stamps (tag, hash, time_ms, idx) SELECT tag, hash, time_ms, idx FROM stamps_by_tag;
                  DROP TABLE stamps_by_tag;
                  COMMIT;",
             )?;
@@ -210,6 +211,19 @@ impl Gate {
         inner.db.execute("INSERT INTO stamps (tag, hash, time_ms) VALUES (?1, ?2, ?3)", params![tag.as_slice(), hash.as_slice(), int(now)])?;
         self.stamped.notify_one();
         Ok(Some(Line { kind: Kind::Stamped, time_ms: now, tag, hash }))
+    }
+
+    /// The gate's signature on a line it stamped, made once and kept: lines
+    /// that wait are handed over again and again.
+    fn signature(&self, line: &Line) -> Vec<u8> {
+        let of = params![line.tag.as_slice(), line.hash.as_slice()];
+        let kept: Option<Vec<u8>> = self.inner().db.query_row("SELECT signature FROM stamps WHERE tag = ?1 AND hash = ?2", of, |r| r.get(0)).ok().flatten();
+        kept.unwrap_or_else(|| {
+            let made = self.key.stamp(line);
+            // If it cannot be kept, it is made again the next time.
+            let _ = self.inner().db.execute("UPDATE stamps SET signature = ?3 WHERE tag = ?1 AND hash = ?2", params![line.tag.as_slice(), line.hash.as_slice(), made]);
+            made
+        })
     }
 
     /// Who asks to have `tag` and `hash` stamped. A sign-in that does not
@@ -282,7 +296,7 @@ impl Gate {
         let mut all = true;
         for (i, lines) in chunks.iter().enumerate() {
             let last = i + 1 == chunks.len();
-            let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms, "signature": BASE64_STANDARD.encode(self.key.stamp(l)) })).collect();
+            let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms, "signature": BASE64_STANDARD.encode(self.signature(l)) })).collect();
             match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&json!({ "lines": lines, "until_ms": (last && all).then_some(until) })).send().await {
                 Ok(r) if r.status().is_success() => all &= r.json::<Value>().await.is_ok_and(|v| v["not_placed"] == 0),
                 Ok(r) => tracing::warn!(status = r.status().as_u16(), lines = lines.len(), "the log did not take stamped lines"),
@@ -530,7 +544,7 @@ pub fn router(gate: std::sync::Arc<Gate>) -> Router {
                 let signed_in = matches!(by, Asker::Person(_));
                 match g.stamp(tag, hash, &by) {
                     Ok(Some(line)) => {
-                        Json(json!({ "time_ms": line.time_ms, "line": BASE64_STANDARD.encode(line.to_bytes()), "signature": BASE64_STANDARD.encode(g.key.stamp(&line)), "signed_in": signed_in, "include_within_secs": g.settings.grace.as_secs() })).into_response()
+                        Json(json!({ "time_ms": line.time_ms, "line": BASE64_STANDARD.encode(line.to_bytes()), "signature": BASE64_STANDARD.encode(g.signature(&line)), "signed_in": signed_in, "include_within_secs": g.settings.grace.as_secs() })).into_response()
                     }
                     Ok(None) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "too_many", "signed_in": signed_in, "detail": if signed_in { "you had many stamps just now; ask again in a minute" } else { "too many stamps for those not signed in; sign in, or ask again in a minute" } }))).into_response(),
                     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "unavailable", "detail": e.to_string() }))).into_response(),

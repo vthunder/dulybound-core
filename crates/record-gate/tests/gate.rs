@@ -242,7 +242,13 @@ async fn a_copy_too_short_or_too_long_is_put_right() {
 async fn many_waiting_stamps_go_in_at_once() {
     let w = start("gate-token", Duration::from_millis(300)).await;
     assert!(w.line(1).await["receipt"].is_object());
-    let many: String = (0..1200u32).map(|n| format!("INSERT INTO stamps (tag, hash, time_ms) VALUES (x'{n:064x}', x'{n:064x}', 1000);")).collect();
+    // As the gate leaves them: signed when they were stamped.
+    let gate = key("gate.test/g", &GATE_SEED).unwrap();
+    let signed = |n: u32| {
+        let both: [u8; 32] = hex::decode(format!("{n:064x}")).unwrap().try_into().unwrap();
+        hex::encode(gate.stamp(&record_core::Line { kind: Kind::Stamped, time_ms: 1000, tag: both, hash: both }))
+    };
+    let many: String = (0..1200u32).map(|n| format!("INSERT INTO stamps (tag, hash, time_ms, signature) VALUES (x'{n:064x}', x'{n:064x}', 1000, x'{}');", signed(n))).collect();
     w.beside(&format!("BEGIN; {many} COMMIT;"));
     let started = std::time::Instant::now();
     assert_eq!(w.stamp(200).await.0, 200); // has the gate hand them over
