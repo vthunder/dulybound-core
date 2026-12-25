@@ -37,6 +37,20 @@ pub fn alone(dir: &Path, patience: Duration) -> anyhow::Result<File> {
     }
 }
 
+/// Waits until the process is asked to stop: by a terminal, or by whatever
+/// runs it (a deploy sends SIGTERM).
+pub async fn told_to_stop() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

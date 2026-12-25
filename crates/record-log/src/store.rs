@@ -9,6 +9,8 @@ use std::path::Path;
 use record_core::deal::Deal;
 use rusqlite::{params, Connection, OptionalExtension};
 
+use crate::signed::{mark, Signed};
+
 pub type Result<T> = std::result::Result<T, rusqlite::Error>;
 
 pub struct Store {
@@ -86,6 +88,9 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        // What is deleted is overwritten, not only unlinked.
+        db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS deals (
                id TEXT PRIMARY KEY,
@@ -212,13 +217,24 @@ impl Store {
         rows.collect()
     }
 
-    /// Whether the deal already holds this signed entry.
+    /// Whether the deal already holds this entry on this assertion. The
+    /// warrant and certificates beside the assertion are not under the entry's
+    /// signature: whoever has read two entries by one key can swap them.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn holds(&self, deal: &str, signed: &[u8]) -> Result<bool> {
-        self.db.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE deal = ?1 AND signed = ?2)", params![deal, signed], |r| r.get(0))
+    pub fn repeats(&self, deal: &str, signed: &Signed) -> Result<bool> {
+        let new = mark(&signed.presentation);
+        let mut st = self.db.prepare_cached("SELECT signed FROM entries WHERE deal = ?1")?;
+        let mut rows = st.query(params![deal])?;
+        while let Some(r) = rows.next()? {
+            let held = serde_json::from_slice::<Signed>(&r.get::<_, Vec<u8>>(0)?);
+            if held.is_ok_and(|h| h.entry == signed.entry && mark(&h.presentation) == new) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Entries handed to the log whose lines the store has not heard of.
@@ -342,28 +358,34 @@ impl Store {
         Ok(false)
     }
 
-    /// The deals any of `who` may read, latest first.
+    /// The deals any of `who` may read, latest first. Offers others made and
+    /// nobody accepted are counted apart, at most `limit` of each: anyone can
+    /// make any number, and they must not push out the deals a person has.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
     pub fn deals_of(&self, who: &[&str], limit: u64) -> Result<Vec<Listed>> {
         let mut out: Vec<Listed> = Vec::new();
-        let mut st = self.db.prepare_cached("SELECT d.id, d.state, d.updated_ms FROM members m JOIN deals d ON d.id = m.deal WHERE m.who = ?1 AND d.state IS NOT NULL ORDER BY d.updated_ms DESC LIMIT ?2")?;
-        for w in who {
-            let rows = st.query_map(params![w, int(limit)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
+        let mut seen = std::collections::HashSet::new();
+        let (one, other) = (who.first().copied().unwrap_or_default(), who.get(1).copied().unwrap_or_default());
+        let mut st = self.db.prepare_cached(
+            "SELECT DISTINCT d.id, d.state, d.updated_ms FROM members m JOIN deals d ON d.id = m.deal
+             WHERE m.who IN (?1, ?2) AND d.state IS NOT NULL
+               AND (json_extract(d.state, '$.phase.phase') = 'proposed'
+                    AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = d.id AND e.n = 0 AND (e.person IN (?1, ?2) OR json_extract(d.state, '$.terms.proposer') IN (?1, ?2)))) = ?3
+             ORDER BY d.updated_ms DESC LIMIT ?4",
+        )?;
+        for offers in [false, true] {
+            let rows = st.query_map(params![one, other, offers, int(limit)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
             for row in rows {
                 let (deal, state, updated_ms) = row?;
-                if out.iter().any(|l| l.deal == deal) {
-                    continue;
-                }
-                if let Ok(state) = serde_json::from_str(&state) {
+                if let (true, Ok(state)) = (seen.insert(deal.clone()), serde_json::from_str(&state)) {
                     out.push(Listed { deal, state, updated_ms });
                 }
             }
         }
         out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
-        out.truncate(limit as usize);
         Ok(out)
     }
 
@@ -393,6 +415,11 @@ impl Store {
         let mut gone = 0;
         for w in who {
             gone += self.db.execute("DELETE FROM content WHERE deal = ?1 AND hash = ?2 AND by = ?3", params![deal, hash, w])?;
+        }
+        if gone > 0 {
+            // It is still in the write-ahead log until that starts again. If
+            // a reader is in the way now, a later write does it.
+            let _ = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
         Ok(gone > 0)
     }

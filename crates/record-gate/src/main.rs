@@ -70,6 +70,6 @@ async fn main() -> anyhow::Result<()> {
     });
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
-    axum::serve(listener, router(gate)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
+    axum::serve(listener, router(gate)).with_graceful_shutdown(record_log::alone::told_to_stop()).await?;
     Ok(())
 }

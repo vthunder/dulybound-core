@@ -104,7 +104,8 @@ Dulybound's log cannot do without, stops that.
    past the deadline to be sure, and does not charge if the line is there.
 6. The dispute itself still has to reach the adjudicator: through the log
    once it relents, or by hand (email to the adjudicator's operator). A
-   stamped line whose dispute has not arrived within 48 hours lapses, and
+   stamped line whose dispute has not arrived within 48 hours of the line's
+   reaching the log lapses, and
    the deal goes on as if it had not been made.
 
 A dispute counts from the gate's time on the stamp. The line's place in the
@@ -241,8 +242,9 @@ Who can read what:
 | Public entries (parties, paymaster, adjudicator, outcome, price range) | yes | yes | yes, from `approved` |
 | Content (full terms, deliveries) | yes by default | yes | no |
 
-Content at rest is encrypted under the deal key, which the store holds. So
-by default Dulybound can read content, and parties do nothing special. That
+The store keeps content as it comes. (It holds the deal key as well, so
+encrypting content under that key would keep nobody out.) So by default
+Dulybound can read content, and parties do nothing special. That
 matches what Dulybound does today (it shows both people their deal's
 details, and its hosted agents handle the content in the clear), and it
 lets an adjudicator read a disputed deal without a key hand-off.

@@ -13,6 +13,7 @@
 //! entry's time is the time it was placed, and deadlines are read against it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -82,6 +83,7 @@ fn answer_without_receipt(waiting: &mut Vec<Waiting>, which: impl Fn(&Waiting) -
 pub struct Sequencer {
     tx: mpsc::Sender<(Submission, Reply)>,
     log: Arc<Mutex<Log>>,
+    stamps_until: Arc<AtomicU64>,
 }
 
 /// The log, also after a panic while somebody held it: everything it changes
@@ -104,7 +106,7 @@ impl Sequencer {
         let (tx, rx) = mpsc::channel(1024);
         let log = Arc::new(Mutex::new(log));
         tokio::spawn(run(log.clone(), rx, options));
-        Self { tx, log }
+        Self { tx, log, stamps_until: Arc::default() }
     }
 
     /// Submits a line and waits for its place and receipt.
@@ -118,6 +120,20 @@ impl Sequencer {
         let (reply, rx) = oneshot::channel();
         self.tx.send((s, reply)).await.map_err(|_| stopping())?;
         rx.await.map_err(|_| stopping())?
+    }
+
+    /// The time up to which the gate has handed in every line it stamped, and
+    /// they are in the log. 0 after a start, until the gate says so again:
+    /// what it stamped while the log was away is not here yet.
+    #[must_use]
+    pub fn stamps_until(&self) -> u64 {
+        self.stamps_until.load(Ordering::SeqCst)
+    }
+
+    /// Notes what [`Self::stamps_until`] answers. Call it once those lines
+    /// have their places.
+    pub fn note_stamps_until(&self, time_ms: u64) {
+        self.stamps_until.fetch_max(time_ms, Ordering::SeqCst);
     }
 
     /// Whether the task that places lines has ended. It never does of itself,
@@ -267,7 +283,7 @@ fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Repl
         }
         Vec::new()
     };
-    let mut floor = match log.size().and_then(|n| if n == 0 { Ok(0) } else { last_entry_time(log, n) }) {
+    let mut floor = match log.last_entry_ms() {
         Ok(t) => t,
         Err(e) => return fail(batch.into_iter().map(|(_, r)| r).collect(), &e),
     };
@@ -314,24 +330,6 @@ fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Repl
         Ok(first) => lines.into_iter().zip(replies).enumerate().map(|(i, (l, r))| (first + i as u64, l, r)).collect(),
         Err(e) => fail(replies, &e),
     }
-}
-
-/// The time of the latest entry line (stamped lines carry the gate's time and
-/// do not move the log's clock).
-fn last_entry_time(log: &Log, size: u64) -> Result<u64, LogError> {
-    let mut i = size;
-    while i > 0 {
-        i -= 1;
-        if let Some(l) = log.line(i)? {
-            if l.kind != Kind::Stamped {
-                return Ok(l.time_ms);
-            }
-        }
-        if size - i > 1000 {
-            break;
-        }
-    }
-    Ok(0)
 }
 
 async fn countersign(log: &Arc<Mutex<Log>>, http: &reqwest::Client, w: &Witness, signed: &mut u64, state: &State) -> Result<signed_note::NoteSignature, WitnessError> {

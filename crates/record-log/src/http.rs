@@ -101,13 +101,20 @@ struct NewLine {
     time_ms: Option<u64>,
 }
 
+/// Whether `given` is the secret, in a time that says nothing about how much
+/// of it was right. No secret set: nothing is.
+pub(crate) fn same_secret(given: &str, secret: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    !secret.is_empty() && Sha256::digest(given.as_bytes()) == Sha256::digest(secret.as_bytes())
+}
+
 fn hex32(s: &str) -> Option<[u8; 32]> {
     hex::decode(s).ok()?.try_into().ok()
 }
 
 async fn add_line(State(app): State<App>, headers: HeaderMap, Json(b): Json<NewLine>) -> Response {
     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if app.admin_token.is_empty() || given != Some(app.admin_token.as_str()) {
+    if !given.is_some_and(|g| same_secret(g, &app.admin_token)) {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "placing a line as given needs the admin token");
     }
     let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
@@ -151,18 +158,22 @@ const STAMPED_MAX: usize = 1000;
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Stamped {
-    Many { lines: Vec<StampedLine> },
+    Many {
+        lines: Vec<StampedLine>,
+        /// With these the log has every line the gate stamped up to here.
+        until_ms: Option<u64>,
+    },
     One(StampedLine),
 }
 
 async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<Stamped>) -> Response {
     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if app.gate_token.is_empty() || given != Some(app.gate_token.as_str()) {
+    if !given.is_some_and(|g| same_secret(g, &app.gate_token)) {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "handing in a stamped line needs the gate's token");
     }
-    let (one, lines) = match b {
-        Stamped::One(line) => (true, vec![line]),
-        Stamped::Many { lines } => (false, lines),
+    let (one, lines, until_ms) = match b {
+        Stamped::One(line) => (true, vec![line], None),
+        Stamped::Many { lines, until_ms } => (false, lines, until_ms),
     };
     if lines.len() > STAMPED_MAX {
         return refuse(StatusCode::BAD_REQUEST, "bad_request", format!("at most {STAMPED_MAX} lines at once"));
@@ -183,6 +194,9 @@ async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<S
     let done = tasks.join_all().await;
     if !one {
         let placed = done.iter().filter(|d| d.is_ok()).count();
+        if let Some(until) = until_ms.filter(|_| placed == done.len()) {
+            app.sequencer.note_stamps_until(until);
+        }
         return Json(json!({ "placed": placed, "not_placed": done.len() - placed })).into_response();
     }
     match done.into_iter().next().unwrap_or_else(|| Err(Rejected::Failed("nothing was handed in".into()))) {

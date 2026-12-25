@@ -48,7 +48,8 @@ If the review deadline passes with no `acknowledgement`, `changes` or
 `dispute`, the paymaster writes `silence`, and the delivery is accepted from
 that entry. The log takes it only once the review deadline is 5 minutes past
 and no stamped dispute for the deal is in the log from before the deadline
-(design.md, "A refused dispute"). The paymaster charges after the log has
+(design.md, "A refused dispute"), and once the gate has said that the log has
+everything it stamped up to then. The paymaster charges after the log has
 taken it, never before, then writes `paid` with `accepted: "silence"`.
 
 ### A missed delivery
@@ -77,8 +78,10 @@ the paymaster writes `adjudicator`, and from then that identity rules.
 The buyer's agent has the gate stamp a line for it (design.md). The line
 carries the hash, under the deal's key, of the dispute entry. It appears in
 the deal as a place held for that dispute. The dispute can be handed in for
-48 hours, signed afresh if need be, and counts from the line's time. After
-that the held place lapses.
+48 hours from when the line reached the log, signed afresh if need be, and
+counts from the line's time. After that the held place lapses. If the deal
+moved on between the stamp and the dispute, the dispute counts from when it
+comes, if it still fits.
 
 ## An entry
 
@@ -283,6 +286,17 @@ presentation for the log's address; under a grant, it needs the scope
   `approved` is. The deal is already over then.
 - **A stamped dispute also stops `ended`.** A dispute stamped before the
   delivery deadline holds the deal, as it does for `silence`.
+- **The log waits for the gate.** It takes `silence` and `ended` only once the
+  gate has handed in every line it stamped up to the deadline. The gate says so
+  every few seconds; after a restart of the log it has to say so again. Till
+  then they are refused as `held`. Otherwise a paymaster could be quicker than
+  the gate after an outage.
+- **A schedule is a year at most** for each delivery and each review.
+- **Who has no part in a deal** and tries to write to it is told there is no
+  such deal. A writer has at most four entries waiting for one deal; more are
+  refused as `too_many`.
+- **The same entry twice** means the same entry on the same assertion, whatever
+  warrant and certificates come with it.
 - **`failed` follows the same three entries as `paid`** (`acknowledgement`,
   `silence`, `ruling`).
 - **Which bodies have halves.** Only the kinds whose row above names a
@@ -332,7 +346,8 @@ presentation for the log's address; under a grant, it needs the scope
 - **States as the record names them**: `proposed`, `expired` (not accepted in
   time), `withdrawn` (taken back before that), `accepted`, `lapsed` (not approved within the hour), `declined`,
   `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has
-  passed; `silence` is due), `held`, `acknowledged`, `accepted_by_silence`,
+  passed; `silence` is due), `held` (a deadline has passed, and a dispute stamped
+  before it holds the deal), `acknowledged`, `accepted_by_silence`,
   `disputed`, `ruled`, `paid`.
 - **An issuer is not looked up for every request.** The record and the relay
   keep what they found about an issuer (its keys, or that a domain has none)

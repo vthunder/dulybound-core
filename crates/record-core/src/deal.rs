@@ -21,10 +21,15 @@ pub const APPROVAL_WINDOW_MS: u64 = 3600 * 1000;
 /// How long past a review deadline the log waits before it takes `silence`,
 /// for a stamped dispute to reach it.
 pub const SILENCE_GRACE_MS: u64 = 5 * 60 * 1000;
-/// How long a stamped dispute's place is held for the dispute itself.
+/// How long a stamped dispute's place is held for the dispute itself, from
+/// when the stamped line reached the log: while the log is away nobody can
+/// hand the dispute in.
 pub const HOLD_MS: u64 = 48 * 3600 * 1000;
 /// How long after a failed charge a debt may be declared.
 pub const UNPAID_AFTER_MS: u64 = 7 * 24 * 3600 * 1000;
+
+/// The longest a deal may give for a delivery, or for a review: a year.
+pub const MAX_WINDOW_SECS: u64 = 365 * 24 * 3600;
 
 /// The least a deal's contribution may be.
 pub const MIN_CONTRIBUTION_AMOUNT: f64 = 0.01;
@@ -87,20 +92,23 @@ fn refuse<T>(rule: &'static str, detail: impl Into<String>) -> Result<T, Refusal
     Err(Refusal { rule, detail: detail.into() })
 }
 
-/// Canonical JSON (RFC 8785) for what we write: sorted keys, no whitespace,
-/// an integral float as an integer. The same function deals use today.
+/// Canonical JSON (RFC 8785): names sorted by their UTF-16 units, no
+/// whitespace, numbers as ECMAScript writes them. A reader in JavaScript must
+/// come to the same bytes.
 #[must_use]
 pub fn canonical(v: &Value) -> String {
     match v {
         Value::Object(m) => {
             let mut keys: Vec<_> = m.keys().collect();
-            keys.sort();
+            keys.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
             let parts: Vec<String> = keys.iter().map(|k| format!("{}:{}", serde_json::to_string(k).expect("a string"), canonical(&m[*k]))).collect();
             format!("{{{}}}", parts.join(","))
         }
         Value::Array(a) => format!("[{}]", a.iter().map(canonical).collect::<Vec<_>>().join(",")),
-        Value::Number(n) => match n.as_f64() {
-            Some(f) if n.is_f64() && f.fract() == 0.0 && f.abs() < 1e15 => format!("{}", f as i64),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            // Whole numbers a double holds exactly.
+            (Some(i), _) if i.unsigned_abs() <= 1 << 53 => i.to_string(),
+            (_, Some(f)) if f.is_finite() => ryu_js::Buffer::new().format_finite(f).to_owned(),
             _ => n.to_string(),
         },
         other => serde_json::to_string(other).expect("a JSON value"),
@@ -202,6 +210,18 @@ pub struct Hold {
     /// The stamped line's hash: the dispute that fills the hold has it.
     pub hash: [u8; 32],
     pub filled: bool,
+    /// When the stamped line reached the log, by the log's clock. 0 in what
+    /// was written before this was kept: then the stamp's time stands for it.
+    #[serde(default)]
+    pub placed_ms: u64,
+}
+
+impl Hold {
+    /// The last moment the dispute may still be handed in.
+    #[must_use]
+    pub fn until_ms(&self) -> u64 {
+        self.time_ms.max(self.placed_ms).saturating_add(HOLD_MS)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,7 +272,8 @@ pub enum Status {
     /// The review deadline passed in silence; `silence` is due once
     /// `silence_ms` has come and no stamped dispute is held.
     Silent { silence_ms: u64 },
-    /// A stamped dispute holds the deal until `until_ms`.
+    /// The deadline passed, and a stamped dispute from before it holds the
+    /// deal until `until_ms`.
     Held { until_ms: u64 },
     Acknowledged,
     AcceptedBySilence,
@@ -320,8 +341,8 @@ impl Deal {
         }
         let num = |path: &str| full.private(path).and_then(Value::as_u64).ok_or_else(|| missing(path));
         let (deliver_secs, review_secs, max_revisions) = (num("/schedule/deliver_secs")?, num("/schedule/review_secs")?, num("/schedule/max_revisions")?);
-        if deliver_secs == 0 || review_secs == 0 || max_revisions > 10 {
-            return refuse("bad_schedule", "deliver_secs and review_secs are above 0; max_revisions is 0 to 10");
+        if !(1..=MAX_WINDOW_SECS).contains(&deliver_secs) || !(1..=MAX_WINDOW_SECS).contains(&review_secs) || max_revisions > 10 {
+            return refuse("bad_schedule", "deliver_secs and review_secs are above 0 and at most a year; max_revisions is 0 to 10");
         }
         let expires_at = num("/expires_at")?;
         if now_ms > expires_at.saturating_mul(1000) {
@@ -352,6 +373,13 @@ impl Deal {
         who == self.terms.payer || who == self.terms.payee
     }
 
+    /// Whether `who` may write to the deal at all: a party, or a service it
+    /// names now.
+    #[must_use]
+    pub fn has_part(&self, who: &str) -> bool {
+        self.is_party(who) || who == self.terms.paymaster || who == self.adjudicator
+    }
+
     fn other(&self, who: &str) -> &str {
         if who == self.terms.payer { &self.terms.payee } else { &self.terms.payer }
     }
@@ -361,23 +389,18 @@ impl Deal {
     pub fn deadline_ms(&self) -> Option<u64> {
         match self.phase {
             Phase::Proposed => Some(self.terms.expires_at.saturating_mul(1000)),
-            Phase::Accepted { at_ms } => Some(at_ms + APPROVAL_WINDOW_MS),
-            Phase::Awaiting { since_ms } => Some(since_ms + self.terms.deliver_secs * 1000),
-            Phase::Review { delivered_ms } => Some(delivered_ms + self.terms.review_secs * 1000),
+            Phase::Accepted { at_ms } => Some(at_ms.saturating_add(APPROVAL_WINDOW_MS)),
+            Phase::Awaiting { since_ms } => Some(since_ms.saturating_add(self.terms.deliver_secs.saturating_mul(1000))),
+            Phase::Review { delivered_ms } => Some(delivered_ms.saturating_add(self.terms.review_secs.saturating_mul(1000))),
             _ => None,
         }
     }
 
-    /// An unfilled hold that still stands at `now_ms`.
-    fn standing_hold(&self, now_ms: u64) -> Option<&Hold> {
-        self.holds.iter().find(|h| !h.filled && now_ms <= h.time_ms + HOLD_MS)
-    }
-
-    /// Whether a stamped dispute from before the current deadline holds the
-    /// deal at `now_ms`.
+    /// The stamped dispute from before the current deadline that holds the
+    /// deal at `now_ms`, if any does: of several the one that stands longest.
     fn held(&self, now_ms: u64) -> Option<&Hold> {
         let deadline = self.deadline_ms().unwrap_or(u64::MAX);
-        self.standing_hold(now_ms).filter(|h| h.time_ms <= deadline)
+        self.holds.iter().filter(|h| !h.filled && h.time_ms <= deadline && now_ms <= h.until_ms()).max_by_key(|h| h.until_ms())
     }
 
     /// Whether `e` fits the deal as it stands, at `now_ms`.
@@ -697,7 +720,31 @@ impl Deal {
 
     /// Notes a gate's stamped line for this deal: a place held for a dispute.
     pub fn hold(&mut self, time_ms: u64, hash: [u8; 32]) {
-        self.holds.push(Hold { time_ms, hash, filled: false });
+        self.hold_placed(time_ms, hash, time_ms);
+    }
+
+    /// As [`Self::hold`], for a line that reached the log at `placed_ms`.
+    pub fn hold_placed(&mut self, time_ms: u64, hash: [u8; 32], placed_ms: u64) {
+        self.holds.push(Hold { time_ms, hash, filled: false, placed_ms });
+    }
+
+    /// Takes one more entry at `now_ms`, whichever way it fits. `stamp` is
+    /// what a stamped line for this very entry would hold. A dispute with such
+    /// a line counts from the stamp; if the deal has moved on since, it is a
+    /// dispute like any other.
+    ///
+    /// # Errors
+    ///
+    /// As [`Deal::fill`] if a place was held for it, else as [`Deal::admit`];
+    /// the deal is then unchanged.
+    pub fn take(&mut self, full: &Full, stamp: Option<&[u8; 32]>, now_ms: u64) -> Result<(), Refusal> {
+        let place = stamp.filter(|_| full.entry.kind == Kind::Dispute).and_then(|s| self.holds.iter().position(|h| !h.filled && h.hash == *s));
+        let Some(i) = place else { return self.apply(full, now_ms) };
+        let hash = self.holds[i].hash;
+        let Err(no) = self.fill(full, &hash, now_ms) else { return Ok(()) };
+        self.apply(full, now_ms).map_err(|_| no)?;
+        self.holds[i].filled = true;
+        Ok(())
     }
 
     /// Fills a hold with its dispute, handed in at `now_ms`. The dispute
@@ -712,7 +759,7 @@ impl Deal {
         let e = &full.entry;
         let Some(i) = self.holds.iter().position(|h| !h.filled && h.hash == *hash) else { return refuse("no_hold", "no stamped line is held for that dispute") };
         let at = self.holds[i].time_ms;
-        if now_ms > at + HOLD_MS {
+        if now_ms > self.holds[i].until_ms() {
             return refuse("lapsed", "the stamped line's 48 hours have passed");
         }
         if e.kind != Kind::Dispute {
@@ -750,8 +797,10 @@ impl Deal {
             Phase::Declined => Status::Declined,
             Phase::Awaiting { .. } | Phase::Review { .. } => {
                 let deadline = self.deadline_ms().unwrap_or(u64::MAX);
-                if let Some(h) = self.held(now_ms) {
-                    return Status::Held { until_ms: h.time_ms + HOLD_MS };
+                // Before the deadline a held place changes nothing for anyone:
+                // the work, or the review, is still due.
+                if let Some(h) = self.held(now_ms).filter(|_| now_ms > deadline) {
+                    return Status::Held { until_ms: h.until_ms() };
                 }
                 match self.phase {
                     Phase::Awaiting { .. } if now_ms > deadline => Status::Missed,
@@ -1228,5 +1277,61 @@ mod tests {
         // The same details under another salt make another deal.
         let (body, _) = halves(terms()["public"].clone(), terms()["private"].clone(), &[8; 32]);
         assert_ne!(Entry { body, ..p.clone() }.digest(), p.digest());
+    }
+
+    /// AUDIT-2026-12: before the deadline a held place hides nothing; of
+    /// several the ones in time count, in whatever order they came.
+    #[test]
+    fn a_held_place_shows_once_the_deadline_passed_and_every_one_counts() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        let deadline = d.deadline_ms().unwrap();
+        d.hold(deadline + 1, [1; 32]);
+        d.hold(deadline - MIN, [2; 32]);
+        assert_eq!(d.status(deadline), Status::Review { review_by_ms: deadline });
+        assert_eq!(d.status(deadline + 1), Status::Held { until_ms: deadline - MIN + HOLD_MS });
+        assert_eq!(rule(d.admit(&e(Kind::Silence, PAY), deadline + SILENCE_GRACE_MS)), "held");
+    }
+
+    /// AUDIT-2026-12: the 48 hours start when the log has the line.
+    #[test]
+    fn an_outage_does_not_use_up_a_held_place() {
+        let mut d = approved();
+        d.apply(&e(Kind::Delivery, SELLER), T + 10 * MIN).unwrap();
+        let deadline = d.deadline_ms().unwrap();
+        let back = deadline + 3 * 24 * 3600_000;
+        d.hold_placed(deadline - MIN, [7; 32], back);
+        assert_eq!(rule(d.admit(&e(Kind::Silence, PAY), back + MIN)), "held");
+        let mut late = d.clone();
+        assert_eq!(late.take(&e(Kind::Dispute, BUYER), Some(&[7; 32]), back + HOLD_MS + 1).unwrap_err().rule, "lapsed");
+        d.take(&e(Kind::Dispute, BUYER), Some(&[7; 32]), back + HOLD_MS).unwrap();
+        assert!(matches!(d.phase, Phase::Disputed { at_ms, .. } if at_ms == deadline - MIN));
+        // One stored before this was kept reads as it did.
+        let old: Hold = serde_json::from_value(json!({ "time_ms": 5, "hash": vec![0; 32], "filled": false })).unwrap();
+        assert_eq!(old.until_ms(), 5 + HOLD_MS);
+    }
+
+    /// AUDIT-2026-12: no schedule reaches past the end of time.
+    #[test]
+    fn a_schedule_is_a_year_at_most_and_never_wraps() {
+        for (secs, says) in [(MAX_WINDOW_SECS, "ok"), (MAX_WINDOW_SECS + 1, "bad_schedule"), (18_446_744_073_709_552, "bad_schedule")] {
+            for which in ["deliver_secs", "review_secs"] {
+                let mut t = terms();
+                t["private"]["schedule"][which] = json!(secs);
+                assert_eq!(rule(Deal::open(&entry(Kind::Proposal, BUYER, t), T).map(|_| ())), says, "{which} {secs}");
+            }
+        }
+        let mut d = approved();
+        d.terms.deliver_secs = u64::MAX;
+        assert_eq!(d.deadline_ms(), Some(u64::MAX));
+    }
+
+    /// AUDIT-2026-12: the same bytes as js/test/record.test.mjs comes to.
+    #[test]
+    fn canonical_json_is_what_javascript_writes() {
+        let vectors: Vec<[String; 2]> = serde_json::from_str(include_str!("../../../js/test/fixtures/canonical.json")).unwrap();
+        for [given, wanted] in vectors {
+            assert_eq!(canonical(&serde_json::from_str(&given).unwrap()), wanted, "{given}");
+        }
     }
 }

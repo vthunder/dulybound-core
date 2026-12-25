@@ -233,3 +233,38 @@ async fn many_waiting_stamps_go_in_at_once() {
     assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
     assert!(w.line(2).await["receipt"].is_object());
 }
+
+/// AUDIT-2026-12: the log knows up to when it has all the gate stamped, also
+/// when that is nothing, and does not take it for so while a line is missing.
+#[tokio::test]
+async fn the_gate_says_up_to_when_the_log_has_all_its_stamps() {
+    let heard = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let log_url = format!("http://{}", listener.local_addr().unwrap());
+    let says = heard.clone();
+    let log = axum::Router::new().route("/v1/stamped", axum::routing::post(move |axum::Json(v): axum::Json<Value>| {
+        // Takes all but the first lot.
+        let first = says.lock().unwrap().len() == 1;
+        let n = v["lines"].as_array().unwrap().len();
+        says.lock().unwrap().push(v);
+        async move { axum::Json(json!({ "placed": n - usize::from(first), "not_placed": usize::from(first) })) }
+    }));
+    tokio::spawn(async move { axum::serve(listener, log).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let log_vkey = key("record.test/log", &[9; 32]).unwrap().verifier_key;
+    let gate = Gate::open(dir.path(), Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey, log_url, log_token: "t".into(), grace: Duration::from_secs(60), stamps_per_minute: 1000 }).unwrap();
+
+    let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
+    gate.hand_over().await;
+    for n in 0..600u32 {
+        let mut tag = [0; 32];
+        tag[..4].copy_from_slice(&n.to_be_bytes());
+        gate.stamp(tag, [1; 32]).unwrap().unwrap();
+    }
+    gate.hand_over().await;
+    gate.hand_over().await;
+    let heard = heard.lock().unwrap();
+    let seen: Vec<(usize, bool)> = heard.iter().map(|v| (v["lines"].as_array().unwrap().len(), v["until_ms"].is_u64())).collect();
+    assert_eq!(seen, [(0, true), (500, false), (100, false), (500, false), (100, true)]);
+    assert!(heard[0]["until_ms"].as_u64().unwrap() + 1 >= before);
+}

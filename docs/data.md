@@ -113,7 +113,7 @@ expires, goes unaccepted, is withdrawn or is declined never shows.
 
 ## Content
 
-Held in the store, encrypted under the deal key, which the store holds.
+Held in the store as it comes: whoever runs the store can read it.
 
 | Data | Who reads | Proposed | Personal data |
 |---|---|---|---|

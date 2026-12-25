@@ -52,6 +52,11 @@ const WAIT_MAX: u64 = 60;
 const ANSWER_WITHIN: Duration = Duration::from_secs(20);
 /// The most entries one answer of a feed holds.
 const PAGE: u64 = 50;
+/// The most entries one writer may have waiting for one deal's turn: a party
+/// that floods its deal must not push the other past a deadline.
+const WAITING_MAX: usize = 4;
+/// How many deals' locks are kept before those nobody holds are let go.
+const LOCKS_KEPT: usize = 256;
 
 pub struct Deals {
     sequencer: Sequencer,
@@ -59,6 +64,11 @@ pub struct Deals {
     verify: Verify,
     /// One writer at a time for each deal.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// How many entries of each writer wait for each deal's turn, or have it.
+    waiting: Mutex<HashMap<(String, String), usize>>,
+    /// Whether a gate stamps disputes for this log, so that a deadline counts
+    /// as passed in silence only once the gate has handed in what it stamped.
+    gated: bool,
     changed: tokio::sync::Notify,
     /// Entries (deal and number) that are in the log but do not fit their
     /// deal, found at start-up. Their deals take nothing more; feeds and
@@ -98,8 +108,29 @@ struct Admitted {
     person: String,
     /// None for a proposal.
     state: Option<Deal>,
-    /// The stamped line that holds a place for this dispute.
-    held: Option<[u8; 32]>,
+    /// What a stamped line that holds a place for this dispute has.
+    stamp: Option<[u8; 32]>,
+    /// The gate had handed in every line it stamped up to this time before
+    /// the deal's state was read.
+    stamps_until: u64,
+}
+
+/// A writer's place in the queue for a deal, given back when dropped.
+struct Queued {
+    deals: Arc<Deals>,
+    who: (String, String),
+}
+
+impl Drop for Queued {
+    fn drop(&mut self) {
+        let mut waiting = self.deals.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = waiting.get_mut(&self.who) {
+            *n -= 1;
+            if *n == 0 {
+                waiting.remove(&self.who);
+            }
+        }
+    }
 }
 
 /// Who may read a deal, as it stands: its parties, the services it names,
@@ -112,13 +143,21 @@ fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a st
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), admin_token: String::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), admin_token: String::new() }
     }
 
     /// Lets whoever has `token` retire an identity.
     #[must_use]
     pub fn with_admin(mut self, token: String) -> Self {
         self.admin_token = token;
+        self
+    }
+
+    /// Says that a gate hands in the disputes it stamped, and up to when it
+    /// has ([`Sequencer::stamps_until`]).
+    #[must_use]
+    pub fn with_gate(mut self) -> Self {
+        self.gated = true;
         self
     }
 
@@ -169,13 +208,48 @@ impl Deals {
         loop {
             let tag = stamp_tag(key, digest, state.holds.len() as u64);
             match self.sequencer.read(|l| l.find_stamped(&tag)) {
-                Ok(Some((_, line))) => {
-                    state.hold(line.time_ms, line.hash);
+                Ok(Some((index, line))) => {
+                    let placed = self.sequencer.read(|l| l.placed_ms(index)).ok().flatten().unwrap_or(line.time_ms);
+                    state.hold_placed(line.time_ms, line.hash, placed);
                     new = true;
                 }
                 _ => return new,
             }
         }
+    }
+
+    /// Whether `by` may write to the deal at all. To anyone who may not read
+    /// it either, it looks the same as a deal that does not exist.
+    fn has_part(&self, id: &str, state: &Deal, by: &str, who: &Who) -> Result<(), Refusal> {
+        if state.has_part(by) {
+            return Ok(());
+        }
+        match self.store().is_member(id, &[&who.actor, &who.person]) {
+            Ok(true) => Err(refusal("wrong_writer", format!("{by} has no part in this deal now"))),
+            Ok(false) => Err(refusal("no_deal", "there is no such deal")),
+            Err(e) => Err(refusal("unavailable", e.to_string())),
+        }
+    }
+
+    fn queue(self: &Arc<Self>, id: &str, by: &str) -> Result<Queued, Refusal> {
+        let who = (id.to_owned(), by.to_owned());
+        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = waiting.entry(who.clone()).or_default();
+        if *n >= WAITING_MAX {
+            return Err(refusal("too_many", "earlier entries of yours still wait for this deal; send this one again when they are answered"));
+        }
+        *n += 1;
+        Ok(Queued { deals: self.clone(), who })
+    }
+
+    /// The deal's lock. Those nobody holds or waits for are let go now and
+    /// then, or there would be one for every deal ever written to.
+    fn lock_of(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+        if locks.len() >= LOCKS_KEPT {
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        locks.entry(id.to_owned()).or_default().clone()
     }
 
     /// Takes a signed entry into its deal, or says why not. Once the entry is
@@ -190,7 +264,6 @@ impl Deals {
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
         let full = Full::open(signed, private)?;
-        let bytes = signed.bytes();
         let named = |path: &str| full.plain(path).and_then(Value::as_str).unwrap_or_default().to_owned();
         let (one, other) = if entry.kind == Kind::Proposal { (named("/parties/proposer"), named("/parties/acceptor")) } else { Default::default() };
         if self.store().is_retired(&[&who.actor, &who.person, &one, &other]).map_err(|e| down(&e))? {
@@ -203,8 +276,23 @@ impl Deals {
             (_, None) => return Err(refusal("bad_entry", "the entry names no deal")),
         };
 
-        let lock = self.locks.lock().unwrap_or_else(PoisonError::into_inner).entry(id.clone()).or_default().clone();
-        let one_writer = lock.lock_owned().await;
+        // Before it waits for its turn: whoever has no part in the deal, or
+        // has too much waiting already, takes nobody's time.
+        if entry.kind == Kind::Proposal {
+            Deal::open(&full, now_ms())?;
+        } else {
+            let found = self.store().deal(&id).map_err(|e| down(&e))?;
+            match found {
+                Some((_, Some(state))) => self.has_part(&id, &state, &entry.by, &who)?,
+                Some((_, None)) => {}
+                None => return Err(refusal("no_deal", "there is no such deal")),
+            }
+        }
+        let queued = self.queue(&id, &entry.by)?;
+        let one_writer = self.lock_of(&id).lock_owned().await;
+        // Read before the stamped lines are looked for: what the gate hands in
+        // after this may be missed below.
+        let stamps_until = self.sequencer.stamps_until();
 
         let known = self.store().deal(&id).map_err(|e| down(&e))?;
         let (key, mut state) = match (entry.kind, known, key) {
@@ -214,8 +302,11 @@ impl Deals {
             (_, Some((key, Some(state))), _) => (key, Some(state)),
             (_, _, _) => return Err(refusal("no_deal", "there is no such deal")),
         };
-        if state.is_some() && self.store().holds(&id, &bytes).map_err(|e| down(&e))? {
-            return Err(refusal("repeated", "the deal already holds this signed entry"));
+        if let Some(state) = &state {
+            self.has_part(&id, state, &entry.by, &who)?;
+            if self.store().repeats(&id, signed).map_err(|e| down(&e))? {
+                return Err(refusal("repeated", "the deal already holds this signed entry"));
+            }
         }
         if let Some(state) = &mut state {
             if self.holds(&key, &digest, state) {
@@ -223,16 +314,18 @@ impl Deals {
             }
         }
         // A dispute a stamped line holds a place for counts from the stamp.
-        let held = state.as_ref().filter(|_| entry.kind == Kind::Dispute).and_then(|s| {
-            let hash = stamp_commitment(&key, &entry.bytes());
-            s.holds.iter().any(|h| !h.filled && h.hash == hash).then_some(hash)
-        });
+        let stamp = (entry.kind == Kind::Dispute).then(|| stamp_commitment(&key, &entry.bytes()));
         let n = state.as_ref().map_or(0, |s| s.entries);
+        // What does not fit now is not written down first and then given to
+        // the log to refuse: that would hold the deal's turn for as long as
+        // the log gathers lines.
+        let deadline = self.waits_for_gate(state.as_ref(), entry.kind);
+        fits(state.as_ref(), &full, stamp.as_ref(), deadline, stamps_until, now_ms())?;
 
         let (deals, signed) = (self.clone(), signed.clone());
-        let entry = Admitted { id, digest, key, n, signed, full, person: who.person, state, held };
+        let entry = Admitted { id, digest, key, n, signed, full, person: who.person, state, stamp, stamps_until };
         let placing = tokio::spawn(async move {
-            let _one_writer = one_writer;
+            let _turn = (one_writer, queued);
             deals.place(entry).await
         });
         match tokio::time::timeout(ANSWER_WITHIN, placing).await {
@@ -241,20 +334,22 @@ impl Deals {
         }
     }
 
+    /// The deadline that must have passed in silence before an entry of this
+    /// kind counts, if a gate stamps disputes for this log.
+    fn waits_for_gate(&self, state: Option<&Deal>, kind: Kind) -> Option<u64> {
+        state.filter(|_| self.gated && matches!(kind, Kind::Silence | Kind::Ended)).and_then(Deal::deadline_ms)
+    }
+
     /// Hands an entry to the log and writes down what the log answers.
     async fn place(&self, a: Admitted) -> Result<Taken, Refusal> {
-        let Admitted { id, digest, key, n, signed, full, person, state, held } = a;
+        let Admitted { id, digest, key, n, signed, full, person, state, stamp, stamps_until } = a;
         let (entry, bytes) = (&full.entry, signed.bytes());
         let half = full.private.as_ref().map(canonical);
         let new = New { signed: &bytes, person: &person, private: half.as_deref(), public: entry.kind.is_public(), mark: mark(&signed.presentation) };
         self.store().keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| refusal("unavailable", e.to_string()))?;
         let check = {
-            let (full, state) = (full.clone(), state.clone());
-            Box::new(move |t: u64| match (&state, held) {
-                (Some(state), Some(hash)) => state.clone().fill(&full, &hash, t).map(|_| ()),
-                (Some(state), None) => state.admit(&full, t),
-                (None, _) => Deal::open(&full, t).map(|_| ()),
-            })
+            let (full, state, deadline) = (full.clone(), state.clone(), self.waits_for_gate(state.as_ref(), entry.kind));
+            Box::new(move |t: u64| fits(state.as_ref(), &full, stamp.as_ref(), deadline, stamps_until, t))
         };
         let (kind, hash) = if entry.kind.is_public() { (record_core::Kind::Public, line_hash(&signed)) } else { (record_core::Kind::Entry, commitment(&key, &bytes)) };
         let submission = Submission { kind, time_ms: None, tag: entry_tag(&key, &digest, n), hash, check: Some(check) };
@@ -271,10 +366,9 @@ impl Deals {
 
         // The line has its place, at the time the check passed for.
         let time_ms = placed.line.time_ms;
-        let state = match (state, held) {
-            (Some(mut s), Some(hash)) => s.fill(&full, &hash, time_ms).map(|_| s),
-            (Some(mut s), None) => s.apply(&full, time_ms).map(|()| s),
-            (None, _) => Deal::open(&full, time_ms),
+        let state = match state {
+            Some(mut s) => s.take(&full, stamp.as_ref(), time_ms).map(|()| s),
+            None => Deal::open(&full, time_ms),
         }
         .map_err(|e| {
             tracing::error!(deal = id, n, index = placed.index, "placed, but does not fit its deal; set aside: {e}");
@@ -315,11 +409,7 @@ impl Deals {
                     let digest = deal_digest(&p.deal).expect("checked above");
                     self.holds(&key, &digest, &mut s);
                     let hash = stamp_commitment(&key, &full.entry.bytes());
-                    if full.entry.kind == Kind::Dispute && s.holds.iter().any(|h| !h.filled && h.hash == hash) {
-                        s.fill(&full, &hash, line.time_ms).map(|_| s)
-                    } else {
-                        s.apply(&full, line.time_ms).map(|()| s)
-                    }
+                    s.take(&full, Some(&hash), line.time_ms).map(|()| s)
                 }
                 _ => Deal::open(&full, line.time_ms),
             };
@@ -369,8 +459,10 @@ impl Deals {
 
     fn view(&self, id: &str, after: Option<u64>) -> Result<Option<Value>, rusqlite::Error> {
         let Some((key, Some(mut state))) = self.store().deal(id)? else { return Ok(None) };
-        if deal_digest(id).is_some_and(|digest| self.holds(&key, &digest, &mut state)) {
-            self.store().save_state(id, &state)?;
+        // For this answer only. A read has no turn, and an entry may be taken
+        // meanwhile: to write the state here would undo it.
+        if let Some(digest) = deal_digest(id) {
+            self.holds(&key, &digest, &mut state);
         }
         let entries: Vec<Value> = self.store().entries(id, after)?.iter().map(|e| self.item(e)).collect();
         let now = now_ms();
@@ -482,6 +574,20 @@ impl Deals {
     }
 }
 
+/// Whether an entry fits its deal at `t`; without a state, whether it opens
+/// one. `deadline` must have passed with nothing stamped before it, and the
+/// gate has handed in what it stamped up to `stamps_until`.
+fn fits(state: Option<&Deal>, full: &Full, stamp: Option<&[u8; 32]>, deadline: Option<u64>, stamps_until: u64, t: u64) -> Result<(), Refusal> {
+    match state {
+        Some(state) => state.clone().take(full, stamp, t)?,
+        None => Deal::open(full, t).map(|_| ())?,
+    }
+    if deadline.is_some_and(|d| stamps_until <= d) {
+        return Err(refusal("held", "the gate has not yet handed in what it stamped up to the deadline; ask again shortly"));
+    }
+    Ok(())
+}
+
 fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Response {
     (status, Json(json!({ "error": error, "detail": detail.into() }))).into_response()
 }
@@ -492,6 +598,7 @@ fn refused(r: &Refusal) -> Response {
         "bad_presentation" | "bad_signature" | "wrong_signer" => StatusCode::UNAUTHORIZED,
         "no_scope" | "retired" => StatusCode::FORBIDDEN,
         "no_deal" => StatusCode::NOT_FOUND,
+        "too_many" => StatusCode::TOO_MANY_REQUESTS,
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::CONFLICT,
     };
@@ -598,7 +705,7 @@ struct Retire {
 
 async fn retire(State(deals): State<Arc<Deals>>, headers: HeaderMap, Json(b): Json<Retire>) -> Response {
     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if deals.admin_token.is_empty() || given != Some(deals.admin_token.as_str()) {
+    if !given.is_some_and(|g| crate::http::same_secret(g, &deals.admin_token)) {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "retiring an identity needs the admin token");
     }
     match deals.retire(&b.identity) {

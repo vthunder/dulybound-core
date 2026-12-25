@@ -101,6 +101,7 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!("RECORD_DEV is on: pinned issuers, no revocation checks");
             }
             let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?).with_admin(env("RECORD_ADMIN_TOKEN").unwrap_or_default());
+            let deals = if env("RECORD_GATE_TOKEN").is_some() { deals.with_gate() } else { deals };
             deals.repair()?;
             tracing::info!(audience, "taking entries");
             Some(std::sync::Arc::new(deals))
@@ -114,10 +115,12 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
     let running = app.sequencer.clone();
-    let serve = axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; });
+    let serve = axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(record_log::alone::told_to_stop());
     tokio::select! {
         served = async { serve.await } => Ok(served?),
         // Better to be started again than to answer and take nothing.
+        // Long reads would keep it from ending for up to a minute.
+        () = async { record_log::alone::told_to_stop().await; tokio::time::sleep(Duration::from_secs(2)).await } => Ok(()),
         () = running.stopped() => bail!("the task that places lines has ended"),
     }
 }

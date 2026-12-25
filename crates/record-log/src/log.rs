@@ -15,6 +15,7 @@
 //!    one readers see. Receipts are given against published states only.
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use base64::prelude::*;
@@ -106,14 +107,21 @@ impl Log {
                note BLOB NOT NULL,
                published INTEGER NOT NULL DEFAULT 0
              );
-             CREATE INDEX IF NOT EXISTS lines_tag ON lines (substr(line, 10, 32));",
+             CREATE INDEX IF NOT EXISTS lines_tag ON lines (substr(line, 10, 32));
+             CREATE INDEX IF NOT EXISTS lines_entries ON lines (idx) WHERE substr(line, 1, 1) <> x'02';",
         )?;
+        // Added after the first lines were written.
+        if !db.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('lines') WHERE name = 'placed_ms')", [], |r| r.get::<_, bool>(0))? {
+            db.execute_batch("ALTER TABLE lines ADD COLUMN placed_ms INTEGER")?;
+        }
         fs::create_dir_all(dir)?;
         let origin = {
             use tlog_checkpoint::CheckpointSigner;
             key.signer.name().as_str().to_owned()
         };
-        Ok(Self { db, dir: dir.to_owned(), key, origin })
+        let log = Self { db, dir: dir.to_owned(), key, origin };
+        log.mend_files()?;
+        Ok(log)
     }
 
     #[must_use]
@@ -145,12 +153,13 @@ impl Log {
     /// If the database fails; then no line was added.
     pub fn append(&mut self, lines: &[Line]) -> Result<u64> {
         let first = self.size()?;
+        let now = int(crate::clock::now_ms());
         let tx = self.db.transaction()?;
         for (i, line) in lines.iter().enumerate() {
             let n = first + i as u64;
             let bytes = line.to_bytes();
             let hashes = stored_hashes(n, &bytes, &Hashes(&tx))?;
-            tx.execute("INSERT INTO lines (idx, line) VALUES (?1, ?2)", params![int(n), bytes.as_slice()])?;
+            tx.execute("INSERT INTO lines (idx, line, placed_ms) VALUES (?1, ?2, ?3)", params![int(n), bytes.as_slice(), now])?;
             let at = stored_hash_index(0, n);
             for (j, h) in hashes.iter().enumerate() {
                 tx.execute("INSERT INTO hashes (idx, hash) VALUES (?1, ?2)", params![int(at + j as u64), h.0.as_slice()])?;
@@ -248,6 +257,29 @@ impl Log {
         Ok(b.and_then(|b| Line::from_bytes(&b)))
     }
 
+    /// When the line at `index` got its place, by this machine's clock: for a
+    /// stamped line not the time it carries. `None` for one from before this
+    /// was kept.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn placed_ms(&self, index: u64) -> Result<Option<u64>> {
+        let t: Option<Option<i64>> = self.db.query_row("SELECT placed_ms FROM lines WHERE idx = ?1", params![int(index)], |r| r.get(0)).optional()?;
+        Ok(t.flatten().map(|t| t as u64))
+    }
+
+    /// The time of the latest entry's line, 0 if there is none. Stamped lines
+    /// carry the gate's time and do not move the log's clock.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn last_entry_ms(&self) -> Result<u64> {
+        let b: Option<Vec<u8>> = self.db.query_row("SELECT line FROM lines WHERE substr(line, 1, 1) <> x'02' ORDER BY idx DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+        Ok(b.and_then(|b| Line::from_bytes(&b)).map_or(0, |l| l.time_ms))
+    }
+
     /// The last state that was signed, published or not.
     ///
     /// # Errors
@@ -298,7 +330,36 @@ impl Log {
 
     /// The tiles and entry bundles for the lines from `old` to `new`.
     fn write_tiles(&self, old: u64, new: u64) -> Result<()> {
-        for tile in TlogTile::new_tiles(old, new) {
+        self.write_these(TlogTile::new_tiles(old, new))
+    }
+
+    /// Writes again what readers of the published state would not find: files
+    /// a crash emptied, or that a restored copy lacks. Only lengths are
+    /// looked at.
+    fn mend_files(&self) -> Result<()> {
+        let Some(state) = self.published()? else { return Ok(()) };
+        let len = |path: &str| fs::metadata(self.dir.join(path)).map_or(0, |m| m.len());
+        let wrong: Vec<TlogTile> = TlogTile::new_tiles(0, state.size)
+            .into_iter()
+            .filter(|t| {
+                let width = u64::from(t.width());
+                len(&t.path()) != width * 32 || (t.level() == 0 && len(&t.with_data_path(PathElem::Entries).path()) != width * (LINE_LEN as u64 + 2))
+            })
+            .collect();
+        if !wrong.is_empty() {
+            tracing::warn!(tiles = wrong.len(), "public files were missing or cut short; writing them again");
+        }
+        self.write_these(wrong)?;
+        // A whole one may be of a later state than the database knows to be
+        // published: that one stays.
+        if fs::read(self.dir.join("checkpoint")).ok().is_none_or(|b| Note::from_bytes(&b).is_err()) {
+            self.write_file("checkpoint", &state.note)?;
+        }
+        Ok(())
+    }
+
+    fn write_these(&self, tiles: impl IntoIterator<Item = TlogTile>) -> Result<()> {
+        for tile in tiles {
             let data = tile.read_data(&Hashes(&self.db))?;
             self.write_file(&tile.path(), &data)?;
             if tile.level() == 0 {
@@ -317,15 +378,22 @@ impl Log {
         Ok(())
     }
 
-    /// Writes a public file whole or not at all.
+    /// Writes a public file whole or not at all, and to the disk before it
+    /// says so: a state that readers saw must have its tiles after a crash.
     fn write_file(&self, path: &str, data: &[u8]) -> Result<()> {
         let to = self.dir.join(path);
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent)?;
         }
         let tmp = to.with_extension("tmp");
-        fs::write(&tmp, data)?;
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(data)?;
+        file.sync_all()?;
         fs::rename(&tmp, &to)?;
+        #[cfg(unix)]
+        if let Some(parent) = to.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
         Ok(())
     }
 
@@ -521,5 +589,30 @@ mod tests {
         let again = log.sign_state(1_797_541_862_000).unwrap();
         assert_eq!(again.size, 6);
         assert_eq!(log.sign_state(1_797_541_863_000).unwrap(), again);
+    }
+
+    /// AUDIT-2026-12: what a crash emptied or a restored copy lacks is there
+    /// again after a start.
+    #[test]
+    fn public_files_that_were_lost_are_written_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        log.append(&(0..300).map(line).collect::<Vec<_>>()).unwrap();
+        let size = log.sign_state(9000).unwrap().size;
+        log.publish(size, &[]).unwrap();
+        let public = log.dir.clone();
+        let files = ["checkpoint", "tile/0/000", "tile/entries/000", "tile/0/001.p/44", "tile/entries/001.p/44", "tile/1/000.p/1"];
+        let whole: Vec<_> = files.iter().map(|f| fs::read(public.join(f)).unwrap()).collect();
+        drop(log);
+        fs::write(public.join("checkpoint"), b"").unwrap();
+        fs::write(public.join("tile/0/000"), b"").unwrap();
+        fs::write(public.join("tile/entries/000"), &whole[2][..100]).unwrap();
+        fs::remove_file(public.join("tile/entries/001.p/44")).unwrap();
+        fs::remove_dir_all(public.join("tile/1")).unwrap();
+        let log = open(dir.path());
+        for (f, was) in files.iter().zip(&whole) {
+            assert!(fs::read(public.join(f)).unwrap() == *was, "{f}");
+        }
+        assert!(log.receipt(7).is_ok());
     }
 }

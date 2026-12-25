@@ -136,3 +136,7 @@ test("a private half is salted, and so is a note", () => {
   assert.equal(stored.length, 32 + 18);
   assert.equal(noteText(stored), "redo the last page");
 });
+
+test("canonical JSON is the same bytes as in Rust", () => {
+  for (const [given, wanted] of JSON.parse(readFileSync(new URL("fixtures/canonical.json", import.meta.url), "utf8"))) assert.equal(canonical(JSON.parse(given)), wanted, given);
+});

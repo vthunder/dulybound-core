@@ -33,7 +33,7 @@ use record_core::{Hash, Kind, Line, LINE_LEN};
 use record_log::log::Log;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use signed_note::VerifierList;
 use tlog_checkpoint::CheckpointSigner;
 use tlog_witness::{serialize_add_checkpoint_response, validate_add_checkpoint_request, validate_checkpoint_transition, verify_trusted_checkpoint_signature, CheckpointState, CheckpointTransitionError, CONTENT_TYPE_TLOG_SIZE};
@@ -171,7 +171,14 @@ impl Gate {
 
     /// Stamped lines the log has not been seen to include.
     fn outstanding(&self) -> anyhow::Result<Vec<Line>> {
+        Ok(self.outstanding_now()?.0)
+    }
+
+    /// The same, and the time up to which these are all: nothing is stamped
+    /// while they are read.
+    fn outstanding_now(&self) -> anyhow::Result<(Vec<Line>, u64)> {
         let inner = self.inner();
+        let now = now_ms();
         let mut st = inner.db.prepare_cached("SELECT tag, hash, time_ms FROM stamps WHERE idx IS NULL ORDER BY time_ms")?;
         let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?;
         let mut out = Vec::new();
@@ -181,23 +188,29 @@ impl Gate {
                 out.push(Line { kind: Kind::Stamped, time_ms: time_ms as u64, tag, hash });
             }
         }
-        Ok(out)
+        // A stamp of this very millisecond may still come.
+        Ok((out, now.saturating_sub(1)))
     }
 
     /// Hands the log every stamped line the gate has not seen in it, whatever
-    /// the log answered before. Run this every few seconds.
+    /// the log answered before, and says up to when that is all: until then
+    /// the log takes no deadline as passed in silence. Run this every few
+    /// seconds, also with nothing to hand over.
     pub async fn hand_over(&self) {
         let _one = self.handing.lock().await;
-        let outstanding = match self.outstanding() {
+        let (outstanding, until) = match self.outstanding_now() {
             Ok(o) => o,
             Err(e) => return tracing::error!("reading the stamped lines: {e}"),
         };
         // Many at once: the gate signs nothing while an old one is missing, so
         // after an outage of the log everyone waits for the last of them.
-        for lines in outstanding.chunks(HAND_OVER) {
+        let chunks: Vec<&[Line]> = if outstanding.is_empty() { vec![&[]] } else { outstanding.chunks(HAND_OVER).collect() };
+        let mut all = true;
+        for (i, lines) in chunks.iter().enumerate() {
+            let last = i + 1 == chunks.len();
             let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms })).collect();
-            match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&json!({ "lines": lines })).send().await {
-                Ok(r) if r.status().is_success() => {}
+            match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&json!({ "lines": lines, "until_ms": (last && all).then_some(until) })).send().await {
+                Ok(r) if r.status().is_success() => all &= r.json::<Value>().await.is_ok_and(|v| v["not_placed"] == 0),
                 Ok(r) => tracing::warn!(status = r.status().as_u16(), lines = lines.len(), "the log did not take stamped lines"),
                 Err(e) => {
                     tracing::warn!(lines = lines.len(), "handing the log stamped lines: {e}");
