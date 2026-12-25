@@ -18,7 +18,7 @@
 //! is the same.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -42,6 +42,9 @@ use tlog_witness::{serialize_add_checkpoint_response, validate_add_checkpoint_re
 /// signing its states.
 pub const GRACE: Duration = Duration::from_secs(60);
 
+/// How many stamped lines go to the log in one request; it takes 1000.
+const HAND_OVER: usize = 500;
+
 pub struct Settings {
     /// The gate's name, URL-like.
     pub name: String,
@@ -63,12 +66,14 @@ pub struct Gate {
     http: reqwest::Client,
     /// One state is considered at a time.
     turn: tokio::sync::Mutex<()>,
+    /// Stamped lines are handed over by one caller at a time.
+    handing: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
 }
 
 struct Inner {
-    /// The gate's copy of the log's lines. Always as long as the last state
-    /// the gate signed.
+    /// The gate's copy of the log's lines: as long as the last state the gate
+    /// signed, once [`Gate::catch_up`] has run.
     copy: Log,
     db: Connection,
     recent_stamps: Vec<u64>,
@@ -108,15 +113,26 @@ impl Gate {
                idx INTEGER
              );",
         )?;
-        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(()), inner: Mutex::new(Inner { copy, db, recent_stamps: Vec::new() }) };
-        // A stop between taking lines and signing leaves lines unsigned for.
-        let signed = gate.signed()?.map_or(0, |s| s.size);
-        gate.inner().copy.truncate(signed)?;
+        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(()), handing: tokio::sync::Mutex::new(()), inner: Mutex::new(Inner { copy, db, recent_stamps: Vec::new() }) };
+        // What the gate signed is what counts. A stop between taking lines and
+        // signing leaves lines too many; a copy that does not hash to the
+        // state signed is of no use, and is taken again from the log.
+        if let Some(signed) = gate.signed()? {
+            let mut inner = gate.inner();
+            inner.copy.truncate(signed.size)?;
+            if inner.copy.size()? == signed.size && inner.copy.root(signed.size).ok() != Some(signed.hash) {
+                tracing::error!(size = signed.size, "the copy is not what this gate signed; taking it again");
+                inner.copy.truncate(0)?;
+            }
+        } else {
+            gate.inner().copy.truncate(0)?;
+        }
         Ok(gate)
     }
 
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().expect("the gate's lock")
+        // Also after a panic: what it writes it writes in transactions.
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[must_use]
@@ -171,15 +187,62 @@ impl Gate {
     /// Hands the log every stamped line the gate has not seen in it, whatever
     /// the log answered before. Run this every few seconds.
     pub async fn hand_over(&self) {
-        let Ok(outstanding) = self.outstanding() else { return };
-        for line in outstanding {
-            let body = json!({ "tag": hex::encode(line.tag), "hash": hex::encode(line.hash), "time_ms": line.time_ms });
-            match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&body).send().await {
+        let _one = self.handing.lock().await;
+        let outstanding = match self.outstanding() {
+            Ok(o) => o,
+            Err(e) => return tracing::error!("reading the stamped lines: {e}"),
+        };
+        // Many at once: the gate signs nothing while an old one is missing, so
+        // after an outage of the log everyone waits for the last of them.
+        for lines in outstanding.chunks(HAND_OVER) {
+            let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms })).collect();
+            match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&json!({ "lines": lines })).send().await {
                 Ok(r) if r.status().is_success() => {}
-                Ok(r) => tracing::warn!(status = r.status().as_u16(), "the log did not take a stamped line"),
-                Err(e) => tracing::warn!("handing the log a stamped line: {e}"),
+                Ok(r) => tracing::warn!(status = r.status().as_u16(), lines = lines.len(), "the log did not take stamped lines"),
+                Err(e) => {
+                    tracing::warn!(lines = lines.len(), "handing the log stamped lines: {e}");
+                    return;
+                }
             }
         }
+    }
+
+    /// Whether the gate can read and write what it keeps.
+    ///
+    /// # Errors
+    ///
+    /// If it cannot.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let inner = self.inner();
+        inner.copy.size()?;
+        // Takes the lock to write, and writes nothing.
+        inner.db.execute("DELETE FROM signed WHERE id = 0", [])?;
+        Ok(())
+    }
+
+    /// Brings the copy to the last state the gate signed. Lines taken for a
+    /// state it then did not sign are dropped; ones that are missing are
+    /// fetched from the log and must hash to the state signed.
+    async fn catch_up(&self, signed: Option<CheckpointState>) -> anyhow::Result<()> {
+        let to = signed.map_or(0, |s| s.size);
+        let mut have = self.inner().copy.size()?;
+        if have > to {
+            self.inner().copy.truncate(to)?;
+        }
+        let Some(signed) = signed.filter(|_| have < to) else { return Ok(()) };
+        tracing::warn!(have, to, "the copy is shorter than what this gate signed; taking the missing lines from the log");
+        while have < to {
+            // Kept as they come, so that a long way is not begun again.
+            let lines = self.fetch_some(have, to).await?;
+            have += lines.len() as u64;
+            self.inner().copy.append(&lines)?;
+        }
+        let mut inner = self.inner();
+        if inner.copy.root(to)? != signed.hash {
+            inner.copy.truncate(0)?;
+            anyhow::bail!("the log's lines do not hash to the state of size {to} this gate signed");
+        }
+        Ok(())
     }
 
     /// `add-checkpoint`: the log asks for the gate's signature on a state.
@@ -208,6 +271,10 @@ impl Gate {
             Err(e) => return text(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()),
         }
         let had = current.map_or(0, |c| c.size);
+        if let Err(e) = self.catch_up(current).await {
+            tracing::error!("the gate's copy of the log: {e}");
+            return text(StatusCode::INTERNAL_SERVER_ERROR, format!("the gate's copy of the log: {e}"));
+        }
 
         // Take the new lines, and check they are what the log signed for.
         if new.size > had {
@@ -254,7 +321,9 @@ impl Gate {
             Ok(s) => s,
             Err(e) => return self.refuse(had, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
-        if let Err(e) = self.inner().db.execute("INSERT INTO signed (id, size, hash) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET size = ?1, hash = ?2", params![int(new.size), new.hash.0.as_slice()]) {
+        // A variable of its own: refusing takes the lock again.
+        let kept = self.inner().db.execute("INSERT INTO signed (id, size, hash) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET size = ?1, hash = ?2", params![int(new.size), new.hash.0.as_slice()]);
+        if let Err(e) = kept {
             return self.refuse(had, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
         (StatusCode::OK, serialize_add_checkpoint_response(&[signature])).into_response()
@@ -270,17 +339,29 @@ impl Gate {
 
     async fn fetch(&self, from: u64, to: u64) -> anyhow::Result<Vec<Line>> {
         let mut lines = Vec::new();
-        let mut at = from;
-        while at < to {
-            let bytes = self.http.get(format!("{}/v1/lines?from={at}&to={to}", self.settings.log_url)).send().await?.error_for_status()?.bytes().await?;
-            anyhow::ensure!(!bytes.is_empty() && bytes.len() % LINE_LEN == 0, "the log sent {} bytes for lines {at} to {to}", bytes.len());
-            for chunk in bytes.chunks(LINE_LEN) {
-                lines.push(Line::from_bytes(chunk).ok_or_else(|| anyhow::anyhow!("line {at} is not a line"))?);
-                at += 1;
-            }
+        while from + (lines.len() as u64) < to {
+            lines.extend(self.fetch_some(from + lines.len() as u64, to).await?);
         }
-        anyhow::ensure!(at == to, "the log sent more lines than asked for");
         Ok(lines)
+    }
+
+    /// The log's lines from `at`, as many as it sends at once: one at least,
+    /// and none from `to` on.
+    async fn fetch_some(&self, at: u64, to: u64) -> anyhow::Result<Vec<Line>> {
+        let bytes = self.http.get(format!("{}/v1/lines?from={at}&to={to}", self.settings.log_url)).send().await?.error_for_status()?.bytes().await?;
+        anyhow::ensure!(!bytes.is_empty() && bytes.len() % LINE_LEN == 0, "the log sent {} bytes for lines {at} to {to}", bytes.len());
+        anyhow::ensure!((bytes.len() / LINE_LEN) as u64 <= to - at, "the log sent more lines than asked for");
+        bytes.chunks(LINE_LEN).zip(at..).map(|(chunk, n)| Line::from_bytes(chunk).ok_or_else(|| anyhow::anyhow!("line {n} is not a line"))).collect()
+    }
+}
+
+/// Well only if the gate can use what it keeps, and soon.
+async fn healthz(gate: std::sync::Arc<Gate>) -> Response {
+    let check = tokio::task::spawn_blocking(move || gate.check());
+    match tokio::time::timeout(Duration::from_secs(3), check).await {
+        Ok(Ok(Ok(()))) => "ok".into_response(),
+        Ok(Ok(Err(e))) => text(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        _ => text(StatusCode::SERVICE_UNAVAILABLE, "the gate is stuck"),
     }
 }
 
@@ -298,7 +379,7 @@ fn hex32(s: &str) -> Option<[u8; 32]> {
 
 pub fn router(gate: std::sync::Arc<Gate>) -> Router {
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(|State(g): State<std::sync::Arc<Gate>>| healthz(g)))
         .route("/v1/keys", get(|State(g): State<std::sync::Arc<Gate>>| async move { Json(json!({ "gate": g.verifier_key(), "log": g.settings.log_origin, "grace_secs": g.settings.grace.as_secs() })) }))
         .route("/add-checkpoint", post(|State(g): State<std::sync::Arc<Gate>>, body: Bytes| async move { g.add_checkpoint(&body).await }))
         .route(

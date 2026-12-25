@@ -1,14 +1,16 @@
 //! Turns submitted lines into published states.
 //!
-//! One task owns the order. It gathers what was submitted over a short
-//! interval, gives those lines their places, signs the new state, asks every
-//! countersigner for its signature, and publishes. A submitter is answered
-//! with its receipt once the state holding its line is published: about a
-//! second, and from then the line is final.
+//! One task owns the order, and does two things side by side. One gathers what
+//! was submitted over a short interval and gives those lines their places. The
+//! other signs the new state, asks every countersigner for its signature, and
+//! publishes. A submitter is answered with its receipt once the state holding
+//! its line is published: about a second, and from then the line is final.
 //!
 //! A line that has a place keeps it whatever happens next. If a countersigner
-//! does not answer, the state stays unpublished and is tried again with the
-//! next one; receipts wait.
+//! does not answer, or the state cannot be written, the state stays
+//! unpublished and is tried again; submitters learn their place, and receipts
+//! wait. No countersigner, however slow, holds up the next line's place: an
+//! entry's time is the time it was placed, and deadlines are read against it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -17,6 +19,7 @@ use std::time::Duration;
 use record_core::deal::Refusal;
 use record_core::{Kind, Line, Receipt};
 use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::clock::now_ms;
 use crate::log::{Log, LogError, State};
@@ -55,6 +58,25 @@ pub struct Placed {
 }
 
 type Reply = oneshot::Sender<Result<Placed, Rejected>>;
+
+/// How long a submitter waits for a receipt once its line has a place. After
+/// that it is told the place alone.
+const RECEIPT_WITHIN: Duration = Duration::from_secs(5);
+
+/// A line with a place, and who waits for its receipt.
+struct Waiting {
+    index: u64,
+    line: Line,
+    since: Instant,
+    reply: Reply,
+}
+
+/// Answers those `which` picks with their place and no receipt.
+fn answer_without_receipt(waiting: &mut Vec<Waiting>, which: impl Fn(&Waiting) -> bool) {
+    for w in waiting.extract_if(.., |w| which(w)) {
+        let _ = w.reply.send(Ok(Placed { index: w.index, line: w.line, receipt: None }));
+    }
+}
 
 #[derive(Clone)]
 pub struct Sequencer {
@@ -122,77 +144,104 @@ impl Sequencer {
     }
 }
 
-async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, options: Options) {
+async fn run(log: Arc<Mutex<Log>>, rx: mpsc::Receiver<(Submission, Reply)>, options: Options) {
+    let (placed, to_publish) = mpsc::unbounded_channel();
+    // In one task, so that if either fails both end, and the log is seen to
+    // have stopped.
+    tokio::select! {
+        () = place_all(&log, rx, options.gather, placed) => {}
+        () = publish_all(&log, to_publish, &options.witnesses) => {}
+    }
+}
+
+/// Gives lines their places as they come in.
+async fn place_all(log: &Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, gather: Duration, placed: mpsc::UnboundedSender<Waiting>) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        let until = Instant::now() + gather;
+        while let Ok(Some(s)) = tokio::time::timeout_at(until, rx.recv()).await {
+            batch.push(s);
+        }
+        for (index, line, reply) in place(&mut lock(log), batch) {
+            let _ = placed.send(Waiting { index, line, since: Instant::now(), reply });
+        }
+    }
+}
+
+/// Signs and publishes a new state whenever lines were placed, and tries
+/// again every two seconds while there is one that could not be published.
+async fn publish_all(log: &Arc<Mutex<Log>>, mut placed: mpsc::UnboundedReceiver<Waiting>, witnesses: &[Witness]) {
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client");
     // The size each countersigner last signed, as far as we know.
     let mut signed: HashMap<String, u64> = HashMap::new();
-    // Lines placed in a state that is not published yet, and who waits.
-    let mut waiting: Vec<(u64, Line, Reply)> = Vec::new();
+    let mut waiting: Vec<Waiting> = Vec::new();
     let mut retry = tokio::time::interval(Duration::from_secs(2));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     loop {
-        let mut batch: Vec<(Submission, Reply)> = Vec::new();
         tokio::select! {
-            first = rx.recv() => match first {
-                Some(s) => batch.push(s),
+            w = placed.recv() => match w {
+                Some(w) => waiting.push(w),
                 None => return,
             },
             // With nothing new, a state left unpublished is tried again.
-            _ = retry.tick(), if unpublished(&log) => {}
+            _ = retry.tick(), if unpublished(log) => {}
         }
-        if !batch.is_empty() {
-            let until = tokio::time::Instant::now() + options.gather;
-            while let Ok(Some(s)) = tokio::time::timeout_at(until, rx.recv()).await {
-                batch.push(s);
-            }
+        while let Ok(w) = placed.try_recv() {
+            waiting.push(w);
         }
 
-        // Place the lines and sign the state.
-        let state = {
-            let mut log = lock(&log);
-            waiting.extend(place(&mut log, batch));
-            log.sign_state(now_ms())
-        };
+        let state = lock(log).sign_state(now_ms());
         let state = match state {
             Ok(s) => s,
             Err(e) => {
                 tracing::error!("signing a state: {e}");
+                answer_without_receipt(&mut waiting, |_| true);
                 continue;
             }
         };
 
-        // Every countersigner signs, or the state is not published.
-        let mut signatures = Vec::new();
-        let mut missing = None;
-        for w in &options.witnesses {
-            match countersign(&log, &http, w, signed.entry(w.name().to_owned()).or_insert(0), &state).await {
-                Ok(sig) => signatures.push(sig),
-                Err(e) => {
-                    missing = Some(format!("{}: {e}", w.name()));
-                    break;
-                }
+        // Every countersigner signs, or the state is not published. Those who
+        // come meanwhile have their places, and do not wait for ever either.
+        let mut asking = std::pin::pin!(countersign_all(log, &http, witnesses, &mut signed, &state));
+        let mut overdue = tokio::time::interval(Duration::from_millis(500));
+        let signatures = loop {
+            tokio::select! {
+                done = &mut asking => break done,
+                Some(w) = placed.recv() => waiting.push(w),
+                _ = overdue.tick() => answer_without_receipt(&mut waiting, |w| w.since.elapsed() >= RECEIPT_WITHIN),
             }
-        }
-        if let Some(why) = missing {
-            tracing::warn!(size = state.size, "state not countersigned, so not published: {why}");
-            // Those waiting learn their place now; the receipt comes later.
-            for (index, line, reply) in waiting.drain(..) {
-                let _ = reply.send(Ok(Placed { index, line, receipt: None }));
+        };
+        let signatures = match signatures {
+            Ok(s) => s,
+            Err(why) => {
+                tracing::warn!(size = state.size, "state not countersigned, so not published: {why}");
+                answer_without_receipt(&mut waiting, |w| w.index < state.size);
+                continue;
             }
-            continue;
-        }
+        };
 
-        let mut log = lock(&log);
+        let mut log = lock(log);
         if let Err(e) = log.publish(state.size, &signatures) {
             tracing::error!(size = state.size, "publishing a state: {e}");
+            answer_without_receipt(&mut waiting, |w| w.index < state.size);
             continue;
         }
-        for (index, line, reply) in waiting.drain(..) {
-            let receipt = log.receipt(index).map_err(|e| tracing::error!(index, "receipt: {e}")).ok();
-            let _ = reply.send(Ok(Placed { index, line, receipt }));
+        for w in waiting.extract_if(.., |w| w.index < state.size) {
+            let receipt = log.receipt(w.index).map_err(|e| tracing::error!(w.index, "receipt: {e}")).ok();
+            let _ = w.reply.send(Ok(Placed { index: w.index, line: w.line, receipt }));
         }
     }
+}
+
+/// Every countersigner's signature on `state`, or why one is missing.
+async fn countersign_all(log: &Arc<Mutex<Log>>, http: &reqwest::Client, witnesses: &[Witness], signed: &mut HashMap<String, u64>, state: &State) -> Result<Vec<signed_note::NoteSignature>, String> {
+    let mut signatures = Vec::new();
+    for w in witnesses {
+        let from = signed.entry(w.name().to_owned()).or_insert(0);
+        signatures.push(countersign(log, http, w, from, state).await.map_err(|e| format!("{}: {e}", w.name()))?);
+    }
+    Ok(signatures)
 }
 
 /// Whether the log has lines that no published state covers.

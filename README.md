@@ -25,7 +25,7 @@ holding a deal can check.
 | `deploy/witness` | The witness: litewitness, as it comes |
 | `js` | `@dulybound/record`: check receipts and deals, sign and write entries, from Node |
 
-Staging: `record-staging.dulybound.org`, `witness-staging.dulybound.org`,
+Staging: `record-staging.dulybound.org`,
 `gate-staging.dulybound.org`. A push to main is checked, then staged there.
 
 ```

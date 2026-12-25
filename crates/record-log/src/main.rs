@@ -30,6 +30,7 @@ use std::time::Duration;
 use anyhow::{bail, Context};
 use rand::RngExt;
 use record_core::keys::key;
+use record_log::alone::alone;
 use record_log::deals::Deals;
 use record_log::http::{router, App};
 use record_log::signed::{Settings, Verify};
@@ -75,6 +76,7 @@ async fn main() -> anyhow::Result<()> {
         .filter_map(|w| w.trim().split_once(char::is_whitespace).map(|(_, k)| k.trim().to_owned()))
         .collect();
 
+    let _alone = alone(&data, Duration::from_secs(30))?;
     let key = key(&origin, &seed(&data.join("log.key"))?).map_err(|e| anyhow::anyhow!("RECORD_ORIGIN: {e}"))?;
     let public = data.join("public");
     let log = Log::open(&data.join("log.sqlite"), &public, key)?;

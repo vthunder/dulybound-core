@@ -20,7 +20,7 @@ struct World {
     gate_url: String,
     http: reqwest::Client,
     trust: Trust,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 /// A log whose only countersigner is a gate. `gate_token` is what the log
@@ -48,7 +48,7 @@ async fn start(token: &str, grace: Duration) -> World {
         .unwrap(),
     );
     tokio::spawn(async move { axum::serve(gate_listener, record_gate::router(gate)).await.unwrap() });
-    World { log_url, gate_url, http: reqwest::Client::new(), trust, _dir: dir }
+    World { log_url, gate_url, http: reqwest::Client::new(), trust, dir }
 }
 
 impl World {
@@ -151,4 +151,85 @@ async fn a_stamp_on_a_tag_the_log_holds_is_one_more_line() {
     assert!(last["receipt"].is_object(), "the gate stopped signing: {last}");
     // Two stamps, three entries: each stamped line went in once.
     assert_eq!(last["index"], 4);
+}
+
+impl World {
+    /// Changes a database of the gate's from beside it.
+    fn beside(&self, sql: &str) {
+        let db = rusqlite::Connection::open(self.dir.path().join("gate/gate.sqlite")).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        db.execute_batch(sql).unwrap();
+    }
+
+    fn copy(&self) -> Log {
+        Log::open(&self.dir.path().join("gate/copy.sqlite"), &self.dir.path().join("gate/copy"), key("gate.test/g", &GATE_SEED).unwrap()).unwrap()
+    }
+
+    /// Whether every line so far gets its receipt within some seconds.
+    async fn has_receipt(&self, index: u64) -> bool {
+        for _ in 0..80 {
+            if self.http.get(format!("{}/v1/receipt/{index}", self.log_url)).send().await.unwrap().status().is_success() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    async fn healthz(&self) -> u16 {
+        self.http.get(format!("{}/healthz", self.gate_url)).send().await.unwrap().status().as_u16()
+    }
+}
+
+/// AUDIT-2026-12: a write of the gate's that fails, as on a full disk, costs
+/// that signature and no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_failed_write_does_not_stop_the_gate() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    assert!(w.line(1).await["receipt"].is_object());
+    w.beside("CREATE TRIGGER full BEFORE UPDATE ON signed BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;");
+    let refused = w.line(2).await;
+    assert_eq!((refused["index"].as_u64(), refused["receipt"].is_null()), (Some(1), true), "{refused}");
+    assert_eq!(w.healthz().await, 200);
+    w.beside("DROP TRIGGER full;");
+    assert!(w.has_receipt(1).await);
+    assert!(w.line(3).await["receipt"].is_object());
+}
+
+/// AUDIT-2026-12: what the gate signed counts, and its copy follows: lines it
+/// lost it takes again, lines it did not sign for it drops.
+#[tokio::test]
+async fn a_copy_too_short_or_too_long_is_put_right() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    for n in 1..=5 {
+        assert!(w.line(n).await["receipt"].is_object());
+    }
+    for keep in [4, 0] {
+        w.copy().truncate(keep).unwrap();
+        assert!(w.line(10 + keep as u8).await["receipt"].is_object(), "{keep} lines kept");
+    }
+    let stray = record_core::Line { kind: Kind::Entry, time_ms: 1, tag: [99; 32], hash: [99; 32] };
+    w.copy().append(&[stray]).unwrap();
+    assert!(w.line(20).await["receipt"].is_object());
+    // The right length, and other lines: the log's lines do not fit onto it.
+    let size = w.copy().size().unwrap();
+    w.copy().truncate(size - 1).unwrap();
+    w.copy().truncate(2).unwrap();
+    w.copy().append(&[stray]).unwrap();
+    w.line(21).await;
+    assert!(w.has_receipt(size).await, "a wrong copy is taken again");
+}
+
+/// AUDIT-2026-12: stamps that wait while the log is away go in together.
+#[tokio::test]
+async fn many_waiting_stamps_go_in_at_once() {
+    let w = start("gate-token", Duration::from_millis(300)).await;
+    assert!(w.line(1).await["receipt"].is_object());
+    let many: String = (0..1200u32).map(|n| format!("INSERT INTO stamps (tag, hash, time_ms) VALUES (x'{n:064x}', x'{n:064x}', 1000);")).collect();
+    w.beside(&format!("BEGIN; {many} COMMIT;"));
+    let started = std::time::Instant::now();
+    assert_eq!(w.stamp(200).await.0, 200); // has the gate hand them over
+    assert!(w.has_receipt(1201).await);
+    assert!(started.elapsed() < Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(w.line(2).await["receipt"].is_object());
 }

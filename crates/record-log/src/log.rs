@@ -366,8 +366,10 @@ impl Log {
             }
         }
         let note = Note::new(signed.text(), &sigs).map_err(|e| LogError::Sign(e.to_string()))?.to_bytes();
-        self.db.execute("UPDATE states SET note = ?2, published = 1 WHERE size = ?1", params![int(size), note])?;
+        // The file first: a state counts as published only once readers can
+        // see it, and one that is not is tried again.
         self.write_file("checkpoint", &note)?;
+        self.db.execute("UPDATE states SET note = ?2, published = 1 WHERE size = ?1", params![int(size), note])?;
         Ok(State { size, time_ms: time_ms as u64, note })
     }
 

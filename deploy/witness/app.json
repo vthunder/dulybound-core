@@ -1,0 +1,15 @@
+{
+  "healthchecks": {
+    "web": [
+      {
+        "type": "startup",
+        "name": "answers",
+        "description": "Its own page answers; only the host can ask, as it is not on the internet",
+        "path": "/",
+        "attempts": 60,
+        "wait": 1,
+        "timeout": 5
+      }
+    ]
+  }
+}

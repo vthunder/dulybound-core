@@ -20,7 +20,8 @@
 //! the record's address.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -47,6 +48,8 @@ use crate::store::{New, Place, Store};
 pub const CONTENT_MAX: usize = 1024 * 1024;
 /// The longest a read waits for a new entry.
 const WAIT_MAX: u64 = 60;
+/// The longest a writer waits for an answer. The entry goes on without it.
+const ANSWER_WITHIN: Duration = Duration::from_secs(20);
 /// The most entries one answer of a feed holds.
 const PAGE: u64 = 50;
 
@@ -61,6 +64,8 @@ pub struct Deals {
     /// deal, found at start-up. Their deals take nothing more; feeds and
     /// every other deal go on.
     set_aside: Mutex<HashSet<(String, u64)>>,
+    /// Entries whose place, or whose refusal, the store could not write yet.
+    unwritten: AtomicUsize,
     /// Lets an operator retire an identity. Empty: off.
     admin_token: String,
 }
@@ -81,6 +86,22 @@ pub struct Taken {
     pub state: Deal,
 }
 
+/// An entry ready for the log, and the deal as it stood.
+struct Admitted {
+    id: String,
+    digest: [u8; 32],
+    key: [u8; 32],
+    n: u64,
+    signed: Signed,
+    full: Full,
+    /// The person the writer acts for.
+    person: String,
+    /// None for a proposal.
+    state: Option<Deal>,
+    /// The stamped line that holds a place for this dispute.
+    held: Option<[u8; 32]>,
+}
+
 /// Who may read a deal, as it stands: its parties, the services it names,
 /// and whoever has written to it or been written for.
 fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a str> {
@@ -91,7 +112,7 @@ fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a st
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), admin_token: String::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), admin_token: String::new() }
     }
 
     /// Lets whoever has `token` retire an identity.
@@ -102,11 +123,43 @@ impl Deals {
     }
 
     fn store(&self) -> std::sync::MutexGuard<'_, Store> {
-        self.store.lock().expect("the store's lock")
+        // Also after a panic: what it writes it writes in transactions.
+        self.store.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn set_aside(&self) -> std::sync::MutexGuard<'_, HashSet<(String, u64)>> {
-        self.set_aside.lock().expect("the set-aside entries' lock")
+        self.set_aside.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the store is behind the log: an answer of the log's could not be
+    /// written, and feeds wait for it.
+    #[must_use]
+    pub fn is_behind(&self) -> bool {
+        self.unwritten.load(Ordering::Relaxed) > 0
+    }
+
+    /// Writes what the log answered to the store, and does not give up: until
+    /// it is written every feed waits below that entry, and its deal takes
+    /// nothing. A full disk has room again some time.
+    async fn write_surely(&self, deal: &str, n: u64, write: impl Fn(&mut Store) -> crate::store::Result<()>) {
+        let mut behind = false;
+        loop {
+            // The lock is let go before the wait.
+            let done = write(&mut self.store());
+            match done {
+                Ok(()) => break,
+                Err(e) => tracing::error!(deal, n, "writing the log's answer to the store, to be tried again: {e}"),
+            }
+            if !behind {
+                behind = true;
+                self.unwritten.fetch_add(1, Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        if behind {
+            self.unwritten.fetch_sub(1, Ordering::Relaxed);
+            tracing::info!(deal, n, "the store has the log's answer now");
+        }
     }
 
     /// Notes in the deal's state the lines a gate stamped for it that have
@@ -125,13 +178,15 @@ impl Deals {
         }
     }
 
-    /// Takes a signed entry into its deal, or says why not.
+    /// Takes a signed entry into its deal, or says why not. Once the entry is
+    /// on its way to the log this goes on to the end, also if the caller goes
+    /// away.
     ///
     /// # Errors
     ///
     /// A refusal names the rule; `unavailable` means the log or the store
     /// failed and the entry may be sent again.
-    pub async fn submit(&self, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
+    pub async fn submit(self: &Arc<Self>, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
         let full = Full::open(signed, private)?;
@@ -148,8 +203,8 @@ impl Deals {
             (_, None) => return Err(refusal("bad_entry", "the entry names no deal")),
         };
 
-        let lock = self.locks.lock().expect("the locks' lock").entry(id.clone()).or_default().clone();
-        let _one_writer = lock.lock().await;
+        let lock = self.locks.lock().unwrap_or_else(PoisonError::into_inner).entry(id.clone()).or_default().clone();
+        let one_writer = lock.lock_owned().await;
 
         let known = self.store().deal(&id).map_err(|e| down(&e))?;
         let (key, mut state) = match (entry.kind, known, key) {
@@ -174,9 +229,25 @@ impl Deals {
         });
         let n = state.as_ref().map_or(0, |s| s.entries);
 
+        let (deals, signed) = (self.clone(), signed.clone());
+        let entry = Admitted { id, digest, key, n, signed, full, person: who.person, state, held };
+        let placing = tokio::spawn(async move {
+            let _one_writer = one_writer;
+            deals.place(entry).await
+        });
+        match tokio::time::timeout(ANSWER_WITHIN, placing).await {
+            Ok(done) => done.unwrap_or_else(|e| Err(down(&e))),
+            Err(_) => Err(refusal("unavailable", "the record is still writing this entry down; read the deal before sending it again")),
+        }
+    }
+
+    /// Hands an entry to the log and writes down what the log answers.
+    async fn place(&self, a: Admitted) -> Result<Taken, Refusal> {
+        let Admitted { id, digest, key, n, signed, full, person, state, held } = a;
+        let (entry, bytes) = (&full.entry, signed.bytes());
         let half = full.private.as_ref().map(canonical);
-        let new = New { signed: &bytes, person: &who.person, private: half.as_deref(), public: entry.kind.is_public(), mark: mark(&signed.presentation) };
-        self.store().keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| down(&e))?;
+        let new = New { signed: &bytes, person: &person, private: half.as_deref(), public: entry.kind.is_public(), mark: mark(&signed.presentation) };
+        self.store().keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| refusal("unavailable", e.to_string()))?;
         let check = {
             let (full, state) = (full.clone(), state.clone());
             Box::new(move |t: u64| match (&state, held) {
@@ -185,14 +256,12 @@ impl Deals {
                 (None, _) => Deal::open(&full, t).map(|_| ()),
             })
         };
-        let (kind, hash) = if entry.kind.is_public() { (record_core::Kind::Public, line_hash(signed)) } else { (record_core::Kind::Entry, commitment(&key, &bytes)) };
+        let (kind, hash) = if entry.kind.is_public() { (record_core::Kind::Public, line_hash(&signed)) } else { (record_core::Kind::Entry, commitment(&key, &bytes)) };
         let submission = Submission { kind, time_ms: None, tag: entry_tag(&key, &digest, n), hash, check: Some(check) };
         let placed = match self.sequencer.submit(submission).await {
             Ok(p) => p,
             Err(rejected) => {
-                if let Err(e) = self.store().forget(&id, n) {
-                    tracing::error!(deal = id, n, "forgetting a refused entry: {e}");
-                }
+                self.write_surely(&id, n, |store| store.forget(&id, n)).await;
                 return Err(match rejected {
                     Rejected::Refused(r) => r,
                     Rejected::Failed(e) => refusal("unavailable", e),
@@ -207,8 +276,13 @@ impl Deals {
             (Some(mut s), None) => s.apply(&full, time_ms).map(|()| s),
             (None, _) => Deal::open(&full, time_ms),
         }
-        .map_err(|e| refusal("unavailable", format!("a placed entry no longer fits: {e}")))?;
-        self.store().placed(&id, n, placed.index, time_ms, &state, &members(&state, &entry, &who.person)).map_err(|e| down(&e))?;
+        .map_err(|e| {
+            tracing::error!(deal = id, n, index = placed.index, "placed, but does not fit its deal; set aside: {e}");
+            self.set_aside().insert((id.clone(), n));
+            refusal("unavailable", format!("a placed entry no longer fits: {e}"))
+        })?;
+        let members = members(&state, entry, &person);
+        self.write_surely(&id, n, |store| store.placed(&id, n, placed.index, time_ms, &state, &members)).await;
         self.changed.notify_waiters();
         Ok(Taken { deal: id, n, index: placed.index, time_ms, line: placed.line.to_bytes().to_vec(), receipt: placed.receipt, state })
     }

@@ -18,6 +18,7 @@ use record_log::log::Log;
 use record_log::sequencer::{Options, Sequencer, Submission};
 use record_log::signed::{Settings, Signed, Verify};
 use record_log::store::{New, Store};
+use record_log::witness::Witness;
 use serde_json::{json, Value};
 
 const AUDIENCE: &str = "https://record.test";
@@ -102,9 +103,18 @@ impl World {
     }
 
     async fn open(dir: tempfile::TempDir, issuer: KeyPair) -> Self {
+        Self::with(dir, issuer, Duration::from_millis(10), Vec::new()).await
+    }
+
+    /// A record that gathers lines for `gather` before it places them.
+    async fn gathering(gather: Duration) -> Self {
+        Self::with(tempfile::tempdir().unwrap(), KeyPair::generate(), gather, Vec::new()).await
+    }
+
+    async fn with(dir: tempfile::TempDir, issuer: KeyPair, gather: Duration, witnesses: Vec<Witness>) -> Self {
         let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
-        let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: Vec::new() });
+        let sequencer = Sequencer::start(log, Options { gather, witnesses });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into()));
         deals.repair().unwrap();
@@ -720,6 +730,112 @@ async fn a_record_that_takes_no_more_lines_is_not_well() {
     assert!(w.sequencer.submit(broken).await.is_err());
     tokio::time::timeout(Duration::from_secs(5), w.sequencer.stopped()).await.unwrap();
     assert_eq!((w.status("/healthz").await, w.status("/v1/keys").await), (503, 200));
+}
+
+/// The record's own databases, from beside it: a trigger there makes one kind
+/// of write fail, as a full disk does.
+fn beside(w: &World, file: &str, sql: &str) {
+    let db = rusqlite::Connection::open(w.dir.path().join(file)).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute_batch(sql).unwrap();
+}
+
+/// AUDIT-2026-12: the line is in the log, and the store cannot take its place
+/// for a while. The record says so, and goes on by itself once it can.
+#[tokio::test]
+async fn an_entry_the_store_could_not_write_is_written_when_it_can() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    beside(&w, "store.sqlite", "CREATE TRIGGER full BEFORE UPDATE OF idx ON entries BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;");
+    let offer = proposal("a1");
+    let (first, ()) = tokio::join!(w.write(&buyer, &offer, Some(&[5; 32])), async {
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert_eq!(w.status("/healthz").await, 503);
+        beside(&w, "store.sqlite", "DROP TRIGGER full;");
+    });
+    assert_eq!(first.0, 200, "{}", first.1);
+    assert_eq!(w.status("/healthz").await, 200);
+    approved(&w, &buyer, &seller, &pay, "s1").await;
+    let (_, feed) = w.get(&buyer, "/v1/entries").await;
+    assert_eq!(feed["entries"].as_array().unwrap().len(), 4, "feeds stand still: {feed}");
+}
+
+/// AUDIT-2026-12: a refused entry the store cannot forget yet does not stay in
+/// its deal's way.
+#[tokio::test]
+async fn a_refused_entry_is_forgotten_when_it_can_be() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    beside(&w, "store.sqlite", "CREATE TRIGGER full BEFORE DELETE ON entries BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;");
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }));
+    let by_buyer = entry(Kind::Delivery, BUYER, Some(&id), json!({ "commitment": "sha256:dd" }));
+    let (refused, ()) = tokio::join!(w.write(&buyer, &by_buyer, None), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        beside(&w, "store.sqlite", "DROP TRIGGER full;");
+    });
+    assert_eq!((refused.0, &refused.1["error"]), (409, &json!("wrong_writer")));
+    assert_eq!(w.write(&seller, &delivery, None).await.0, 200);
+}
+
+/// AUDIT-2026-12: a writer who hangs up half way holds up neither the deal
+/// nor anyone's feed.
+#[tokio::test]
+async fn a_writer_who_hangs_up_leaves_nothing_half_done() {
+    let w = World::gathering(Duration::from_millis(300)).await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let hung_up = |by: &Agent, e: Draft| {
+        let signed = by.sign(&w.issuer, &e.entry);
+        w.http.post(format!("{}/v1/entries", w.url)).json(&signed).timeout(Duration::from_millis(150)).send()
+    };
+    // Refused later, and taken later.
+    assert!(hung_up(&buyer, entry(Kind::Delivery, BUYER, Some(&id), json!({ "commitment": "sha256:00" }))).await.is_err());
+    assert!(hung_up(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))).await.is_err());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let (_, deal) = w.get(&buyer, &format!("/v1/deals/{id}")).await;
+    assert_eq!((deal["entries"].as_array().unwrap().len(), &deal["status"]["state"]), (4, &json!("review")), "{deal}");
+    assert_eq!(w.write(&buyer, &entry(Kind::Acknowledgement, BUYER, Some(&id), json!({})), None).await.0, 200);
+    assert_eq!(w.get(&buyer, "/v1/entries").await.1["entries"].as_array().unwrap().len(), 5);
+}
+
+/// AUDIT-2026-12: a state whose file cannot be written is not published, its
+/// writer learns the place, and it goes out by itself once it can be.
+#[tokio::test]
+async fn a_state_that_could_not_be_written_is_written_when_it_can() {
+    let w = World::start().await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    let public = w.dir.path().join("public");
+    std::fs::create_dir(public.join("checkpoint.tmp")).unwrap();
+    let started = std::time::Instant::now();
+    let (status, got) = w.write(&buyer, &proposal("a1"), Some(&[5; 32])).await;
+    assert_eq!((status, got["index"].as_u64(), got["receipt"].is_null()), (200, Some(0), true), "{got}");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    std::fs::remove_dir(public.join("checkpoint.tmp")).unwrap();
+    // Nobody else writes.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(w.status("/v1/receipt/0").await, 200);
+    assert!(public.join("checkpoint").is_file());
+}
+
+/// AUDIT-2026-12: a countersigner that hangs costs receipts, not places: an
+/// entry's time stays the time it came.
+#[tokio::test]
+async fn a_countersigner_that_hangs_does_not_hold_up_places() {
+    let hangs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", hangs.local_addr().unwrap());
+    let witness = Witness::new(&url, &key("witness.test/w", &[2; 32]).unwrap().verifier_key).unwrap();
+    let w = World::with(tempfile::tempdir().unwrap(), KeyPair::generate(), Duration::from_millis(10), vec![witness]).await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    let answers = futures(6, async |i| {
+        tokio::time::sleep(Duration::from_millis(700 * i as u64)).await;
+        let (sent, started) = (chrono::Utc::now().timestamp_millis() as u64, std::time::Instant::now());
+        let (status, got) = w.write(&buyer, &proposal(&format!("h{i}")), Some(&[i as u8; 32])).await;
+        assert_eq!((status, got["receipt"].is_null()), (200, true), "{got}");
+        (got["time_ms"].as_u64().unwrap() - sent, started.elapsed())
+    })
+    .await;
+    assert!(answers.iter().all(|(late_ms, waited)| *late_ms < 1000 && *waited < Duration::from_secs(8)), "{answers:?}");
 }
 
 /// Runs `f` for 0 to `n` side by side.

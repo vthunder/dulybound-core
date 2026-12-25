@@ -5,7 +5,7 @@ What a client of the staging record needs. All of it is public.
 | What | Where |
 |---|---|
 | Record | https://record-staging.dulybound.org |
-| Witness | https://witness-staging.dulybound.org |
+| Witness | not on the internet: only the log asks it |
 | Gate | https://gate-staging.dulybound.org |
 | Relay | https://relay-staging.dulybound.org |
 | Index | https://index-staging.dulybound.org |

@@ -12,6 +12,7 @@
 //!
 //! For a gate, with the gate token: `POST /v1/stamped` hands in a line the
 //! gate stamped. Handing in the same line again answers with its place.
+//! `{"lines": [...]}` hands in up to 1000 at once.
 //!
 //! For operators, with the admin token: `POST /v1/lines` places a line as it
 //! is given. Parties do not write lines; they write entries, which the log
@@ -30,7 +31,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::ServeDir;
 
-use crate::sequencer::{Sequencer, Submission};
+use crate::sequencer::{Rejected, Sequencer, Submission};
 
 #[derive(Clone)]
 pub struct App {
@@ -48,9 +49,10 @@ fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Respons
 }
 
 pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, public_dir: PathBuf) -> Router {
+    let well = deals.clone();
     let deals = deals.map_or_else(Router::new, crate::deals::router);
     Router::new()
-        .route("/healthz", get(healthz))
+        .route("/healthz", get(move |State(app): State<App>| async move { healthz(&app, well.as_deref()) }))
         .route("/v1/keys", get(keys))
         .route("/v1/receipt/{index}", get(receipt))
         .route("/v1/lines", post(add_line).get(lines))
@@ -60,10 +62,14 @@ pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, publ
         .fallback_service(ServeDir::new(public_dir))
 }
 
-/// Well only if the log can be read and still takes lines.
-async fn healthz(State(app): State<App>) -> Response {
+/// Well only if the log can be read and still takes lines, and the store
+/// keeps up with it.
+fn healthz(app: &App, deals: Option<&crate::deals::Deals>) -> Response {
     if app.sequencer.is_stopped() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "stopped", "the log takes no lines");
+    }
+    if deals.is_some_and(crate::deals::Deals::is_behind) {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "behind", "the store cannot be written");
     }
     match app.sequencer.read(|l| l.size()) {
         Ok(_) => "ok".into_response(),
@@ -139,15 +145,47 @@ struct StampedLine {
     time_ms: u64,
 }
 
-async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<StampedLine>) -> Response {
+/// The most stamped lines handed in at once.
+const STAMPED_MAX: usize = 1000;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Stamped {
+    Many { lines: Vec<StampedLine> },
+    One(StampedLine),
+}
+
+async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<Stamped>) -> Response {
     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
     if app.gate_token.is_empty() || given != Some(app.gate_token.as_str()) {
         return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "handing in a stamped line needs the gate's token");
     }
-    let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
-        return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
+    let (one, lines) = match b {
+        Stamped::One(line) => (true, vec![line]),
+        Stamped::Many { lines } => (false, lines),
     };
-    match app.sequencer.submit(Submission { kind: Kind::Stamped, time_ms: Some(b.time_ms), tag, hash, check: None }).await {
+    if lines.len() > STAMPED_MAX {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request", format!("at most {STAMPED_MAX} lines at once"));
+    }
+    let mut submissions = Vec::with_capacity(lines.len());
+    for l in &lines {
+        let (Some(tag), Some(hash)) = (hex32(&l.tag), hex32(&l.hash)) else {
+            return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
+        };
+        submissions.push(Submission { kind: Kind::Stamped, time_ms: Some(l.time_ms), tag, hash, check: None });
+    }
+    // All at once, so that they share a state.
+    let mut tasks = tokio::task::JoinSet::new();
+    for s in submissions {
+        let sequencer = app.sequencer.clone();
+        tasks.spawn(async move { sequencer.submit(s).await });
+    }
+    let done = tasks.join_all().await;
+    if !one {
+        let placed = done.iter().filter(|d| d.is_ok()).count();
+        return Json(json!({ "placed": placed, "not_placed": done.len() - placed })).into_response();
+    }
+    match done.into_iter().next().unwrap_or_else(|| Err(Rejected::Failed("nothing was handed in".into()))) {
         Ok(p) => Json(json!({ "index": p.index, "time_ms": p.line.time_ms })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }

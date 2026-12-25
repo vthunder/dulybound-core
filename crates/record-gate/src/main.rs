@@ -43,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
     let data = PathBuf::from(env("GATE_DATA").unwrap_or_else(|| "data".into()));
     std::fs::create_dir_all(&data)?;
+    let _alone = record_log::alone::alone(&data, Duration::from_secs(30))?;
     let log = env("GATE_LOG").context("GATE_LOG is not set")?;
     let (log_origin, log_vkey) = log.trim().split_once(char::is_whitespace).context("GATE_LOG is \"<origin> <verifier key>\"")?;
     let settings = Settings {

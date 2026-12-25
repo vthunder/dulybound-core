@@ -7,7 +7,7 @@ does not use it until it is promoted.
 | What | Where | App on the host |
 |---|---|---|
 | Record | https://record.dulybound.org | `dulybound-record` |
-| Witness | https://witness.dulybound.org | `dulybound-witness` |
+| Witness | not on the internet: only the log asks it | `dulybound-witness` |
 | Gate | https://gate.dulybound.org | `dulybound-gate` |
 | Relay | https://relay.dulybound.org | `dulybound-relay` |
 | Index | https://index.dulybound.org | `dulybound-index` |
@@ -29,6 +29,18 @@ money until card payments exist.
 Never regenerate: `log.key` (record), `gate.key` (gate), `witness.pem`
 (witness), `service-keys.json` (paymaster, adjudicator), each in its app's
 `/data`. The index's `/data` can be deleted; it reads the record again.
+
+The witness signs any state that the log's key signed and that extends the
+last. So that nobody who gets hold of that key can have it sign a state of
+their own, only the log reaches it: over the host's private network
+`dulybound-record`, at `http://dulybound-witness.web:5000`
+(`RECORD_WITNESSES`). Its name and its key stay what they were.
+
+The record and the gate run one process at a time: a second one waits for the
+first to end, and gives up after 30 seconds. Their apps have
+`dokku checks:disable`, so that a deploy stops the old one before it starts
+the new one; without that a deploy fails, and the old one goes on.
+Deploy the record before the gate.
 
 nginx in front of the record and the relay allows large headers
 (`nginx.conf.d/headers.conf`), as on staging.

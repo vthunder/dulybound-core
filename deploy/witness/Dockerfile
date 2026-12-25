@@ -17,6 +17,9 @@ RUN apt-get update \
 COPY --from=build /go/bin/litewitness /go/bin/witnessctl /go/bin/liteagent /usr/local/bin/
 COPY deploy/witness/start.sh /usr/local/bin/start-witness
 RUN chmod +x /usr/local/bin/start-witness
+WORKDIR /app
+# Dokku reads its health check from here.
+COPY deploy/witness/app.json app.json
 ENV WITNESS_DATA=/data PORT=5000
 EXPOSE 5000
 CMD ["start-witness"]

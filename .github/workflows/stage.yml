@@ -2,7 +2,7 @@
 # the staging apps by image: the host never compiles.
 #
 #   record-log  ->  record-staging          record-staging.dulybound.org
-#   witness     ->  record-witness-staging  witness-staging.dulybound.org
+#   witness     ->  record-witness-staging  (not on the internet: only the log asks it)
 #   record-gate ->  record-gate-staging     gate-staging.dulybound.org
 #   relay       ->  relay-staging           relay-staging.dulybound.org
 #
@@ -36,7 +36,7 @@ jobs:
       matrix:
         include:
           - { image: record-log, app: record-staging, probe: "https://record-staging.dulybound.org/healthz" }
-          - { image: witness, app: record-witness-staging, probe: "https://witness-staging.dulybound.org/" }
+          - { image: witness, app: record-witness-staging, probe: "" }
           - { image: record-gate, app: record-gate-staging, probe: "https://gate-staging.dulybound.org/healthz" }
           - { image: relay, app: relay-staging, probe: "https://relay-staging.dulybound.org/healthz" }
     env:
@@ -99,8 +99,10 @@ jobs:
                  && echo "no-op: image digest unchanged (already deployed)" \
                  || { echo "$out" | tail -30; exit 1; }; }
           echo "$out" | tail -5
+      # The witness has no address outside the host: its own health check, which
+      # Dokku runs in the deploy, is what says that it answers.
       - name: Staging answers
-        if: ${{ vars.DOKKU_HOST != '' && steps.same.outputs.yes != 'true' }}
+        if: ${{ matrix.probe != '' && vars.DOKKU_HOST != '' && steps.same.outputs.yes != 'true' }}
         env:
           PROBE: ${{ matrix.probe }}
         run: |
