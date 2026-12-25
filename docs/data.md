@@ -137,6 +137,7 @@ None of this is public, in any version.
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
 | Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
 | Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days | the person | Yes: what was written, by whom and when |
+| Each deal an agent there read: its key and how it stood | the MCP server | the person | Yes: who deals with whom, for what. Kept so that a dispute can be stamped when the record is gone |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
 | Handle to sign-in email | Dulybound's issuer | Dulybound | Yes |
