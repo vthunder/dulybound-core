@@ -50,7 +50,7 @@ fn refuse(status: StatusCode, error: &str, detail: impl Into<String>) -> Respons
 pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, public_dir: PathBuf) -> Router {
     let deals = deals.map_or_else(Router::new, crate::deals::router);
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .route("/v1/keys", get(keys))
         .route("/v1/receipt/{index}", get(receipt))
         .route("/v1/lines", post(add_line).get(lines))
@@ -58,6 +58,17 @@ pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, publ
         .with_state(app)
         .merge(deals)
         .fallback_service(ServeDir::new(public_dir))
+}
+
+/// Well only if the log can be read and still takes lines.
+async fn healthz(State(app): State<App>) -> Response {
+    if app.sequencer.is_stopped() {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "stopped", "the log takes no lines");
+    }
+    match app.sequencer.read(|l| l.size()) {
+        Ok(_) => "ok".into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
 }
 
 async fn keys(State(app): State<App>) -> Response {
@@ -136,9 +147,6 @@ async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<S
     let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
         return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
     };
-    if let Ok(Some((index, line))) = app.sequencer.read(|l| l.find_tag(&tag, 0)) {
-        return Json(json!({ "index": index, "time_ms": line.time_ms })).into_response();
-    }
     match app.sequencer.submit(Submission { kind: Kind::Stamped, time_ms: Some(b.time_ms), tag, hash, check: None }).await {
         Ok(p) => Json(json!({ "index": p.index, "time_ms": p.line.time_ms })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),

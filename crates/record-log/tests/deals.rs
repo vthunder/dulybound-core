@@ -15,9 +15,9 @@ use record_core::{Receipt, Trust};
 use record_log::deals::Deals;
 use record_log::http::{router, App};
 use record_log::log::Log;
-use record_log::sequencer::{Options, Sequencer};
+use record_log::sequencer::{Options, Sequencer, Submission};
 use record_log::signed::{Settings, Signed, Verify};
-use record_log::store::Store;
+use record_log::store::{New, Store};
 use serde_json::{json, Value};
 
 const AUDIENCE: &str = "https://record.test";
@@ -87,24 +87,33 @@ struct World {
     http: reqwest::Client,
     issuer: KeyPair,
     trust: Trust,
-    _dir: tempfile::TempDir,
+    sequencer: Sequencer,
+    dir: tempfile::TempDir,
 }
 
 impl World {
     async fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        let issuer = KeyPair::generate();
+        Self::open(tempfile::tempdir().unwrap(), KeyPair::generate()).await
+    }
+
+    /// The record started again on the same files.
+    async fn restart(self) -> Self {
+        Self::open(self.dir, self.issuer).await
+    }
+
+    async fn open(dir: tempfile::TempDir, issuer: KeyPair) -> Self {
         let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
         let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: Vec::new() });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into()));
-        let app = App { sequencer, countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
+        deals.repair().unwrap();
+        let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let public = dir.path().join("public");
         tokio::spawn(async move { axum::serve(listener, router(app, Some(deals), public)).await.unwrap() });
-        Self { url, http: reqwest::Client::new(), issuer, trust, _dir: dir }
+        Self { url, http: reqwest::Client::new(), issuer, trust, sequencer, dir }
     }
 
     async fn write(&self, by: &Agent, e: &Draft, key: Option<&[u8; 32]>) -> (u16, Value) {
@@ -625,6 +634,92 @@ async fn a_service_follows_every_deal_that_names_it_from_one_cursor() {
     let (page, written) = tokio::join!(read(&seller, cursor, 20), write);
     assert_eq!((written.0, page.entries.len(), page.entries[0].read.entry.kind), (200, 1, Kind::Approved));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+impl World {
+    /// An entry the record had handed to the log, and stopped before it heard
+    /// of its place. Returns the place.
+    async fn left_in_flight(&self, by: &Agent, id: &str, key: &[u8; 32], n: u64, e: &Draft) -> u64 {
+        let bytes = by.sign(&self.issuer, &e.entry).bytes();
+        let new = New { signed: &bytes, person: &by.person, private: None, public: false, mark: [n as u8; 32] };
+        Store::open(&self.dir.path().join("store.sqlite")).unwrap().keep(id, n, &new, None).unwrap();
+        let tag = record_core::tags::entry_tag(key, &deal_digest(id).unwrap(), n);
+        self.sequencer.submit(Submission { kind: record_core::Kind::Entry, time_ms: None, tag, hash: commitment(key, &bytes), check: None }).await.unwrap().index
+    }
+
+    /// A line as the gate hands it in.
+    async fn stamped(&self, tag: [u8; 32]) {
+        let r = self.http.post(format!("{}/v1/stamped", self.url)).bearer_auth("gate-token").json(&json!({ "tag": hex::encode(tag), "hash": hex::encode([0; 32]), "time_ms": 1 })).send().await.unwrap();
+        assert!(r.status().is_success());
+    }
+
+    async fn key(&self, by: &Agent, id: &str) -> [u8; 32] {
+        let (_, deal) = self.get(by, &format!("/v1/deals/{id}")).await;
+        BASE64_URL_SAFE_NO_PAD.decode(deal["key"].as_str().unwrap()).unwrap().try_into().unwrap()
+    }
+
+    async fn status(&self, path: &str) -> u16 {
+        self.http.get(format!("{}{path}", self.url)).send().await.unwrap().status().as_u16()
+    }
+}
+
+/// AUDIT-2026-12: a gate stamps any tag it is asked to, so a stamped line can
+/// carry an entry's. The entry in flight is still the one found at start-up.
+#[tokio::test]
+async fn an_entry_in_flight_is_told_from_a_stamped_line_with_its_tag() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let key = w.key(&seller, &id).await;
+    w.stamped(record_core::tags::entry_tag(&key, &deal_digest(&id).unwrap(), 3)).await;
+    let index = w.left_in_flight(&seller, &id, &key, 3, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))).await;
+
+    let w = w.restart().await;
+    let (_, deal) = w.get(&seller, &format!("/v1/deals/{id}")).await;
+    assert_eq!((deal["entries"][3]["index"].as_u64(), &deal["status"]["state"]), (Some(index), &json!("review")), "{deal}");
+}
+
+/// AUDIT-2026-12: an entry in the log that does not fit its deal holds up
+/// that deal only: the record starts, and feeds and other deals go on.
+#[tokio::test]
+async fn an_entry_that_does_not_fit_is_set_aside_at_start_up() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let key = w.key(&seller, &id).await;
+    // Ended for a missed delivery, long before the delivery is due.
+    w.left_in_flight(&pay, &id, &key, 3, &entry(Kind::Ended, PAY, Some(&id), json!({ "reason": "missed" }))).await;
+
+    let w = w.restart().await;
+    let before = w.public("").await["entries"].as_array().unwrap().len();
+    approved(&w, &buyer, &seller, &pay, "s2").await;
+    assert!(w.public("").await["entries"].as_array().unwrap().len() > before, "feeds stand still");
+    // Its own deal takes nothing over it.
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await.0, 503);
+}
+
+/// AUDIT-2026-12: whatever numbers a stranger asks for, the log goes on.
+#[tokio::test]
+async fn lines_past_any_log_are_no_lines() {
+    let w = World::start().await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    for (from, to) in [(1 << 63, 0), (u64::MAX, u64::MAX), (0, u64::MAX)] {
+        let r = w.http.get(format!("{}/v1/lines?from={from}&to={to}", w.url)).send().await.unwrap();
+        assert_eq!((r.status().as_u16(), r.bytes().await.unwrap().len()), (200, 0));
+    }
+    assert_eq!(w.write(&buyer, &proposal("a1"), Some(&[5; 32])).await.0, 200);
+    assert_eq!(w.status("/healthz").await, 200);
+}
+
+/// AUDIT-2026-12: a record that can place no more lines says that it is not
+/// well (and `main` stops, to be started again); reads still answer.
+#[tokio::test]
+async fn a_record_that_takes_no_more_lines_is_not_well() {
+    let w = World::start().await;
+    let broken = Submission { kind: record_core::Kind::Entry, time_ms: None, tag: [1; 32], hash: [2; 32], check: Some(Box::new(|_| panic!("on purpose, with the log's lock held"))) };
+    assert!(w.sequencer.submit(broken).await.is_err());
+    tokio::time::timeout(Duration::from_secs(5), w.sequencer.stopped()).await.unwrap();
+    assert_eq!((w.status("/healthz").await, w.status("/v1/keys").await), (503, 200));
 }
 
 /// Runs `f` for 0 to `n` side by side.

@@ -135,3 +135,20 @@ async fn a_log_that_leaves_out_a_stamped_line_gets_no_more_signatures() {
     assert!(w.trust.verify(&receipt).is_ok());
     assert!(w.line(5).await["receipt"].is_object());
 }
+
+/// AUDIT-2026-12: anyone can have any tag stamped, also one the log holds or
+/// is about to. Such a stamp is a line of its own, and stops nothing.
+#[tokio::test]
+async fn a_stamp_on_a_tag_the_log_holds_is_one_more_line() {
+    let w = start("gate-token", Duration::from_millis(300)).await;
+    assert!(w.line(1).await["receipt"].is_object());
+    assert_eq!(w.stamp(1).await.0, 200); // in the log already
+    assert_eq!(w.stamp(2).await.0, 200); // the next entry's
+    assert!(w.line(2).await["index"].is_u64());
+    // Past the grace the gate still signs: it has seen both its lines.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let last = w.line(3).await;
+    assert!(last["receipt"].is_object(), "the gate stopped signing: {last}");
+    // Two stamps, three entries: each stamped line went in once.
+    assert_eq!(last["index"], 4);
+}

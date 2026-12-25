@@ -19,7 +19,7 @@
 //! Reads of a deal carry `Authorization: BrowserID <presentation>`, a presentation for
 //! the record's address.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -57,6 +57,10 @@ pub struct Deals {
     /// One writer at a time for each deal.
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     changed: tokio::sync::Notify,
+    /// Entries (deal and number) that are in the log but do not fit their
+    /// deal, found at start-up. Their deals take nothing more; feeds and
+    /// every other deal go on.
+    set_aside: Mutex<HashSet<(String, u64)>>,
     /// Lets an operator retire an identity. Empty: off.
     admin_token: String,
 }
@@ -87,7 +91,7 @@ fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a st
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), admin_token: String::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), admin_token: String::new() }
     }
 
     /// Lets whoever has `token` retire an identity.
@@ -101,14 +105,18 @@ impl Deals {
         self.store.lock().expect("the store's lock")
     }
 
+    fn set_aside(&self) -> std::sync::MutexGuard<'_, HashSet<(String, u64)>> {
+        self.set_aside.lock().expect("the set-aside entries' lock")
+    }
+
     /// Notes in the deal's state the lines a gate stamped for it that have
     /// reached the log: places held for a dispute. Says whether any was new.
     fn holds(&self, key: &[u8; 32], digest: &[u8; 32], state: &mut Deal) -> bool {
         let mut new = false;
         loop {
             let tag = stamp_tag(key, digest, state.holds.len() as u64);
-            match self.sequencer.read(|l| l.find_tag(&tag, 0)) {
-                Ok(Some((_, line))) if line.kind == record_core::Kind::Stamped => {
+            match self.sequencer.read(|l| l.find_stamped(&tag)) {
+                Ok(Some((_, line))) => {
                     state.hold(line.time_ms, line.hash);
                     new = true;
                 }
@@ -206,7 +214,9 @@ impl Deals {
     }
 
     /// At start-up: entries handed to the log before a stop. One whose line
-    /// is in the log is taken into its deal; the others are forgotten.
+    /// is in the log is taken into its deal; the others are forgotten. One
+    /// that is in the log and does not fit its deal is set aside and
+    /// reported: it holds up its own deal, not the record.
     ///
     /// # Errors
     ///
@@ -218,7 +228,7 @@ impl Deals {
                 let signed: Signed = serde_json::from_slice(&p.signed).ok()?;
                 let full = Full::open(&signed, p.private.as_deref().and_then(|h| serde_json::from_str(h).ok())).ok()?;
                 let tag = entry_tag(&p.key, &deal_digest(&p.deal)?, p.n);
-                let (index, line) = self.sequencer.read(|l| l.find_tag(&tag, 0)).ok()??;
+                let (index, line) = self.sequencer.read(|l| l.find_entry(&tag)).ok()??;
                 Some((full, index, line))
             })();
             let Some((full, index, line)) = found else {
@@ -238,8 +248,15 @@ impl Deals {
                     }
                 }
                 _ => Deal::open(&full, line.time_ms),
-            }
-            .map_err(|e| anyhow::anyhow!("deal {} entry {}: in the log, but does not fit: {e}", p.deal, p.n))?;
+            };
+            let state = match state {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::error!(deal = p.deal, n = p.n, index, "in the log, but does not fit its deal; set aside: {e}");
+                    self.set_aside().insert((p.deal, p.n));
+                    continue;
+                }
+            };
             self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &p.person))?;
             tracing::info!(deal = p.deal, n = p.n, index, "an entry placed before a stop is now in its deal");
         }
@@ -319,8 +336,11 @@ impl Deals {
     fn settled(&self, store: &Store) -> anyhow::Result<u64> {
         let mut below = self.sequencer.read(|l| l.published())?.map_or(0, |s| s.size);
         for p in store.pending()? {
+            if self.set_aside().contains(&(p.deal.clone(), p.n)) {
+                continue;
+            }
             let Some(digest) = deal_digest(&p.deal) else { continue };
-            if let Some((index, _)) = self.sequencer.read(|l| l.find_tag(&entry_tag(&p.key, &digest, p.n), 0))? {
+            if let Some((index, _)) = self.sequencer.read(|l| l.find_entry(&entry_tag(&p.key, &digest, p.n)))? {
                 below = below.min(index);
             }
         }

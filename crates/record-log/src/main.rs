@@ -111,6 +111,11 @@ async fn main() -> anyhow::Result<()> {
     let app = App { sequencer, countersigners, admin_token: env("RECORD_ADMIN_TOKEN").unwrap_or_default(), gate_token: env("RECORD_GATE_TOKEN").unwrap_or_default() };
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
-    axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;
-    Ok(())
+    let running = app.sequencer.clone();
+    let serve = axum::serve(listener, router(app, deals, public)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; });
+    tokio::select! {
+        served = async { serve.await } => Ok(served?),
+        // Better to be started again than to answer and take nothing.
+        () = running.stopped() => bail!("the task that places lines has ended"),
+    }
 }

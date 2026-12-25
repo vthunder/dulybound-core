@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use base64::prelude::*;
 use record_core::keys::Key;
-use record_core::{Hash, Line, Receipt, LINE_LEN};
+use record_core::{Hash, Kind, Line, Receipt, LINE_LEN};
 use rusqlite::{params, Connection, OptionalExtension};
 use signed_note::{Note, NoteSignature};
 use tlog_checkpoint::TreeWithTimestamp;
@@ -79,8 +79,10 @@ impl HashReader for Hashes<'_> {
     }
 }
 
+/// A number as the database takes it. One too large for it is past every
+/// line there can be, and finds nothing.
 fn int(n: u64) -> i64 {
-    i64::try_from(n).expect("the log is smaller than 2^63 lines")
+    i64::try_from(n).unwrap_or(i64::MAX)
 }
 
 impl Log {
@@ -196,17 +198,44 @@ impl Log {
         Ok(())
     }
 
-    /// The first line at or after `from` that carries `tag`.
+    /// The entry's line that carries `tag`. A tag alone does not say whose a
+    /// line is: a gate stamps any tag it is asked to, so a stamped line can
+    /// carry the tag an entry has or will have. Those are passed over.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn find_tag(&self, tag: &[u8; 32], from: u64) -> Result<Option<(u64, Line)>> {
-        let found: Option<(u64, Vec<u8>)> = self
-            .db
-            .query_row("SELECT idx, line FROM lines WHERE idx >= ?1 AND substr(line, 10, 32) = ?2 ORDER BY idx LIMIT 1", rusqlite::params![from as i64, tag.as_slice()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?)))
-            .optional()?;
-        Ok(found.and_then(|(i, bytes)| Line::from_bytes(&bytes).map(|l| (i, l))))
+    pub fn find_entry(&self, tag: &[u8; 32]) -> Result<Option<(u64, Line)>> {
+        self.find_tag(tag, |l| l.kind != Kind::Stamped)
+    }
+
+    /// The first line a gate stamped that carries `tag`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn find_stamped(&self, tag: &[u8; 32]) -> Result<Option<(u64, Line)>> {
+        self.find_tag(tag, |l| l.kind == Kind::Stamped)
+    }
+
+    /// The place of exactly this line.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn find_line(&self, line: &Line) -> Result<Option<u64>> {
+        Ok(self.find_tag(&line.tag, |l| l == line)?.map(|(i, _)| i))
+    }
+
+    fn find_tag(&self, tag: &[u8; 32], wanted: impl Fn(&Line) -> bool) -> Result<Option<(u64, Line)>> {
+        let mut st = self.db.prepare_cached("SELECT idx, line FROM lines WHERE substr(line, 10, 32) = ?1 ORDER BY idx")?;
+        let mut rows = st.query(params![tag.as_slice()])?;
+        while let Some(r) = rows.next()? {
+            if let Some(line) = Line::from_bytes(&r.get::<_, Vec<u8>>(1)?).filter(|l| wanted(l)) {
+                return Ok(Some((r.get::<_, i64>(0)? as u64, line)));
+            }
+        }
+        Ok(None)
     }
 
     /// The line at `index`.
@@ -364,7 +393,7 @@ impl Log {
 mod tests {
     use super::*;
     use record_core::keys::key;
-    use record_core::{Kind, ReceiptError, Trust};
+    use record_core::{ReceiptError, Trust};
     use tlog_checkpoint::{CheckpointSigner, CheckpointText};
     use tlog_core::{record_hash, verify_consistency_proof};
 

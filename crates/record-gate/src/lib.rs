@@ -105,7 +105,6 @@ impl Gate {
                tag BLOB PRIMARY KEY,
                hash BLOB NOT NULL,
                time_ms INTEGER NOT NULL,
-               handed INTEGER NOT NULL DEFAULT 0,
                idx INTEGER
              );",
         )?;
@@ -155,30 +154,28 @@ impl Gate {
     }
 
     /// Stamped lines the log has not been seen to include.
-    fn outstanding(&self) -> anyhow::Result<Vec<(Line, bool)>> {
+    fn outstanding(&self) -> anyhow::Result<Vec<Line>> {
         let inner = self.inner();
-        let mut st = inner.db.prepare_cached("SELECT tag, hash, time_ms, handed FROM stamps WHERE idx IS NULL ORDER BY time_ms")?;
-        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?, r.get::<_, bool>(3)?)))?;
+        let mut st = inner.db.prepare_cached("SELECT tag, hash, time_ms FROM stamps WHERE idx IS NULL ORDER BY time_ms")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let (tag, hash, time_ms, handed) = row?;
+            let (tag, hash, time_ms) = row?;
             if let (Ok(tag), Ok(hash)) = (tag.try_into(), hash.try_into()) {
-                out.push((Line { kind: Kind::Stamped, time_ms: time_ms as u64, tag, hash }, handed));
+                out.push(Line { kind: Kind::Stamped, time_ms: time_ms as u64, tag, hash });
             }
         }
         Ok(out)
     }
 
-    /// Hands the log every stamped line it has not acknowledged. Run this
-    /// every few seconds; a log that refuses is asked again.
+    /// Hands the log every stamped line the gate has not seen in it, whatever
+    /// the log answered before. Run this every few seconds.
     pub async fn hand_over(&self) {
         let Ok(outstanding) = self.outstanding() else { return };
-        for (line, _) in outstanding.into_iter().filter(|(_, handed)| !handed) {
+        for line in outstanding {
             let body = json!({ "tag": hex::encode(line.tag), "hash": hex::encode(line.hash), "time_ms": line.time_ms });
             match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&body).send().await {
-                Ok(r) if r.status().is_success() => {
-                    let _ = self.inner().db.execute("UPDATE stamps SET handed = 1 WHERE tag = ?1", params![line.tag.as_slice()]);
-                }
+                Ok(r) if r.status().is_success() => {}
                 Ok(r) => tracing::warn!(status = r.status().as_u16(), "the log did not take a stamped line"),
                 Err(e) => tracing::warn!("handing the log a stamped line: {e}"),
             }
@@ -237,11 +234,12 @@ impl Gate {
             Err(e) => return self.refuse(had, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         let mut missing = 0;
-        for (line, _) in outstanding {
-            let found = self.inner().copy.find_tag(&line.tag, 0).ok().flatten().filter(|(_, l)| *l == line);
+        for line in outstanding {
+            // This very line: others in the log may carry its tag.
+            let found = self.inner().copy.find_line(&line).ok().flatten();
             match found {
-                Some((index, _)) => {
-                    let _ = self.inner().db.execute("UPDATE stamps SET idx = ?2, handed = 1 WHERE tag = ?1", params![line.tag.as_slice(), int(index)]);
+                Some(index) => {
+                    let _ = self.inner().db.execute("UPDATE stamps SET idx = ?2 WHERE tag = ?1", params![line.tag.as_slice(), int(index)]);
                 }
                 None if now.saturating_sub(line.time_ms) > self.settings.grace.as_millis() as u64 => missing += 1,
                 None => {}

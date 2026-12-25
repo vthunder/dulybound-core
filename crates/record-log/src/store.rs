@@ -205,7 +205,7 @@ impl Store {
     /// If the database cannot be read.
     pub fn entries(&self, deal: &str, after: Option<u64>) -> Result<Vec<Stored>> {
         let mut st = self.db.prepare_cached("SELECT n, idx, time_ms, signed, person, private FROM entries WHERE deal = ?1 AND n >= ?2 AND idx IS NOT NULL ORDER BY n")?;
-        let from = after.map_or(0, |a| a + 1);
+        let from = after.map_or(0, |a| a.saturating_add(1));
         let rows = st.query_map(params![deal, int(from)], |r| {
             Ok(Stored { n: r.get::<_, i64>(0)? as u64, index: r.get::<_, Option<i64>>(1)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(2)?.map(|i| i as u64), signed: r.get(3)?, person: r.get(4)?, private: r.get(5)? })
         })?;

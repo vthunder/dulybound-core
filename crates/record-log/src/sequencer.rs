@@ -11,7 +11,7 @@
 //! next one; receipts wait.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use record_core::deal::Refusal;
@@ -62,6 +62,13 @@ pub struct Sequencer {
     log: Arc<Mutex<Log>>,
 }
 
+/// The log, also after a panic while somebody held it: everything it changes
+/// it changes in a database transaction, which the panic undid. One bad read
+/// must not stop the log for everyone.
+fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
+    log.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 pub struct Options {
     /// How long to gather submissions before signing a state.
     pub gather: Duration,
@@ -91,15 +98,27 @@ impl Sequencer {
         rx.await.map_err(|_| stopping())?
     }
 
+    /// Whether the task that places lines has ended. It never does of itself,
+    /// and without it the log takes nothing: only a restart helps.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    /// Waits until the task that places lines has ended.
+    pub async fn stopped(&self) {
+        self.tx.closed().await;
+    }
+
     /// Reads from and writes to the log outside the usual order of things:
     /// for repairs at start-up.
     pub fn with<T>(&self, f: impl FnOnce(&mut Log) -> T) -> T {
-        f(&mut self.log.lock().expect("the log's lock"))
+        f(&mut lock(&self.log))
     }
 
     /// Reads from the log.
     pub fn read<T>(&self, f: impl FnOnce(&Log) -> T) -> T {
-        f(&self.log.lock().expect("the log's lock"))
+        f(&lock(&self.log))
     }
 }
 
@@ -131,7 +150,7 @@ async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, 
 
         // Place the lines and sign the state.
         let state = {
-            let mut log = log.lock().expect("the log's lock");
+            let mut log = lock(&log);
             waiting.extend(place(&mut log, batch));
             log.sign_state(now_ms())
         };
@@ -164,8 +183,7 @@ async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, 
             continue;
         }
 
-        let log = log.lock().expect("the log's lock");
-        let mut log = log;
+        let mut log = lock(&log);
         if let Err(e) = log.publish(state.size, &signatures) {
             tracing::error!(size = state.size, "publishing a state: {e}");
             continue;
@@ -179,7 +197,7 @@ async fn run(log: Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, 
 
 /// Whether the log has lines that no published state covers.
 fn unpublished(log: &Arc<Mutex<Log>>) -> bool {
-    let log = log.lock().expect("the log's lock");
+    let log = lock(log);
     match (log.published(), log.size()) {
         (Ok(published), Ok(size)) => published.map_or(0, |s| s.size) != size,
         _ => true,
@@ -215,10 +233,29 @@ fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Repl
             let _ = reply.send(Err(Rejected::Refused(refusal)));
             continue;
         }
-        if s.kind != Kind::Stamped {
+        let line = Line { kind: s.kind, time_ms, tag: s.tag, hash: s.hash };
+        if s.kind == Kind::Stamped {
+            // A gate hands a line in until it sees it in the log, which takes
+            // it once: this very line, whatever else carries its tag.
+            match log.find_line(&line) {
+                Ok(Some(index)) => {
+                    let _ = reply.send(Ok(Placed { index, line, receipt: log.receipt(index).ok() }));
+                    continue;
+                }
+                Ok(None) if lines.contains(&line) => {
+                    let _ = reply.send(Err(Rejected::Failed("this line is being placed; ask again".into())));
+                    continue;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = reply.send(Err(Rejected::Failed(e.to_string())));
+                    continue;
+                }
+            }
+        } else {
             floor = time_ms;
         }
-        lines.push(Line { kind: s.kind, time_ms, tag: s.tag, hash: s.hash });
+        lines.push(line);
         replies.push(reply);
     }
     if lines.is_empty() {
@@ -250,9 +287,7 @@ fn last_entry_time(log: &Log, size: u64) -> Result<u64, LogError> {
 
 async fn countersign(log: &Arc<Mutex<Log>>, http: &reqwest::Client, w: &Witness, signed: &mut u64, state: &State) -> Result<signed_note::NoteSignature, WitnessError> {
     for _ in 0..3 {
-        let proof = log
-            .lock()
-            .expect("the log's lock")
+        let proof = lock(log)
             .consistency(*signed, state.size)
             .map_err(|e| WitnessError::Invalid(e.to_string()))?;
         match w.countersign(http, *signed, &proof, &state.note).await {
