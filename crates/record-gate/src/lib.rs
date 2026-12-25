@@ -5,10 +5,14 @@
 //!
 //! 1. the log signed it, and it extends the last state the gate signed;
 //! 2. the gate has fetched every line up to that state and they hash to it;
-//! 3. every line the gate stamped more than a minute ago is among them.
+//! 3. every line the gate stamped more than a minute ago is among them;
+//! 4. every stamped line among the new ones is one the gate stamped, and
+//!    every other is dated between the last state it signed and now.
 //!
 //! Anyone can ask the gate to stamp a line: a tag and a hash, to which the
-//! gate adds its time. The gate hands the line to the log. A log that will
+//! gate adds its time and its signature. Who signs in has a share of stamps
+//! that strangers cannot use up ([`limits`]). The gate hands the line to the
+//! log. A log that will
 //! not include it gets no more signatures from the gate, so it cannot
 //! publish anything, and everyone can see that it stopped.
 //!
@@ -17,30 +21,38 @@
 //! rather than being sent them (tlog-mirror's `add-entries`): what it checks
 //! is the same.
 
+pub mod limits;
+
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
 use record_core::keys::{key, verifier, Key};
-use record_core::{Hash, Kind, Line, LINE_LEN};
+use record_core::receipt::CLOCKS_MS;
+use record_core::{Hash, Kind, Line, Trust, LINE_LEN};
 use record_log::log::Log;
+use record_log::signed::Verify;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use signed_note::VerifierList;
 use tlog_checkpoint::CheckpointSigner;
+use limits::{Asker, Limits, Used};
 use tlog_witness::{serialize_add_checkpoint_response, validate_add_checkpoint_request, validate_checkpoint_transition, verify_trusted_checkpoint_signature, CheckpointState, CheckpointTransitionError, CONTENT_TYPE_TLOG_SIZE};
 
 /// How long the log has to include a stamped line before the gate stops
 /// signing its states.
 pub const GRACE: Duration = Duration::from_secs(60);
+
+/// How long checking who asks may take; then the asker counts as a stranger.
+const SIGN_IN_WITHIN: Duration = Duration::from_secs(8);
 
 /// How many stamped lines go to the log in one request; it takes 1000.
 const HAND_OVER: usize = 500;
@@ -56,8 +68,21 @@ pub struct Settings {
     /// Lets the gate hand the log its stamped lines.
     pub log_token: String,
     pub grace: Duration,
-    /// The most stamps taken in any one minute.
-    pub stamps_per_minute: u32,
+    pub limits: Limits,
+    /// Checks who asks for a stamp. `None`: everyone is a stranger.
+    pub sign_in: Option<Verify>,
+    /// Stamped lines at places before this one are taken for this gate's own
+    /// though it does not know them. Only for a gate that lost its data.
+    pub lost_stamps_below: u64,
+}
+
+/// What an asker signs in with, for the log's address: its access key signs
+/// the tag and hash ([`record_core::stamp::ask`]), so that nobody else can
+/// use it for another stamp.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SignIn {
+    pub presentation: String,
+    pub signature: String,
 }
 
 pub struct Gate {
@@ -68,6 +93,9 @@ pub struct Gate {
     turn: tokio::sync::Mutex<()>,
     /// Stamped lines are handed over by one caller at a time.
     handing: tokio::sync::Mutex<()>,
+    /// Rung when there is a line to hand over.
+    stamped: tokio::sync::Notify,
+    log: Trust,
     inner: Mutex<Inner>,
 }
 
@@ -76,7 +104,7 @@ struct Inner {
     /// signed, once [`Gate::catch_up`] has run.
     copy: Log,
     db: Connection,
-    recent_stamps: Vec<u64>,
+    used: Used,
 }
 
 fn now_ms() -> u64 {
@@ -98,7 +126,7 @@ impl Gate {
     pub fn open(dir: &Path, settings: Settings) -> anyhow::Result<Self> {
         std::fs::create_dir_all(dir)?;
         let key = key(&settings.name, &settings.seed).map_err(|e| anyhow::anyhow!("the gate's name: {e}"))?;
-        verifier(&settings.log_vkey).map_err(|e| anyhow::anyhow!("the log's verifier key: {e}"))?;
+        let log = Trust::new(&settings.log_vkey, &[]).map_err(|e| anyhow::anyhow!("the log's verifier key: {e}"))?;
         // The copy is kept with the log's own code; it signs nothing.
         let copy = Log::open(&dir.join("copy.sqlite"), &dir.join("copy"), record_core::keys::key(&settings.name, &settings.seed).map_err(|e| anyhow::anyhow!("{e}"))?)?;
         let db = Connection::open(dir.join("gate.sqlite"))?;
@@ -107,13 +135,30 @@ impl Gate {
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS signed (id INTEGER PRIMARY KEY CHECK (id = 1), size INTEGER NOT NULL, hash BLOB NOT NULL);
              CREATE TABLE IF NOT EXISTS stamps (
-               tag BLOB PRIMARY KEY,
+               tag BLOB NOT NULL,
                hash BLOB NOT NULL,
                time_ms INTEGER NOT NULL,
-               idx INTEGER
+               idx INTEGER,
+               PRIMARY KEY (tag, hash)
              );",
         )?;
-        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(()), handing: tokio::sync::Mutex::new(()), inner: Mutex::new(Inner { copy, db, recent_stamps: Vec::new() }) };
+        // Until 2026-12 a tag was stamped once, so that one party of a deal
+        // could take the place of the other's dispute.
+        if db.query_row("SELECT COUNT(*) FROM pragma_table_info('stamps') WHERE pk > 0", [], |r| r.get::<_, i64>(0))? == 1 {
+            db.execute_batch(
+                "BEGIN;
+                 ALTER TABLE stamps RENAME TO stamps_by_tag;
+                 CREATE TABLE stamps (tag BLOB NOT NULL, hash BLOB NOT NULL, time_ms INTEGER NOT NULL, idx INTEGER, PRIMARY KEY (tag, hash));
+                 INSERT INTO stamps SELECT tag, hash, time_ms, idx FROM stamps_by_tag;
+                 DROP TABLE stamps_by_tag;
+                 COMMIT;",
+            )?;
+        }
+        // When the log had signed the state, by its own word.
+        if !db.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('signed') WHERE name = 'time_ms')", [], |r| r.get::<_, bool>(0))? {
+            db.execute_batch("ALTER TABLE signed ADD COLUMN time_ms INTEGER")?;
+        }
+        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(()), handing: tokio::sync::Mutex::new(()), stamped: tokio::sync::Notify::new(), log, inner: Mutex::new(Inner { copy, db, used: Used::default() }) };
         // What the gate signed is what counts. A stop between taking lines and
         // signing leaves lines too many; a copy that does not hash to the
         // state signed is of no use, and is taken again from the log.
@@ -146,27 +191,56 @@ impl Gate {
     }
 
     /// Stamps a line: gives the tag and hash the gate's time, and keeps it
-    /// until the log has included it. Asking again for a tag already stamped
-    /// answers with the line as it was stamped.
+    /// until the log has included it. Asking again for the same two answers
+    /// with the line as it was stamped, and costs nothing. `None` when the
+    /// asker has no stamps left for now.
     ///
     /// # Errors
     ///
-    /// When too many stamps were asked for in the last minute.
-    pub fn stamp(&self, tag: [u8; 32], hash: [u8; 32]) -> anyhow::Result<Option<Line>> {
+    /// If the database fails.
+    pub fn stamp(&self, tag: [u8; 32], hash: [u8; 32], by: &Asker) -> anyhow::Result<Option<Line>> {
         let mut inner = self.inner();
-        let known: Option<(Vec<u8>, i64)> = inner.db.query_row("SELECT hash, time_ms FROM stamps WHERE tag = ?1", params![tag.as_slice()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-        if let Some((hash, time_ms)) = known {
-            let hash: [u8; 32] = hash.try_into().map_err(|_| anyhow::anyhow!("a stored hash is not 32 bytes"))?;
-            return Ok(Some(Line { kind: Kind::Stamped, time_ms: time_ms as u64, tag, hash }));
+        if let Some(time_ms) = stamped_at(&inner.db, &tag, &hash)? {
+            return Ok(Some(Line { kind: Kind::Stamped, time_ms, tag, hash }));
         }
         let now = now_ms();
-        inner.recent_stamps.retain(|t| now.saturating_sub(*t) < 60_000);
-        if inner.recent_stamps.len() >= self.settings.stamps_per_minute as usize {
+        if !inner.used.take(by, &self.settings.limits, now) {
             return Ok(None);
         }
-        inner.recent_stamps.push(now);
         inner.db.execute("INSERT INTO stamps (tag, hash, time_ms) VALUES (?1, ?2, ?3)", params![tag.as_slice(), hash.as_slice(), int(now)])?;
+        self.stamped.notify_one();
         Ok(Some(Line { kind: Kind::Stamped, time_ms: now, tag, hash }))
+    }
+
+    /// Who asks to have `tag` and `hash` stamped. A sign-in that does not
+    /// check, or cannot be checked now, leaves the asker a stranger: a gate
+    /// is there for when other things fail.
+    pub async fn asker(&self, address: String, sign_in: Option<&SignIn>, tag: &[u8; 32], hash: &[u8; 32]) -> Asker {
+        let (Some(s), Some(verify)) = (sign_in, &self.settings.sign_in) else { return Asker::Address(address) };
+        if !self.inner().used.may_check(&address, &self.settings.limits, now_ms()) {
+            return Asker::Address(address);
+        }
+        match tokio::time::timeout(SIGN_IN_WITHIN, verify.presentation(&s.presentation)).await {
+            Ok(Ok(who)) => {
+                let signed = BASE64_URL_SAFE_NO_PAD.decode(&s.signature).is_ok_and(|sig| who.access_key.verify(&record_core::stamp::ask(tag, hash), &sig).is_ok());
+                if signed && who.may("record:write") {
+                    return Asker::Person(who.person);
+                }
+            }
+            Ok(Err(e)) => tracing::warn!("a sign-in does not check: {e}"),
+            Err(_) => tracing::warn!("a sign-in could not be checked in time"),
+        }
+        Asker::Address(address)
+    }
+
+    /// Hands lines over as they are stamped, a few at once, and every three
+    /// seconds in any case. Runs for ever.
+    pub async fn keep_handing_over(&self) {
+        loop {
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.stamped.notified()).await;
+            self.hand_over().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
     }
 
     /// Stamped lines the log has not been seen to include.
@@ -208,7 +282,7 @@ impl Gate {
         let mut all = true;
         for (i, lines) in chunks.iter().enumerate() {
             let last = i + 1 == chunks.len();
-            let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms })).collect();
+            let lines: Vec<_> = lines.iter().map(|l| json!({ "tag": hex::encode(l.tag), "hash": hex::encode(l.hash), "time_ms": l.time_ms, "signature": BASE64_STANDARD.encode(self.key.stamp(l)) })).collect();
             match self.http.post(format!("{}/v1/stamped", self.settings.log_url)).bearer_auth(&self.settings.log_token).json(&json!({ "lines": lines, "until_ms": (last && all).then_some(until) })).send().await {
                 Ok(r) if r.status().is_success() => all &= r.json::<Value>().await.is_ok_and(|v| v["not_placed"] == 0),
                 Ok(r) => tracing::warn!(status = r.status().as_u16(), lines = lines.len(), "the log did not take stamped lines"),
@@ -270,6 +344,16 @@ impl Gate {
             return text(StatusCode::FORBIDDEN, "the state is not signed by the log");
         }
 
+        // The log says when it signed. Were that hours ago, or ahead, the
+        // lines that follow could be dated so too.
+        let log_time = match self.log.open_state(&note.to_bytes()) {
+            Ok((_, signed_at)) => signed_at.first().map_or(0, |(_, at)| *at),
+            Err(e) => return text(StatusCode::FORBIDDEN, e.to_string()),
+        };
+        if log_time.abs_diff(now_ms()) > CLOCKS_MS {
+            return text(StatusCode::FORBIDDEN, "the state was not signed just now, by this gate's clock");
+        }
+
         let _turn = self.turn.lock().await;
         let current = match self.signed() {
             Ok(c) => c,
@@ -295,6 +379,14 @@ impl Gate {
                 Ok(l) => l,
                 Err(e) => return text(StatusCode::BAD_GATEWAY, format!("fetching the log's lines: {e}")),
             };
+            match self.not_as_it_was(&lines, had) {
+                Ok(None) => {}
+                Ok(Some(why)) => {
+                    tracing::error!(from = had, to = new.size, "not signing: {why}");
+                    return text(StatusCode::FORBIDDEN, why);
+                }
+                Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            }
             let taken = (|| {
                 let mut inner = self.inner();
                 inner.copy.append(&lines)?;
@@ -319,7 +411,7 @@ impl Gate {
             let found = self.inner().copy.find_line(&line).ok().flatten();
             match found {
                 Some(index) => {
-                    let _ = self.inner().db.execute("UPDATE stamps SET idx = ?2 WHERE tag = ?1", params![line.tag.as_slice(), int(index)]);
+                    let _ = self.inner().db.execute("UPDATE stamps SET idx = ?3 WHERE tag = ?1 AND hash = ?2", params![line.tag.as_slice(), line.hash.as_slice(), int(index)]);
                 }
                 None if now.saturating_sub(line.time_ms) > self.settings.grace.as_millis() as u64 => missing += 1,
                 None => {}
@@ -335,11 +427,35 @@ impl Gate {
             Err(e) => return self.refuse(had, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
         // A variable of its own: refusing takes the lock again.
-        let kept = self.inner().db.execute("INSERT INTO signed (id, size, hash) VALUES (1, ?1, ?2) ON CONFLICT (id) DO UPDATE SET size = ?1, hash = ?2", params![int(new.size), new.hash.0.as_slice()]);
+        let kept = self.inner().db.execute("INSERT INTO signed (id, size, hash, time_ms) VALUES (1, ?1, ?2, ?3) ON CONFLICT (id) DO UPDATE SET size = ?1, hash = ?2, time_ms = ?3", params![int(new.size), new.hash.0.as_slice(), int(log_time)]);
         if let Err(e) = kept {
             return self.refuse(had, StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
         (StatusCode::OK, serialize_add_checkpoint_response(&[signature])).into_response()
+    }
+
+    /// What is wrong with the log's lines from `first` on, which follow the
+    /// last state this gate signed: a stamp that is not this gate's, or a
+    /// time at which the line cannot have been placed.
+    fn not_as_it_was(&self, lines: &[Line], first: u64) -> anyhow::Result<Option<String>> {
+        let inner = self.inner();
+        let before: Option<i64> = inner.db.query_row("SELECT time_ms FROM signed WHERE id = 1", [], |r| r.get(0)).optional()?.flatten();
+        // Placed after the log signed the state before, and in order.
+        let from = before.map_or(0, |t| (t as u64).saturating_sub(CLOCKS_MS));
+        let (mut last, until) = (inner.copy.last_entry_ms()?, now_ms() + CLOCKS_MS);
+        for (line, index) in lines.iter().zip(first..) {
+            if line.kind == Kind::Stamped {
+                if index >= self.settings.lost_stamps_below && stamped_at(&inner.db, &line.tag, &line.hash)? != Some(line.time_ms) {
+                    return Ok(Some(format!("line {index} is stamped, and not by this gate")));
+                }
+                continue;
+            }
+            if line.time_ms < last.max(from) || line.time_ms > until {
+                return Ok(Some(format!("line {index} is dated {}, when it cannot have been placed", line.time_ms)));
+            }
+            last = line.time_ms;
+        }
+        Ok(None)
     }
 
     /// Refuses a state, dropping the lines taken for it.
@@ -368,6 +484,12 @@ impl Gate {
     }
 }
 
+/// When this gate stamped these two, if it did.
+fn stamped_at(db: &Connection, tag: &[u8; 32], hash: &[u8; 32]) -> rusqlite::Result<Option<u64>> {
+    let at: Option<i64> = db.query_row("SELECT time_ms FROM stamps WHERE tag = ?1 AND hash = ?2", params![tag.as_slice(), hash.as_slice()], |r| r.get(0)).optional()?;
+    Ok(at.map(|t| t as u64))
+}
+
 /// Well only if the gate can use what it keeps, and soon.
 async fn healthz(gate: std::sync::Arc<Gate>) -> Response {
     let check = tokio::task::spawn_blocking(move || gate.check());
@@ -384,6 +506,8 @@ struct Stamp {
     tag: String,
     /// 32 bytes, hex.
     hash: String,
+    #[serde(flatten)]
+    sign_in: Option<SignIn>,
 }
 
 fn hex32(s: &str) -> Option<[u8; 32]> {
@@ -397,17 +521,18 @@ pub fn router(gate: std::sync::Arc<Gate>) -> Router {
         .route("/add-checkpoint", post(|State(g): State<std::sync::Arc<Gate>>, body: Bytes| async move { g.add_checkpoint(&body).await }))
         .route(
             "/v1/stamp",
-            post(|State(g): State<std::sync::Arc<Gate>>, Json(b): Json<Stamp>| async move {
+            post(|State(g): State<std::sync::Arc<Gate>>, headers: HeaderMap, Json(b): Json<Stamp>| async move {
                 let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
                     return (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_request", "detail": "tag and hash are 32 bytes each, in hex" }))).into_response();
                 };
-                match g.stamp(tag, hash) {
+                let address = limits::address(headers.get_all("x-forwarded-for").iter().next_back().and_then(|v| v.to_str().ok()));
+                let by = g.asker(address, b.sign_in.as_ref(), &tag, &hash).await;
+                let signed_in = matches!(by, Asker::Person(_));
+                match g.stamp(tag, hash, &by) {
                     Ok(Some(line)) => {
-                        let again = g.clone();
-                        tokio::spawn(async move { again.hand_over().await });
-                        Json(json!({ "time_ms": line.time_ms, "line": BASE64_STANDARD.encode(line.to_bytes()), "include_within_secs": g.settings.grace.as_secs() })).into_response()
+                        Json(json!({ "time_ms": line.time_ms, "line": BASE64_STANDARD.encode(line.to_bytes()), "signature": BASE64_STANDARD.encode(g.key.stamp(&line)), "signed_in": signed_in, "include_within_secs": g.settings.grace.as_secs() })).into_response()
                     }
-                    Ok(None) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "busy", "detail": "too many stamps this minute; ask again shortly" }))).into_response(),
+                    Ok(None) => (StatusCode::TOO_MANY_REQUESTS, Json(json!({ "error": "too_many", "signed_in": signed_in, "detail": if signed_in { "you had many stamps just now; ask again in a minute" } else { "too many stamps for those not signed in; sign in, or ask again in a minute" } }))).into_response(),
                     Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "unavailable", "detail": e.to_string() }))).into_response(),
                 }
             }),

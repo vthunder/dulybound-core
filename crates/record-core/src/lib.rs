@@ -14,6 +14,7 @@ pub mod money;
 pub mod public;
 pub mod receipt;
 pub mod signed;
+pub mod stamp;
 pub mod tags;
 
 pub use line::{Kind, Line, LINE_LEN};

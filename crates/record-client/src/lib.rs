@@ -52,6 +52,52 @@ pub fn sign(entry: &Entry, presentation: &str, access_seed: &[u8; 32]) -> Result
     Ok(Signed { entry: BASE64_URL_SAFE_NO_PAD.encode(entry.bytes()), presentation: presentation.to_owned(), signature: BASE64_URL_SAFE_NO_PAD.encode(key.sign(&Signed::message(entry))) })
 }
 
+/// A gate's word that it took a line at its time, checked.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct Stamp {
+    pub time_ms: u64,
+    /// The line, base64, and the gate's signature on it: what proves the
+    /// stamp should the line never reach the log.
+    pub line: String,
+    #[serde(default)]
+    pub signature: String,
+}
+
+/// Has the gate at `url` stamp a line for a dispute the record will not take.
+/// `presentation` is for the record's address and `access_seed` the seed that
+/// made it: who is signed in has a share of stamps that strangers cannot use.
+///
+/// # Errors
+///
+/// [`Error::Refused`] when there were too many stamps, [`Error::Unreachable`]
+/// if there is no answer, [`Error::Unchecked`] if the gate did not stamp what
+/// it was asked to.
+pub async fn stamp(http: &reqwest::Client, url: &str, trust: &Trust, presentation: &str, access_seed: &[u8; 32], tag: &[u8; 32], hash: &[u8; 32]) -> Result<Stamp> {
+    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let down = |e: reqwest::Error| Error::Unreachable(format!("the gate: {e}"));
+    let key = KeyPair::from_seed(access_seed).map_err(|e| Error::Unchecked(format!("the access key: {e}")))?;
+    let ask = serde_json::json!({ "tag": hex(tag), "hash": hex(hash), "presentation": presentation, "signature": BASE64_URL_SAFE_NO_PAD.encode(key.sign(&record_core::stamp::ask(tag, hash))) });
+    let res = http.post(format!("{}/v1/stamp", url.trim_end_matches('/'))).timeout(std::time::Duration::from_secs(20)).json(&ask).send().await.map_err(down)?;
+    let status = res.status();
+    let answer: Value = res.json().await.map_err(down)?;
+    if status.is_client_error() {
+        let says = |k: &str| answer[k].as_str().unwrap_or_default().to_owned();
+        return Err(Error::Refused { rule: says("error"), detail: says("detail") });
+    }
+    if !status.is_success() {
+        return Err(Error::Unreachable(format!("the gate: {status} {answer}")));
+    }
+    let stamp: Stamp = serde_json::from_value(answer).map_err(|e| Error::Unchecked(format!("the gate's answer: {e}")))?;
+    let line = BASE64_STANDARD.decode(&stamp.line).ok().and_then(|b| line::Line::from_bytes(&b)).ok_or_else(|| Error::Unchecked("the gate sent no line".into()))?;
+    if line != (line::Line { kind: line::Kind::Stamped, time_ms: stamp.time_ms, tag: *tag, hash: *hash }) {
+        return Err(Error::Unchecked("the gate stamped another line than it was asked to".into()));
+    }
+    if !trust.stamped(&line, &BASE64_STANDARD.decode(&stamp.signature).unwrap_or_default()) {
+        return Err(Error::Unchecked("the gate's signature on the stamp".into()));
+    }
+    Ok(stamp)
+}
+
 /// Text as a note is stored: 32 random bytes, then the text. An entry holds
 /// the hash of the whole, so a short note cannot be guessed from it.
 #[must_use]

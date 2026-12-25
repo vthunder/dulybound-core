@@ -12,7 +12,7 @@ use tlog_checkpoint::CheckpointText;
 use tlog_core::{verify_inclusion_proof, Hash, TlogError};
 
 use crate::keys::{verifier, Verifier};
-use crate::line::Line;
+use crate::line::{Kind, Line};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -26,9 +26,14 @@ pub struct Receipt {
     pub checkpoint: String,
 }
 
+/// How far apart the clocks of those who sign may be.
+pub const CLOCKS_MS: u64 = 5 * 60 * 1000;
+
 /// Whose signatures a receipt needs: the log's and every countersigner's.
+#[derive(Clone)]
 pub struct Trust {
     origin: String,
+    countersigners: Vec<String>,
     signers: Vec<Verifier>,
 }
 
@@ -46,6 +51,8 @@ pub enum ReceiptError {
     Unsigned(String),
     #[error("the line is not in the signed state: {0}")]
     Proof(TlogError),
+    #[error("the line is dated after {0} signed the state it is in")]
+    Time(String),
 }
 
 /// What a valid receipt establishes.
@@ -73,12 +80,19 @@ impl Trust {
         for c in countersigners {
             signers.push(verifier(c).map_err(ReceiptError::Key)?);
         }
-        Ok(Self { origin, signers })
+        Ok(Self { origin, countersigners: countersigners.iter().map(|c| (*c).to_owned()).collect(), signers })
     }
 
     #[must_use]
     pub fn origin(&self) -> &str {
         &self.origin
+    }
+
+    /// Whether a countersigner (a gate) signed that it stamped `line`. With
+    /// no countersigners there is nobody to ask, and every line passes.
+    #[must_use]
+    pub fn stamped(&self, line: &Line, signature: &[u8]) -> bool {
+        self.countersigners.is_empty() || self.countersigners.iter().any(|c| crate::stamp::verify(c, line, signature))
     }
 
     /// Checks a signed state: every required signature is on it and valid,
@@ -126,6 +140,12 @@ impl Trust {
         }
         let (state, signed_at) = self.open_state(r.checkpoint.as_bytes())?;
         verify_inclusion_proof(&proof, state.size(), *state.hash(), r.index, line.leaf_hash()).map_err(ReceiptError::Proof)?;
+        // Nobody signs a line before it is there. (How early it may be dated
+        // only a countersigner that saw the states before can tell: the gate.)
+        let late = |at: u64| at > 0 && line.time_ms > at.saturating_add(CLOCKS_MS);
+        if let Some((who, _)) = signed_at.iter().find(|(_, at)| line.kind != Kind::Stamped && late(*at)) {
+            return Err(ReceiptError::Time(who.clone()));
+        }
         Ok(Verified { index: r.index, line, state_size: state.size(), signed_at })
     }
 }

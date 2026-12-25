@@ -17,6 +17,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use base64::prelude::*;
 use record_core::keys::Key;
@@ -82,6 +83,12 @@ impl HashReader for Hashes<'_> {
 
 /// A number as the database takes it. One too large for it is past every
 /// line there can be, and finds nothing.
+/// After how long a state that nobody published is signed anew.
+const SIGN_ANEW_MS: u64 = 60_000;
+/// How long a partial tile stays once a wider one is there, for whoever is
+/// reading the state before.
+const TIDY_AFTER: Duration = Duration::from_secs(600);
+
 fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
@@ -218,13 +225,39 @@ impl Log {
         self.find_tag(tag, |l| l.kind != Kind::Stamped)
     }
 
-    /// The first line a gate stamped that carries `tag`.
+    /// Every line a gate stamped that carries `tag`: either party of a deal
+    /// can have its tags stamped, for a dispute or for nothing.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn find_stamped(&self, tag: &[u8; 32]) -> Result<Option<(u64, Line)>> {
-        self.find_tag(tag, |l| l.kind == Kind::Stamped)
+    pub fn stamped(&self, tag: &[u8; 32]) -> Result<Vec<(u64, Line)>> {
+        let mut st = self.db.prepare_cached("SELECT idx, line FROM lines WHERE substr(line, 10, 32) = ?1 AND substr(line, 1, 1) = x'02' ORDER BY idx")?;
+        let rows = st.query_map(params![tag.as_slice()], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (index, line) = row?;
+            out.extend(Line::from_bytes(&line).map(|l| (index, l)));
+        }
+        Ok(out)
+    }
+
+    /// Has the database itself refuse to change or delete a line, or to drop
+    /// a signed state, whoever asks. For the log; a countersigner's copy
+    /// drops lines it could not check.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn only_grows(&self) -> Result<()> {
+        Ok(self.db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS lines_stay BEFORE DELETE ON lines BEGIN SELECT RAISE(ABORT, 'the log only grows'); END;
+             CREATE TRIGGER IF NOT EXISTS lines_same BEFORE UPDATE ON lines BEGIN SELECT RAISE(ABORT, 'a line never changes'); END;
+             CREATE TRIGGER IF NOT EXISTS lines_next BEFORE INSERT ON lines WHEN NEW.idx <> (SELECT COALESCE(MAX(idx) + 1, 0) FROM lines) BEGIN SELECT RAISE(ABORT, 'a line goes at the end'); END;
+             CREATE TRIGGER IF NOT EXISTS hashes_stay BEFORE DELETE ON hashes BEGIN SELECT RAISE(ABORT, 'the log only grows'); END;
+             CREATE TRIGGER IF NOT EXISTS hashes_same BEFORE UPDATE ON hashes BEGIN SELECT RAISE(ABORT, 'a hash never changes'); END;
+             CREATE TRIGGER IF NOT EXISTS states_stay BEFORE DELETE ON states BEGIN SELECT RAISE(ABORT, 'a signed state stays'); END;",
+        )?)
     }
 
     /// The place of exactly this line.
@@ -308,7 +341,8 @@ impl Log {
     /// Signs the log as it stands, at `time_ms`: writes the tiles that the
     /// lines since the last signed state need, and signs the new state with
     /// the log's key. Returns the last signed state unchanged if no line was
-    /// added since.
+    /// added since; one that is not published yet is signed anew after a
+    /// minute, as countersigners take no state signed long ago.
     ///
     /// # Errors
     ///
@@ -316,15 +350,18 @@ impl Log {
     pub fn sign_state(&mut self, time_ms: u64) -> Result<State> {
         let size = self.size()?;
         let last = self.last_signed()?;
-        if let Some(last) = &last {
-            if last.size == size {
+        // Never dated before what is in it, whatever the clock does.
+        let time_ms = time_ms.max(self.last_entry_ms()?).max(last.as_ref().map_or(0, |s| s.time_ms));
+        if let Some(last) = last.as_ref().filter(|l| l.size == size) {
+            let published = self.published()?.is_some_and(|p| p.size == size);
+            if published || time_ms - last.time_ms < SIGN_ANEW_MS {
                 return Ok(last.clone());
             }
         }
         self.write_tiles(last.map_or(0, |s| s.size), size)?;
         let tree = TreeWithTimestamp::from_hash_reader(size, &Hashes(&self.db), time_ms)?;
         let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
-        self.db.execute("INSERT INTO states (size, time_ms, note) VALUES (?1, ?2, ?3)", params![int(size), int(time_ms), note])?;
+        self.db.execute("INSERT INTO states (size, time_ms, note) VALUES (?1, ?2, ?3) ON CONFLICT (size) DO UPDATE SET time_ms = ?2, note = ?3 WHERE published = 0", params![int(size), int(time_ms), note])?;
         Ok(State { size, time_ms, note })
     }
 
@@ -356,6 +393,43 @@ impl Log {
             self.write_file("checkpoint", &state.note)?;
         }
         Ok(())
+    }
+
+    /// Removes partial tiles that a wider one replaced a while ago: there is
+    /// one for every state, and nobody asks for them again.
+    fn tidy(&self, size: u64) {
+        let old = |t: Option<SystemTime>| t.and_then(|t| t.elapsed().ok()).is_some_and(|d| d > TIDY_AFTER);
+        for level in 0..8u8 {
+            let here = size >> (8 * u32::from(level));
+            if here == 0 {
+                break;
+            }
+            let at = here >> 8;
+            for index in [Some(at), at.checked_sub(1)].into_iter().flatten() {
+                let tile = TlogTile::new(level, index, TlogTile::FULL_WIDTH, None);
+                let mut paths = vec![tile.path()];
+                if level == 0 {
+                    paths.push(tile.with_data_path(PathElem::Entries).path());
+                }
+                for path in paths {
+                    let full = self.dir.join(path);
+                    let dir = PathBuf::from(format!("{}.p", full.display()));
+                    let Ok(files) = fs::read_dir(&dir) else { continue };
+                    let mut partial: Vec<(u32, PathBuf, Option<SystemTime>)> = files.flatten().filter_map(|f| Some((f.file_name().to_str()?.parse().ok()?, f.path(), f.metadata().and_then(|m| m.modified()).ok()))).collect();
+                    partial.sort_by_key(|p| std::cmp::Reverse(p.0));
+                    let mut replaced = old(fs::metadata(&full).and_then(|m| m.modified()).ok());
+                    for (width, path, written) in partial {
+                        // What the published state is read with stays.
+                        let needed = index == at && u64::from(width) >= here & 0xff;
+                        if replaced && !needed {
+                            let _ = fs::remove_file(path);
+                        }
+                        replaced |= old(written);
+                    }
+                    let _ = fs::remove_dir(dir); // only if it is empty
+                }
+            }
+        }
     }
 
     fn write_these(&self, tiles: impl IntoIterator<Item = TlogTile>) -> Result<()> {
@@ -438,6 +512,7 @@ impl Log {
         // see it, and one that is not is tried again.
         self.write_file("checkpoint", &note)?;
         self.db.execute("UPDATE states SET note = ?2, published = 1 WHERE size = ?1", params![int(size), note])?;
+        self.tidy(size);
         Ok(State { size, time_ms: time_ms as u64, note })
     }
 
@@ -614,5 +689,99 @@ mod tests {
             assert!(fs::read(public.join(f)).unwrap() == *was, "{f}");
         }
         assert!(log.receipt(7).is_ok());
+    }
+
+
+    /// AUDIT-2026-12: the past cannot be changed, not even by mistake: the
+    /// database refuses it.
+    #[test]
+    fn what_is_in_the_log_stays_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        log.only_grows().unwrap();
+        log.append(&[line(0), line(1)]).unwrap();
+        log.sign_state(9000).unwrap();
+        for sql in ["DELETE FROM lines", "UPDATE lines SET line = x'00' WHERE idx = 0", "UPDATE lines SET idx = 7 WHERE idx = 1", "INSERT INTO lines (idx, line) VALUES (5, x'00')", "INSERT OR REPLACE INTO lines (idx, line) VALUES (0, x'00')", "DELETE FROM hashes", "UPDATE hashes SET hash = x'00'", "DELETE FROM states"] {
+            assert!(log.db.execute_batch(sql).is_err(), "{sql}");
+        }
+        assert!(log.truncate(1).is_err());
+        assert_eq!((log.size().unwrap(), log.line(0).unwrap()), (2, Some(line(0))));
+        log.append(&[line(2)]).unwrap();
+        // Also for whoever opens it from beside, and after a restart.
+        drop(log);
+        assert!(Connection::open(dir.path().join("log.sqlite")).unwrap().execute_batch("DELETE FROM lines WHERE idx = 2").is_err());
+        assert_eq!(open(dir.path()).size().unwrap(), 3);
+    }
+
+    /// A gate signs only what was signed just now: a state left over from an
+    /// outage is signed anew, a published one is not.
+    #[test]
+    fn a_state_nobody_published_is_signed_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        log.append(&[line(0)]).unwrap();
+        let start = line(0).time_ms;
+        let at = |log: &mut Log, t| log.sign_state(start + t).unwrap().time_ms - start;
+        assert_eq!([at(&mut log, 100_000), at(&mut log, 130_000), at(&mut log, 200_000)], [100_000, 100_000, 200_000]);
+        log.publish(1, &[]).unwrap();
+        assert_eq!(at(&mut log, 900_000), 200_000);
+        // Never dated before what it holds, whatever the clock says.
+        log.append(&[Line { kind: Kind::Entry, time_ms: start + 950_000, ..line(1) }]).unwrap();
+        assert_eq!(at(&mut log, 5), 950_000);
+    }
+
+    #[test]
+    fn a_receipt_for_a_line_dated_ahead_does_not_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        let witness = key("witness.test/w", &[2; 32]).unwrap();
+        let month = 30 * 24 * 3600_000;
+        log.append(&[Line { kind: Kind::Entry, ..line(0) }, Line { kind: Kind::Entry, time_ms: line(0).time_ms + month, ..line(1) }]).unwrap();
+        let state = log.sign_state(line(0).time_ms).unwrap();
+        // The log dates its state by its own line; the witness by its clock.
+        let sig = countersign(&witness, &State { time_ms: line(0).time_ms, ..state });
+        log.publish(2, &[sig]).unwrap();
+        let trust = Trust::new(log.verifier_key(), &[&witness.verifier_key]).unwrap();
+        assert!(trust.verify(&log.receipt(0).unwrap()).is_ok());
+        assert!(matches!(trust.verify(&log.receipt(1).unwrap()), Err(record_core::ReceiptError::Time(who)) if who == "witness.test/w"));
+    }
+
+    /// AUDIT-2026-12: every state leaves its own partial tiles, which would
+    /// fill the disk. Those long replaced go; what the state needs stays.
+    #[test]
+    fn partial_tiles_that_were_replaced_go_after_a_while() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = open(dir.path());
+        let one_more = |log: &mut Log, n: u64| {
+            log.append(&[line(n)]).unwrap();
+            log.sign_state(9000 + n).unwrap();
+            log.publish(n + 1, &[]).unwrap();
+        };
+        let widths = |log: &Log, d: &str| fs::read_dir(log.dir.join(d)).map_or(0, |f| f.count());
+        for n in 0..100 {
+            one_more(&mut log, n);
+        }
+        assert_eq!((widths(&log, "tile/0/000.p"), widths(&log, "tile/entries/000.p")), (100, 100));
+        let age = |log: &Log| {
+            for d in ["tile/0/000.p", "tile/entries/000.p"] {
+                for f in fs::read_dir(log.dir.join(d)).into_iter().flatten().flatten() {
+                    fs::File::options().write(true).open(f.path()).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+                }
+            }
+        };
+        age(&log);
+        one_more(&mut log, 100);
+        // The new one, and the one it has only just replaced.
+        assert_eq!((widths(&log, "tile/0/000.p"), widths(&log, "tile/entries/000.p")), (2, 2));
+        assert!(log.dir.join("tile/0/000.p/101").exists());
+        for n in 101..300 {
+            one_more(&mut log, n);
+        }
+        assert!(log.dir.join("tile/0/000").exists());
+        fs::File::options().write(true).open(log.dir.join("tile/0/000")).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3600)).unwrap();
+        one_more(&mut log, 300);
+        assert!(!log.dir.join("tile/0/000.p").exists());
+        assert!(log.dir.join("tile/0/001.p/45").exists());
+        assert!(log.receipt(3).is_ok() && log.receipt(300).is_ok());
     }
 }

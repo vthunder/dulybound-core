@@ -12,7 +12,8 @@
 //!   (default 250).
 //! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given, and retire
 //!   an identity. Unset: off.
-//! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped.
+//! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped. Each
+//!   must carry the signature of one of `RECORD_WITNESSES`.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
 //!   which every BrowserID presentation must name. Unset: the log takes no
 //!   entries and serves no deals.
@@ -80,6 +81,7 @@ async fn main() -> anyhow::Result<()> {
     let key = key(&origin, &seed(&data.join("log.key"))?).map_err(|e| anyhow::anyhow!("RECORD_ORIGIN: {e}"))?;
     let public = data.join("public");
     let log = Log::open(&data.join("log.sqlite"), &public, key)?;
+    log.only_grows()?;
     tracing::info!(origin, size = log.size()?, witnesses = witnesses.len(), "the log is open");
     tracing::info!("verifier key: {}", log.verifier_key());
     if witnesses.is_empty() {

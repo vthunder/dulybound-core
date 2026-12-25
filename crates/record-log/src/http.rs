@@ -26,7 +26,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
-use record_core::Kind;
+use record_core::{Kind, Line};
 use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::ServeDir;
@@ -97,8 +97,6 @@ struct NewLine {
     tag: String,
     /// 32 bytes, hex.
     hash: String,
-    /// Only for a stamped line.
-    time_ms: Option<u64>,
 }
 
 /// Whether `given` is the secret, in a time that says nothing about how much
@@ -120,12 +118,11 @@ async fn add_line(State(app): State<App>, headers: HeaderMap, Json(b): Json<NewL
     let (Some(tag), Some(hash)) = (hex32(&b.tag), hex32(&b.hash)) else {
         return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
     };
-    let kind = match b.kind.as_deref() {
-        None | Some("entry") => Kind::Entry,
-        Some("stamped") if b.time_ms.is_some() => Kind::Stamped,
-        _ => return refuse(StatusCode::BAD_REQUEST, "bad_request", "kind is \"entry\" or \"stamped\"; a stamped line carries time_ms"),
-    };
-    match app.sequencer.submit(Submission { kind, time_ms: b.time_ms, tag, hash, check: None }).await {
+    // A stamped line comes from a gate, signed, or not at all.
+    if !matches!(b.kind.as_deref(), None | Some("entry")) {
+        return refuse(StatusCode::BAD_REQUEST, "bad_request", "kind is \"entry\"");
+    }
+    match app.sequencer.submit(Submission { kind: Kind::Entry, time_ms: None, tag, hash, check: None }).await {
         Ok(p) => Json(json!({ "index": p.index, "line": BASE64_STANDARD.encode(p.line.to_bytes()), "time_ms": p.line.time_ms, "receipt": p.receipt })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
@@ -150,6 +147,8 @@ struct StampedLine {
     tag: String,
     hash: String,
     time_ms: u64,
+    /// The gate's on the line, base64.
+    signature: Option<String>,
 }
 
 /// The most stamped lines handed in at once.
@@ -183,6 +182,13 @@ async fn add_stamped(State(app): State<App>, headers: HeaderMap, Json(b): Json<S
         let (Some(tag), Some(hash)) = (hex32(&l.tag), hex32(&l.hash)) else {
             return refuse(StatusCode::BAD_REQUEST, "bad_request", "tag and hash are 32 bytes each, in hex");
         };
+        // The token alone does not make a stamp: a line no gate stamped would
+        // also keep the gate from ever signing again.
+        let line = Line { kind: Kind::Stamped, time_ms: l.time_ms, tag, hash };
+        let signature = l.signature.as_deref().and_then(|s| BASE64_STANDARD.decode(s).ok()).unwrap_or_default();
+        if !app.countersigners.is_empty() && !app.countersigners.iter().any(|c| record_core::stamp::verify(c, &line, &signature)) {
+            return refuse(StatusCode::FORBIDDEN, "unsigned", "a stamped line carries the signature of the gate that stamped it");
+        }
         submissions.push(Submission { kind: Kind::Stamped, time_ms: Some(l.time_ms), tag, hash, check: None });
     }
     // All at once, so that they share a state.

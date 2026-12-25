@@ -204,18 +204,21 @@ impl Deals {
     /// Notes in the deal's state the lines a gate stamped for it that have
     /// reached the log: places held for a dispute. Says whether any was new.
     fn holds(&self, key: &[u8; 32], digest: &[u8; 32], state: &mut Deal) -> bool {
-        let mut new = false;
-        loop {
-            let tag = stamp_tag(key, digest, state.holds.len() as u64);
-            match self.sequencer.read(|l| l.find_stamped(&tag)) {
-                Ok(Some((index, line))) => {
+        let (mut new, mut n) = (false, 0);
+        // An agent uses the tag after as many stamps as it knows of. Several
+        // lines may carry one tag: the parties do not wait for each other.
+        while n <= state.holds.len() {
+            let tag = stamp_tag(key, digest, n as u64);
+            for (index, line) in self.sequencer.read(|l| l.stamped(&tag)).unwrap_or_default() {
+                if !state.holds.iter().any(|h| h.time_ms == line.time_ms && h.hash == line.hash) {
                     let placed = self.sequencer.read(|l| l.placed_ms(index)).ok().flatten().unwrap_or(line.time_ms);
                     state.hold_placed(line.time_ms, line.hash, placed);
                     new = true;
                 }
-                _ => return new,
             }
+            n += 1;
         }
+        new
     }
 
     /// Whether `by` may write to the deal at all. To anyone who may not read

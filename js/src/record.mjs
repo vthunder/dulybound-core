@@ -9,6 +9,9 @@ import { constants, createHash, createHmac, createPublicKey, randomBytes, verify
 const LINE_LEN = 73;
 const SIG_LEN = 2420; // an ML-DSA-44 signature
 const ML_DSA_44 = 0x06; // the signed-note signature type
+const CLOCKS_MS = 5 * 60 * 1000; // how far apart the signers' clocks may be
+const ASK = Buffer.from("dulybound-gate/v1/ask\n"); // signed to ask a gate for a stamp
+const STAMP = Buffer.from("dulybound-gate/v1/stamp\n"); // signed by the gate, with the line
 const sha256 = (...parts) => {
   const h = createHash("sha256");
   for (const p of parts) h.update(p);
@@ -252,13 +255,22 @@ function lenPrefixed(s) {
 export class Trust {
   constructor(logVkey, countersignerVkeys = []) {
     this.log = parseVkey(logVkey);
-    this.signers = [this.log, ...countersignerVkeys.map(parseVkey)];
+    this.countersigners = countersignerVkeys.map(parseVkey);
+    this.signers = [this.log, ...this.countersigners];
     this.origin = this.log.name;
   }
 
   /** From the log's `/v1/keys`. Take the keys from somewhere you trust: a
    *  log can say anything about itself. */
   static fromKeys(keys) { return new Trust(keys.log, keys.countersigners || []); }
+
+  /** Whether a countersigner (a gate) signed that it stamped `line`, 73
+   *  bytes. With no countersigners there is nobody to ask: any line passes. */
+  stamped(line, signature) {
+    if (!this.countersigners.length) return true;
+    const [message, sig] = [Buffer.concat([STAMP, Buffer.from(line)]), Buffer.from(signature)];
+    return line[0] === 2 && sig.length === SIG_LEN && this.countersigners.some((c) => nodeVerify(null, message, c.pub, sig));
+  }
 
   /** Checks a signed state (a checkpoint note) → { origin, size, hash,
    *  signedAt: [[name, ms]] }. Every signer must have signed it. */
@@ -301,6 +313,9 @@ export class Trust {
     });
     const root = rootFromInclusion(receipt.index, state.size, sha256(Buffer.from([0]), line.bytes), proof);
     if (!root || !root.equals(state.hash)) fail("proof", "the line is not in the state the receipt names");
+    // Nobody signs a line before it is there.
+    const early = line.kind !== "stamped" && state.signedAt.find(([, at]) => at > 0 && line.timeMs > at + CLOCKS_MS);
+    if (early) fail("time", `the line is dated after ${early[0]} signed the state it is in`);
     return { index: receipt.index, line, stateSize: state.size, signedAt: state.signedAt };
   }
 }
@@ -474,12 +489,19 @@ export class Record {
   /**
    * For a dispute the log will not take: has the gate stamp a line that
    * holds the dispute's place in the deal. `n` is how many stamped disputes
-   * the deal already has. Returns the gate's `{ time_ms, line }`. Write the
-   * same dispute entry to the log within 48 hours.
+   * the deal already has. Returns the gate's `{ time_ms, line, signature }`,
+   * checked: keep it, it proves the stamp. Write the same dispute entry to
+   * the log within 48 hours. The agent signs in, as strangers share few stamps.
    */
   async stamp(deal, key, disputeEntry, n = 0) {
     if (!this.gate) fail("no_gate", "no gate was given");
-    const body = { tag: stampTag(key, deal, n).toString("hex"), hash: stampCommitment(key, entryBytes({ ...disputeEntry, by: this.by })).toString("hex") };
-    return this.#json(await this.http(`${this.gate}/v1/stamp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+    const [tag, hash] = [stampTag(key, deal, n), stampCommitment(key, entryBytes({ ...disputeEntry, by: this.by }))];
+    const { presentation, accessKey } = await this.agent.assertionWithAccessKey(this.audience);
+    const body = { tag: tag.toString("hex"), hash: hash.toString("hex"), presentation, signature: b64u(accessKey.signRaw(Buffer.concat([ASK, tag, hash]))) };
+    const stamp = await this.#json(await this.http(`${this.gate}/v1/stamp`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
+    const line = parseLine(Buffer.from(String(stamp.line), "base64"));
+    if (line.kind !== "stamped" || !line.tag.equals(tag) || !line.hash.equals(hash) || line.timeMs !== stamp.time_ms) fail("mismatch", "the gate stamped another line than it was asked to");
+    if (this.trust && !this.trust.stamped(line.bytes, Buffer.from(stamp.signature || "", "base64"))) fail("unsigned", "the gate's signature on the stamp does not check");
+    return stamp;
   }
 }

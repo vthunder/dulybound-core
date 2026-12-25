@@ -4,12 +4,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::prelude::*;
+use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatcher, Purpose, ScopeEntry, Warrant};
+use browserid_core::{Assertion, KeyPair, StatusRef};
 use record_core::keys::key;
 use record_core::{Kind, Receipt, Trust};
+use record_gate::limits::{Asker, Limits, Rate};
 use record_gate::{Gate, Settings};
 use record_log::http::{router, App};
 use record_log::log::Log;
 use record_log::sequencer::{Options, Sequencer};
+use record_log::signed::Verify;
 use record_log::witness::Witness;
 use serde_json::{json, Value};
 
@@ -20,12 +25,27 @@ struct World {
     gate_url: String,
     http: reqwest::Client,
     trust: Trust,
+    sequencer: Sequencer,
+    issuer: KeyPair,
     dir: tempfile::TempDir,
+}
+
+const AUDIENCE: &str = "https://record.test";
+const ISSUER: &str = "idp.test";
+
+fn settings(log_vkey: &str, log_url: &str) -> Settings {
+    Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey: log_vkey.into(), log_url: log_url.into(), log_token: "gate-token".into(), grace: Duration::from_secs(60), limits: Limits::default(), sign_in: None, lost_stamps_below: 0 }
 }
 
 /// A log whose only countersigner is a gate. `gate_token` is what the log
 /// accepts; the gate is given `token`.
 async fn start(token: &str, grace: Duration) -> World {
+    let few = Limits { open: Rate(3, 100), address: Rate(3, 100), ..Limits::default() };
+    start_with(|s| Settings { log_token: token.into(), grace, limits: few, ..s }).await
+}
+
+async fn start_with(change: impl FnOnce(Settings) -> Settings) -> World {
+    let issuer = KeyPair::generate();
     let dir = tempfile::tempdir().unwrap();
     let log_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gate_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -36,19 +56,16 @@ async fn start(token: &str, grace: Duration) -> World {
     let log_vkey = log.verifier_key().to_owned();
     let trust = Trust::new(&log_vkey, &[&gate_vkey]).unwrap();
     let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: vec![Witness::new(&gate_url, &gate_vkey).unwrap()] });
-    let app = App { sequencer, countersigners: vec![gate_vkey], admin_token: "admin".into(), gate_token: "gate-token".into() };
+    let app = App { sequencer: sequencer.clone(), countersigners: vec![gate_vkey], admin_token: "admin".into(), gate_token: "gate-token".into() };
     let public = dir.path().join("public");
     tokio::spawn(async move { axum::serve(log_listener, router(app, None, public)).await.unwrap() });
 
-    let gate = Arc::new(
-        Gate::open(
-            &dir.path().join("gate"),
-            Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey, log_url: log_url.clone(), log_token: token.into(), grace, stamps_per_minute: 3 },
-        )
-        .unwrap(),
-    );
+    let sign_in = Verify::new(&record_log::signed::Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
+    let gate = Arc::new(Gate::open(&dir.path().join("gate"), change(Settings { sign_in: Some(sign_in), ..settings(&log_vkey, &log_url) })).unwrap());
+    let handing = gate.clone();
+    tokio::spawn(async move { handing.keep_handing_over().await });
     tokio::spawn(async move { axum::serve(gate_listener, record_gate::router(gate)).await.unwrap() });
-    World { log_url, gate_url, http: reqwest::Client::new(), trust, dir }
+    World { log_url, gate_url, http: reqwest::Client::new(), trust, sequencer, issuer, dir }
 }
 
 impl World {
@@ -129,7 +146,7 @@ async fn a_log_that_leaves_out_a_stamped_line_gets_no_more_signatures() {
     // The log gives in and includes the line: the gate signs again, and the
     // lines that waited get their receipts.
     let line = w.stamp(200).await.1;
-    let r = w.http.post(format!("{}/v1/stamped", w.log_url)).bearer_auth("gate-token").json(&json!({ "tag": hex::encode([200u8; 32]), "hash": hex::encode([0xbb; 32]), "time_ms": line["time_ms"] })).send().await.unwrap();
+    let r = w.http.post(format!("{}/v1/stamped", w.log_url)).bearer_auth("gate-token").json(&json!({ "tag": hex::encode([200u8; 32]), "hash": hex::encode([0xbb; 32]), "time_ms": line["time_ms"], "signature": line["signature"] })).send().await.unwrap();
     assert!(r.status().is_success());
     let receipt: Receipt = w.http.get(format!("{}/v1/receipt/2", w.log_url)).send().await.unwrap().json().await.unwrap();
     assert!(w.trust.verify(&receipt).is_ok());
@@ -252,14 +269,14 @@ async fn the_gate_says_up_to_when_the_log_has_all_its_stamps() {
     tokio::spawn(async move { axum::serve(listener, log).await.unwrap() });
     let dir = tempfile::tempdir().unwrap();
     let log_vkey = key("record.test/log", &[9; 32]).unwrap().verifier_key;
-    let gate = Gate::open(dir.path(), Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey, log_url, log_token: "t".into(), grace: Duration::from_secs(60), stamps_per_minute: 1000 }).unwrap();
+    let gate = Gate::open(dir.path(), Settings { limits: Limits { open: Rate(1000, 1000), address: Rate(1000, 1000), ..Limits::default() }, ..settings(&log_vkey, &log_url) }).unwrap();
 
     let before = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
     gate.hand_over().await;
     for n in 0..600u32 {
         let mut tag = [0; 32];
         tag[..4].copy_from_slice(&n.to_be_bytes());
-        gate.stamp(tag, [1; 32]).unwrap().unwrap();
+        gate.stamp(tag, [1; 32], &Asker::Address("a".into())).unwrap().unwrap();
     }
     gate.hand_over().await;
     gate.hand_over().await;
@@ -267,4 +284,125 @@ async fn the_gate_says_up_to_when_the_log_has_all_its_stamps() {
     let seen: Vec<(usize, bool)> = heard.iter().map(|v| (v["lines"].as_array().unwrap().len(), v["until_ms"].is_u64())).collect();
     assert_eq!(seen, [(0, true), (500, false), (100, false), (500, false), (100, true)]);
     assert!(heard[0]["until_ms"].as_u64().unwrap() + 1 >= before);
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+}
+
+/// What `person`'s agent signs in with for a stamp on these two.
+fn sign_in(issuer: &KeyPair, person: &str, scope: &str, tag: u8, hash: u8) -> Value {
+    let (access, owner, hour) = (KeyPair::generate(), KeyPair::generate(), chrono::Duration::hours(1));
+    let binding = Binding::Holder { matcher: HolderMatcher::new("ag.k1").unwrap() };
+    let warrant = Warrant::create_v2(person, "agent@a.test", binding, AUDIENCE, vec![ScopeEntry::Bare(scope.into())], hour, &owner, StatusRef { uri: "https://idp.test/status".into(), idx: 1 }).unwrap();
+    let config = DeviceCert::create(ISSUER, &owner.public_key(), Purpose::Authorization, Holder::new("br.main").unwrap(), vec![person.into()], hour, issuer, None).unwrap();
+    let cert = AccessCert::create(ISSUER, "agent@a.test", Holder::new("ag.k1").unwrap(), &access.public_key(), hour, issuer, None).unwrap();
+    let assertion = Assertion::create(AUDIENCE, chrono::Duration::minutes(5), &access).unwrap();
+    json!({ "presentation": format!("{}~{}~{}~{}", cert.encoded(), assertion.encoded(), warrant.encoded(), config.encoded()), "signature": BASE64_URL_SAFE_NO_PAD.encode(access.sign(&record_core::stamp::ask(&[tag; 32], &[hash; 32]))) })
+}
+
+impl World {
+    async fn ask(&self, tag: u8, hash: u8, from: &str, signed: Option<Value>) -> (u16, Value) {
+        let mut body = signed.unwrap_or_else(|| json!({}));
+        (body["tag"], body["hash"]) = (json!(hex::encode([tag; 32])), json!(hex::encode([hash; 32])));
+        let r = self.http.post(format!("{}/v1/stamp", self.gate_url)).header("x-forwarded-for", from).json(&body).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap())
+    }
+
+    /// The log's word on lines somebody put into its database.
+    fn slip_in(&self, lines: &[record_core::Line]) {
+        self.sequencer.with(|l| l.append(lines)).unwrap();
+    }
+}
+
+/// AUDIT-2026-12: whoever has the deal's key can have a dispute's tag
+/// stamped. It takes nobody's place: the other gets a stamp of their own, and
+/// each has the gate's signature on the line that was asked for.
+#[tokio::test]
+async fn a_stamp_on_the_same_tag_takes_nobodys_place() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    let (_, his) = w.ask(7, 0, "1.1.1.1", None).await;
+    let (_, hers) = w.ask(7, 9, "2.2.2.2", None).await;
+    for (answer, hash) in [(&his, 0), (&hers, 9)] {
+        let line = record_core::Line::from_bytes(&BASE64_STANDARD.decode(answer["line"].as_str().unwrap()).unwrap()).unwrap();
+        assert_eq!((line.kind, line.tag, line.hash), (Kind::Stamped, [7; 32], [hash; 32]));
+        let signature = BASE64_STANDARD.decode(answer["signature"].as_str().unwrap()).unwrap();
+        assert!(w.trust.stamped(&line, &signature));
+        assert!(!w.trust.stamped(&record_core::Line { time_ms: line.time_ms - 1, ..line }, &signature));
+    }
+    // Asking again gives the same stamp.
+    assert_eq!(w.ask(7, 9, "2.2.2.2", None).await.1["line"], hers["line"]);
+    assert!(w.has_receipt(1).await);
+    assert_eq!(w.sequencer.read(|l| l.stamped(&[7; 32])).unwrap().len(), 2);
+}
+
+/// AUDIT-2026-12: strangers use up what strangers have, and no more.
+#[tokio::test]
+async fn strangers_leave_room_for_who_signs_in() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    let of = |scope, tag, hash| Some(sign_in(&w.issuer, "person@a.test", scope, tag, hash));
+    for n in 0..5 {
+        assert_eq!(w.ask(n, 1, &format!("1.1.1.{n}"), None).await.0, if n < 3 { 200 } else { 429 });
+    }
+    let (status, got) = w.ask(10, 1, "1.1.1.9", of("record:write", 10, 1)).await;
+    assert_eq!((status, &got["signed_in"]), (200, &json!(true)), "{got}");
+    // A sign-in is good for the stamp it was made for, and by who may write.
+    for bad in [of("record:write", 10, 2), of("record:read", 11, 1), Some(json!({ "presentation": "x", "signature": "y" }))] {
+        assert_eq!(w.ask(11, 1, "1.1.1.9", bad).await.0, 429);
+    }
+}
+
+/// AUDIT-2026-12: neither the log nor whoever has the gate's token can make a
+/// stamp: the log takes none unsigned, and the gate signs no state with one
+/// it did not make.
+#[tokio::test]
+async fn a_stamp_the_gate_did_not_make_is_worth_nothing() {
+    let foreign = record_core::Line { kind: Kind::Stamped, time_ms: now() - 24 * 3_600_000, tag: [7; 32], hash: [1; 32] };
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    let by_token = json!({ "lines": [{ "tag": hex::encode(foreign.tag), "hash": hex::encode(foreign.hash), "time_ms": foreign.time_ms, "signature": "AAAA" }] });
+    let r = w.http.post(format!("{}/v1/stamped", w.log_url)).bearer_auth("gate-token").json(&by_token).send().await.unwrap();
+    assert_eq!((r.status().as_u16(), w.sequencer.read(|l| l.size()).unwrap()), (403, 0));
+    assert!(w.line(1).await["receipt"].is_object());
+    w.slip_in(&[foreign]);
+    assert!(w.line(2).await["receipt"].is_null(), "the gate signed a stamp it never gave");
+
+    // A gate that lost its stamps can be told so.
+    let w = start_with(|s| Settings { lost_stamps_below: 1, ..s }).await;
+    w.slip_in(&[foreign]);
+    assert!(w.line(1).await["receipt"].is_object());
+    w.slip_in(&[foreign]);
+    assert!(w.line(2).await["receipt"].is_null());
+}
+
+/// AUDIT-2026-12: an entry is dated when it can have been placed.
+#[tokio::test]
+async fn an_entry_dated_far_off_gets_no_signature() {
+    let (hour, month) = (3_600_000, 30 * 24 * 3_600_000);
+    for off in [-month, -hour, hour, month] {
+        let w = start("gate-token", Duration::from_secs(60)).await;
+        assert!(w.line(1).await["receipt"].is_object());
+        w.slip_in(&[record_core::Line { kind: Kind::Entry, time_ms: now().saturating_add_signed(off), tag: [8; 32], hash: [1; 32] }]);
+        assert!(w.line(2).await["receipt"].is_null(), "{off} ms off");
+    }
+}
+
+/// A gate from before 2026-12 keeps its stamps, and what it signed.
+#[tokio::test]
+async fn an_older_gates_database_is_brought_along() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = rusqlite::Connection::open(dir.path().join("gate.sqlite")).unwrap();
+    old.execute_batch(
+        "CREATE TABLE signed (id INTEGER PRIMARY KEY CHECK (id = 1), size INTEGER NOT NULL, hash BLOB NOT NULL);
+         CREATE TABLE stamps (tag BLOB PRIMARY KEY, hash BLOB NOT NULL, time_ms INTEGER NOT NULL, idx INTEGER);",
+    )
+    .unwrap();
+    old.execute("INSERT INTO stamps VALUES (?1, ?2, 1234, 5)", rusqlite::params![[1u8; 32].as_slice(), [2u8; 32].as_slice()]).unwrap();
+    drop(old);
+    let log_vkey = key("record.test/log", &[9; 32]).unwrap().verifier_key;
+    for _ in 0..2 {
+        let gate = Gate::open(dir.path(), settings(&log_vkey, "http://127.0.0.1:1")).unwrap();
+        let by = Asker::Address("a".into());
+        assert_eq!(gate.stamp([1; 32], [2; 32], &by).unwrap().unwrap().time_ms, 1234);
+        assert!(gate.stamp([1; 32], [3; 32], &by).unwrap().unwrap().time_ms > 1234);
+    }
 }

@@ -132,7 +132,8 @@ None of this is public, in any version.
 |---|---|---|---|
 | Public log lines (time, tag, hash) | log, gate, witness | anyone | No: unlinkable once the deal's key and entries are gone |
 | Receipts | store; parties' own copies | parties; with public entries, anyone | No |
-| Stamps; who asked for one | gate | gate | The asker's identity |
+| Stamps | gate | gate | No: a tag and a hash |
+| Who asked for a stamp (person, or address when not signed in) | gate, in memory, 1 day | gate | Yes |
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
 | Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
 | Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days | the person | Yes: what was written, by whom and when |

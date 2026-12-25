@@ -123,6 +123,7 @@ impl World {
     async fn built(dir: tempfile::TempDir, issuer: KeyPair, gather: Duration, witnesses: Vec<Witness>, more: fn(Deals) -> Deals) -> Self {
         let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
+        log.only_grows().unwrap();
         let sequencer = Sequencer::start(log, Options { gather, witnesses });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(more(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into())));
@@ -1029,4 +1030,42 @@ fn offers_do_not_push_out_a_persons_deals() {
     assert_eq!(ids(SELLER), ["offer4", "offer3", "offer2", "mine"]);
     // To the one who made them they are deals of their own.
     assert_eq!(ids(BUYER), ["offer4", "offer3", "offer2"]);
+}
+
+/// AUDIT-2026-12: the seller, who has the deal's key too, has the buyer's
+/// place stamped first, for nothing. Hers counts all the same, from its time.
+#[tokio::test]
+async fn the_other_partys_stamp_does_not_take_a_disputes_place() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let key = w.key(&seller, &id).await;
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
+    let tag = |n| hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), n));
+    let hash = hex::encode(record_core::tags::stamp_commitment(&key, &dispute.entry.bytes()));
+    let at = chrono::Utc::now().timestamp_millis();
+    for (n, hash, time_ms) in [(0, hex::encode([0; 32]), at), (0, hash, at + 1), (2, hex::encode([1; 32]), at + 2)] {
+        assert!(w.http.post(format!("{}/v1/stamped", w.url)).bearer_auth("gate-token").json(&json!({ "tag": tag(n), "hash": hash, "time_ms": time_ms })).send().await.unwrap().status().is_success());
+    }
+    // The third used the tag after the two it knew of.
+    let holds = || async { w.get(&buyer, &format!("/v1/deals/{id}")).await.1["deal"]["holds"].as_array().unwrap().len() };
+    assert_eq!((holds().await, holds().await), (3, 3));
+    let (status, got) = w.write(&buyer, &dispute, None).await;
+    assert_eq!((status, &got["status"]["state"]), (200, &json!("disputed")), "{got}");
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.1["deal"]["phase"]["at_ms"], at + 1);
+}
+
+/// AUDIT-2026-12: an entry with its place in the log is never changed or
+/// dropped: the store itself refuses.
+#[tokio::test]
+async fn a_placed_entry_stays_as_it_is() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let db = rusqlite::Connection::open(w.dir.path().join("store.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    for sql in ["DELETE FROM entries", "UPDATE entries SET signed = x'00'", "UPDATE entries SET private = '{}'", "UPDATE entries SET person = 'x'", "UPDATE entries SET n = n + 10", "UPDATE entries SET idx = idx + 1", "UPDATE entries SET time_ms = 0"] {
+        assert!(db.execute_batch(sql).is_err(), "{sql}");
+    }
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.1["entries"].as_array().unwrap().len(), 3);
 }

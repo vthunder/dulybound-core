@@ -109,7 +109,11 @@ async fn stamp(State(dev): State<Arc<Dev>>, Json(mut s): Json<Value>) -> Json<Va
     let Ok(line) = serde_json::from_value::<Stamped>(s.clone()) else { return Json(json!({ "error": "bad_request" })) };
     match stamped(State(dev), Json(line)).await.0 {
         answer if answer.get("error").is_some() => Json(answer),
-        _ => Json(json!({ "time_ms": s["time_ms"] })),
+        _ => {
+            let bytes = |k: &str| (0..32).map(|i| u8::from_str_radix(&s[k].as_str().unwrap_or_default()[2 * i..2 * i + 2], 16).unwrap_or_default()).collect::<Vec<u8>>().try_into().unwrap_or_default();
+            let line = record_core::Line { kind: record_core::Kind::Stamped, time_ms: s["time_ms"].as_u64().unwrap_or_default(), tag: bytes("tag"), hash: bytes("hash") };
+            Json(json!({ "time_ms": line.time_ms, "line": BASE64_STANDARD.encode(line.to_bytes()), "signed_in": s["presentation"].is_string() }))
+        }
     }
 }
 

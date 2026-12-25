@@ -184,8 +184,7 @@ it can discriminate by identity but not by content. What limits the harm:
 - **Public entries**: two-half bodies, public lines, `approved` and
   `opened` carrying the parties' entries, and the public feed.
 - Still open from before, and needed before real money: `add-entries` for
-  the gate, signed stamps, stamps only from signed-in identities, the gate
-  serving its copy.
+  the gate, the gate serving its copy.
 
 ## Repos
 

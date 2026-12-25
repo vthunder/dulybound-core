@@ -283,7 +283,8 @@ fn place(log: &mut Log, batch: Vec<(Submission, Reply)>) -> Vec<(u64, Line, Repl
         }
         Vec::new()
     };
-    let mut floor = match log.last_entry_ms() {
+    // Nor earlier than the last signed state: the gate takes no such line.
+    let mut floor = match log.last_entry_ms().and_then(|t| Ok(t.max(log.last_signed()?.map_or(0, |s| s.time_ms)))) {
         Ok(t) => t,
         Err(e) => return fail(batch.into_iter().map(|(_, r)| r).collect(), &e),
     };

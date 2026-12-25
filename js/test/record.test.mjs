@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { Trust, checkDeal, parseLine, entryTag, stampTag, commitment, dealId, entryBytes, canonical, signEntry, checkPublic, halves, privateHash, noteBytes, noteText, RecordError } from "../src/record.mjs";
+import { Record, Trust, checkDeal, parseLine, entryTag, stampTag, commitment, dealId, entryBytes, canonical, signEntry, checkPublic, halves, privateHash, noteBytes, noteText, RecordError } from "../src/record.mjs";
 
 const fixture = (name) => JSON.parse(readFileSync(new URL(`./fixtures/${name}.json`, import.meta.url), "utf8"));
 const code = (fn) => { try { fn(); } catch (e) { assert.ok(e instanceof RecordError, String(e)); return e.code; } return "ok"; };
@@ -139,4 +139,23 @@ test("a private half is salted, and so is a note", () => {
 
 test("canonical JSON is the same bytes as in Rust", () => {
   for (const [given, wanted] of JSON.parse(readFileSync(new URL("fixtures/canonical.json", import.meta.url), "utf8"))) assert.equal(canonical(JSON.parse(given)), wanted, given);
+});
+
+test("a gate's stamp checks, for the line that was asked for only", async () => {
+  const f = fixture("stamp");
+  const trust = new Trust(f.log, [f.gate]);
+  const [line, signature] = [Buffer.from(f.line, "base64"), Buffer.from(f.signature, "base64")];
+  assert.ok(trust.stamped(line, signature));
+  const other = Buffer.from(line);
+  other[8] ^= 1;
+  assert.ok(!trust.stamped(other, signature));
+  // A gate that answers with another line than it was asked for.
+  const agent = { email: "a@a.test", assertionWithAccessKey: async () => ({ presentation: "p", accessKey: { signRaw: () => Buffer.from("s") } }) };
+  let asked;
+  const http = async (_, o) => ((asked = JSON.parse(o.body)), new Response(JSON.stringify({ time_ms: parseLine(line).timeMs, line: f.line, signature: f.signature })));
+  const record = new Record({ url: "https://record.test", gate: "https://gate.test", agent, trust, http });
+  const deal = `agr_${Buffer.alloc(32, 1).toString("base64url")}`;
+  await assert.rejects(record.stamp(deal, Buffer.alloc(32, 5), { v: 1, deal, kind: "dispute", body: { note: "sha256:ee" } }), (e) => e.code === "mismatch");
+  assert.equal(asked.presentation, "p");
+  assert.equal(asked.tag, stampTag(Buffer.alloc(32, 5), deal, 0).toString("hex"));
 });

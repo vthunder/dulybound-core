@@ -92,9 +92,10 @@ Dulybound's log cannot do without, stops that.
    answer.
 2. The agent sends the gate one log line: the deal's stamped-dispute tag
    (worked out from the deal key) and the dispute entry's hash under the
-   deal key. The gate cannot read either.
+   deal key. The gate cannot read either. The agent signs in.
 3. The gate signs "I took this line at this time" and returns it (a
-   **stamp**), and hands the line to the log's ordinary submit API.
+   **stamp**), and hands the line and its signature to the log. The agent
+   keeps the stamp: it proves the gate's word should the line never appear.
 4. From about a minute later, the gate refuses to countersign any log state
    that does not contain the line. Dulybound logs the line, or the whole
    log stops being countersigned and every receipt after that fails, which
@@ -117,10 +118,17 @@ Limits:
 
 - **Disputes only.** A refused dispute is the one case where refusing an
   entry moves money away from the party refused. Other deadlines stay hard.
-- **Anyone can push lines into the log through the gate.** It takes a line
-  only from a signed-in identity and rate-limits each.
+- **Anyone can push lines into the log through the gate**, up to a limit
+  for each sender. Who signs in has a share of stamps that strangers cannot
+  use up; the share of those who do not is for when signing in fails.
+- **Either party can have a deal's stamp tags stamped**, as both hold the
+  key. So a tag may be stamped many times, once for each hash, and every
+  such line counts from its own time: nobody can take another's place.
 - **A stamp can never pass as a signature on a log state**: it is signed
-  under its own label.
+  under its own label (`dulybound-gate/v1/stamp`).
+- **Only the gate makes stamps.** The log takes no stamped line without the
+  gate's signature, and the gate signs no state with a stamped line it did
+  not make. So the log cannot invent or backdate a dispute either.
 - **A faulty gate can stall the log.** So can a witness, by not signing.
 - **Other relays are deferred.** A second relay would give the dispute a
   route that is not Dulybound's or by hand, but every party and the
@@ -189,6 +197,22 @@ the witness's own time, so an entry's time is boxed in: after the state
 before it, before the state that includes it. With states a second apart
 the log cannot move an entry's time by more than that. Deadlines are judged
 by the line's time.
+
+The gate checks it before it signs: an entry is dated no earlier than the
+log's last state the gate signed, no later than now, and in order, give or
+take five minutes for clocks. A verifier refuses a receipt whose line is
+dated after somebody signed for it.
+
+### The past does not change
+
+- Every state the gate and the witness sign must extend the one before:
+  each keeps the last it signed, and the gate a copy of every line.
+- The log's database refuses to change or delete a line, or to put one
+  anywhere but at the end; the store's refuses the same for an entry that
+  has its place. So a mistake in the code cannot do it either.
+- What this rests on: that the log, the gate and the witness are not all
+  changed together. While they run on one machine, who holds that machine
+  holds all three.
 
 ### Entries
 
@@ -355,10 +379,10 @@ Where the code is behind this design:
   against the state it is asked to sign. tlog-mirror has the log send them
   (`add-entries`). What is checked is the same; the wire is not yet
   tlog-mirror's.
-- **A stamp is not signed.** The gate answers with the line and its time.
-  The proof that it stamped is the line in the log.
-- **The gate takes a stamp from anyone**, up to a number a minute overall.
-  It does not yet ask for a signed-in identity.
+- **An agent signs in to the gate as it does to the log**, with a
+  presentation for the log's address, as its person has not consented to
+  one for the gate's. For the few minutes that is good, whoever runs the
+  gate could read that agent's deals with it.
 - **The gate does not serve its copy** yet.
 - **The gate hands lines to the log with a token** the log gave it.
 - **A stamped line's hash is of the dispute entry, not its signed form**, so

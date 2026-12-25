@@ -132,6 +132,13 @@ impl Store {
             }
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS entries_idx ON entries (idx); CREATE INDEX IF NOT EXISTS entries_public ON entries (idx) WHERE public = 1;")?;
+        // An entry that has its place in the log stays as it is, whatever
+        // the code above does.
+        db.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS entries_stay BEFORE DELETE ON entries WHEN OLD.idx IS NOT NULL BEGIN SELECT RAISE(ABORT, 'a placed entry stays'); END;
+             CREATE TRIGGER IF NOT EXISTS entries_same BEFORE UPDATE OF deal, n, signed, person, private, public ON entries BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END;
+             CREATE TRIGGER IF NOT EXISTS entries_place BEFORE UPDATE OF idx, time_ms ON entries WHEN OLD.idx IS NOT NULL AND (NEW.idx IS NOT OLD.idx OR NEW.time_ms IS NOT OLD.time_ms) BEGIN SELECT RAISE(ABORT, 'a placed entry keeps its place'); END;",
+        )?;
         Ok(Self { db })
     }
 

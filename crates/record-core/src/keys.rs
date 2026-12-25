@@ -7,6 +7,7 @@
 
 use base64::prelude::*;
 use ml_dsa::{ExpandedSigningKey, MlDsa44, B32};
+use ml_dsa::Signer as _;
 use signed_note::{KeyName, NoteError, SignatureType};
 use tlog_checkpoint::CheckpointSigner;
 pub use tlog_cosignature::{SubtreeV1CheckpointSigner as Signer, SubtreeV1NoteVerifier as Verifier};
@@ -15,6 +16,16 @@ pub use tlog_cosignature::{SubtreeV1CheckpointSigner as Signer, SubtreeV1NoteVer
 pub struct Key {
     pub signer: Signer,
     pub verifier_key: String,
+    /// The same key, for what is not a state of a log.
+    plain: Box<ExpandedSigningKey<MlDsa44>>,
+}
+
+impl Key {
+    /// A gate's signature on a line it stamped ([`crate::stamp`]).
+    #[must_use]
+    pub fn stamp(&self, line: &crate::line::Line) -> Vec<u8> {
+        self.plain.sign(&crate::stamp::message(line)).encode().to_vec()
+    }
 }
 
 /// A key from its name and 32-byte seed. For the log's own key the name is
@@ -29,7 +40,7 @@ pub fn key(name: &str, seed: &[u8; 32]) -> Result<Key, NoteError> {
     typed.extend_from_slice(sk.verifying_key().encode().as_slice());
     let signer = Signer::new(KeyName::new(name.to_owned())?, sk);
     let verifier_key = format!("{name}+{:08x}+{}", signer.key_id(), BASE64_STANDARD.encode(typed));
-    Ok(Key { signer, verifier_key })
+    Ok(Key { signer, verifier_key, plain: Box::new(ExpandedSigningKey::<MlDsa44>::from_seed(&B32::from(*seed))) })
 }
 
 /// A verifier from a verifier key as text.

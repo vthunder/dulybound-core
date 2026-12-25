@@ -1924,6 +1924,8 @@ dependencies = [
  "anyhow",
  "axum",
  "base64 0.22.1",
+ "browserid-core",
+ "chrono",
  "hex",
  "rand 0.10.5",
  "record-core",
