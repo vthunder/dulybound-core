@@ -264,7 +264,7 @@ console.log(JSON.stringify(out));
     let run = dir.path().join("run.mjs");
     std::fs::write(&run, script).unwrap();
     let js = concat!(env!("CARGO_MANIFEST_DIR"), "/../../js/src/record.mjs");
-    let out = std::process::Command::new("node").arg(&run).arg(js).arg(&file).output().or_else(|_| std::process::Command::new("/opt/homebrew/bin/node").arg(&run).arg(js).arg(&file).output()).unwrap();
+    let out = std::process::Command::new(node()).arg(&run).arg(js).arg(&file).output().unwrap();
     let said: Vec<String> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
 
     let mut differ = 0;
@@ -342,8 +342,7 @@ const { key, at, signed } = JSON.parse(readFileSync(process.argv[3], "utf8"));
 console.log(JSON.stringify(signed.map((s) => { try { const w = signerOf(s, { audience: "https://record.test", atMs: at, issuerKey: () => key }); return `ok ${w.actor} for ${w.person}`; } catch (e) { return `no: ${e.message}`; } })));
 "#).unwrap();
     let js = concat!(env!("CARGO_MANIFEST_DIR"), "/../../js/src/record.mjs");
-    let node = if std::process::Command::new("node").arg("-v").output().is_ok() { "node" } else { "/opt/homebrew/bin/node" };
-    let out = std::process::Command::new(node).arg(&run).arg(js).arg(&file).output().unwrap();
+    let out = std::process::Command::new(node()).arg(&run).arg(js).arg(&file).output().unwrap();
     let said: Vec<String> = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
     let issuers = dulybound_identity::Issuers::pinned([("idp.test".to_owned(), issuer.public_key())]);
     let mut differ = 0;
@@ -392,7 +391,7 @@ const { keys, made } = JSON.parse(readFileSync(process.argv[3], "utf8"));
 const trust = Trust.fromKeys(keys);
 console.log(JSON.stringify(made.map((r) => { try { const v = trust.verify(r); return `${v.index} ${v.stateSize} ${v.line.bytes.toString("hex")}`; } catch { return ""; } })));
 "#).unwrap();
-    let out = std::process::Command::new("/opt/homebrew/bin/node").arg(&run).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../js/src/record.mjs")).arg(&file).output().unwrap();
+    let out = std::process::Command::new(node()).arg(&run).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../../js/src/record.mjs")).arg(&file).output().unwrap();
     let said: Vec<String> = serde_json::from_slice(&out.stdout).unwrap();
     let want = format!("{} {} {}", good.index, good.state_size, hex::encode(good.line.to_bytes()));
     let (mut both, mut rust_only, mut js_only) = (0, 0, 0);
@@ -406,4 +405,9 @@ console.log(JSON.stringify(made.map((r) => { try { const v = trust.verify(r); re
         js_only += u32::from(rust.is_empty() && !js.is_empty());
     }
     println!("accepted by both {both}, by Rust alone {rust_only}, by JavaScript alone {js_only}, of {}", made.len());
+}
+
+/// Node, 24.7 or later, on the path or where Homebrew puts it.
+fn node() -> &'static str {
+    if std::process::Command::new("node").arg("-v").output().is_ok() { "node" } else { "/opt/homebrew/bin/node" }
 }
