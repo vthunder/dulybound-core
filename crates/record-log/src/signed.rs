@@ -6,7 +6,7 @@
 //! that to this entry.
 
 use base64::prelude::*;
-pub use dulybound_identity::live::Settings;
+pub use dulybound_identity::live::{NotTaken, Settings};
 pub use dulybound_identity::{mark, Signer as Who};
 use record_core::deal::{Entry, Refusal};
 pub use record_core::signed::{Signed, CONTEXT};
@@ -31,7 +31,7 @@ impl Verify {
     /// # Errors
     ///
     /// With the reason, if it does not check.
-    pub async fn presentation(&self, presentation: &str) -> Result<Who, String> {
+    pub async fn presentation(&self, presentation: &str) -> Result<Who, NotTaken> {
         self.0.presentation(presentation).await
     }
 
@@ -44,7 +44,13 @@ impl Verify {
     pub async fn signed(&self, signed: &Signed) -> Result<(Entry, Who), Refusal> {
         let no = |rule: &'static str, detail: String| Refusal { rule, detail };
         let entry = signed.entry()?;
-        let who = self.presentation(&signed.presentation).await.map_err(|e| no("bad_presentation", e))?;
+        if !dulybound_identity::made_now(&signed.presentation) {
+            return Err(no("bad_presentation", "the assertion must say when it was made (iat), and that must be now".into()));
+        }
+        let who = self.presentation(&signed.presentation).await.map_err(|e| match e {
+            NotTaken::Later(e) => no("unavailable", format!("who signed it cannot be looked up now; try again: {e}")),
+            NotTaken::False(e) => no("bad_presentation", e),
+        })?;
         if who.actor != entry.by {
             return Err(no("wrong_signer", format!("the entry is by {}, the presentation is {}'s", entry.by, who.actor)));
         }

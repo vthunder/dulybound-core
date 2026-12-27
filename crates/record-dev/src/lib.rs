@@ -39,10 +39,18 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 const ISSUER: &str = "idp.test";
+/// A domain that is its own issuer: its identities are certified by a key of
+/// its own.
+pub const OWN: &str = "own.test";
+
+/// With this set, `start` also runs a real gate, whose signature every state
+/// needs, as in production. Its grace is a second.
+pub static GATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 struct Dev {
     audience: String,
     issuer: KeyPair,
+    own: KeyPair,
     /// One device key for each person, so a person's grants agree.
     people: Mutex<HashMap<String, KeyPair>>,
     sequencer: Sequencer,
@@ -64,6 +72,8 @@ async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json
     let person = ask.person.unwrap_or_else(|| ask.identity.clone());
     let owner = dev.people.lock().expect("lock").entry(person.clone()).or_insert_with(KeyPair::generate).clone();
     let access = KeyPair::generate();
+    let speaks = |who: &str| if who.ends_with("@own.test") { (OWN, &dev.own) } else { (ISSUER, &dev.issuer) };
+    let ((for_actor, actor_key), (for_person, person_key)) = (speaks(&ask.identity), speaks(&person));
     let audience = ask.audience.unwrap_or_else(|| dev.audience.clone());
     let warrant = Warrant::create_v2(
         &person,
@@ -76,10 +86,10 @@ async fn presentation(State(dev): State<Arc<Dev>>, Json(ask): Json<Ask>) -> Json
         StatusRef { uri: "https://idp.test/status".into(), idx: 1 },
     )
     .expect("a warrant");
-    let config = DeviceCert::create(ISSUER, &owner.public_key(), Purpose::Authorization, Holder::new("br.main").expect("a holder"), vec![person], hour, &dev.issuer, None).expect("a device cert");
+    let config = DeviceCert::create(for_person, &owner.public_key(), Purpose::Authorization, Holder::new("br.main").expect("a holder"), vec![person], hour, person_key, None).expect("a device cert");
     let presentation = format!(
         "{}~{}~{}~{}",
-        AccessCert::create(ISSUER, &ask.identity, Holder::new("ag.k1").expect("a holder"), &access.public_key(), hour, &dev.issuer, None).expect("an access cert").encoded(),
+        AccessCert::create(for_actor, &ask.identity, Holder::new("ag.k1").expect("a holder"), &access.public_key(), hour, actor_key, None).expect("an access cert").encoded(),
         Assertion::create(&audience, chrono::Duration::seconds(ask.secs.unwrap_or(300)), &access).expect("an assertion").encoded(),
         warrant.encoded(),
         config.encoded(),
@@ -155,6 +165,11 @@ pub struct Running {
     pub issuer: &'static str,
     /// The made-up issuer's key, typed.
     pub issuer_key: String,
+    /// The key of [`OWN`], typed.
+    pub own_key: String,
+    /// The real gate, and its database.
+    pub gate_url: Option<String>,
+    pub gate_db: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
 
@@ -168,21 +183,41 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let url = format!("http://{}", listener.local_addr()?);
     let dir = tempfile::tempdir()?;
-    let issuer = KeyPair::generate();
+    let (issuer, own) = (KeyPair::generate(), KeyPair::generate());
     let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/dev", &[7; 32]).map_err(|e| anyhow::anyhow!("{e}"))?)?;
     let log_vkey = log.verifier_key().to_owned();
-    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses: Vec::new() });
-    let settings = |audience: &str| Settings { audience: audience.to_owned(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true };
+    let gate_db = dir.path().join("gate").join("gate.sqlite");
+    let (mut witnesses, mut gate_url) = (Vec::new(), None);
+    if GATED.load(std::sync::atomic::Ordering::SeqCst) {
+        let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let at = format!("http://{}", l.local_addr()?);
+        let set = record_gate::Settings { name: "gate.test/g".into(), seed: [11; 32], log_origin: "record.test/dev".into(), log_vkey: log_vkey.clone(), log_url: url.clone(), log_token: "gate-token".into(), grace: Duration::from_secs(1), limits: record_gate::limits::Limits::default(), sign_in: None, lost_stamps_below: 0 };
+        let gate = Arc::new(record_gate::Gate::open(&dir.path().join("gate"), set)?);
+        witnesses.push(record_log::witness::Witness::new(&at, gate.verifier_key()).map_err(|e| anyhow::anyhow!("{e:?}"))?);
+        let handing = gate.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                handing.hand_over().await;
+            }
+        });
+        tokio::spawn(async move { axum::serve(l, record_gate::router(gate)).await });
+        gate_url = Some(at);
+    }
+    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses });
+    let settings = |audience: &str| Settings { audience: audience.to_owned(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed()), (OWN.into(), own.public_key().to_typed())], dev: true };
     let verify = Verify::new(&settings(&url))?;
     let relay_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
     let relay_url = format!("http://{}", relay_listener.local_addr()?);
     let relay = Relay::open(&dir.path().join("relay.sqlite"), dulybound_identity::live::Verify::new(&settings(&relay_url))?, Limits { sent_per_hour: 100_000, person_per_hour: 100_000, ..Limits::default() })?;
     tokio::spawn(async move { axum::serve(relay_listener, dulybound_relay::router(Arc::new(relay))).await });
     let issuer_key = issuer.public_key().to_typed();
-    let deals = Arc::new(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify));
-    let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: String::new() };
-    let dev = Arc::new(Dev { audience: url.clone(), issuer, people: Mutex::default(), sequencer, refusing: false.into() });
+    let own_key = own.public_key().to_typed();
+    let deals = Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite"))?, verify);
+    let deals = Arc::new(if gate_url.is_some() { deals.with_gate() } else { deals });
+    let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: if gate_url.is_some() { "gate-token".into() } else { String::new() } };
+    let dev = Arc::new(Dev { audience: url.clone(), issuer, own, people: Mutex::default(), sequencer, refusing: false.into() });
     let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
     tokio::spawn(async move { axum::serve(listener, routes).await });
-    Ok(Running { url, relay_url, log: log_vkey, issuer: ISSUER, issuer_key, _dir: dir })
+    Ok(Running { url, relay_url, log: log_vkey, issuer: ISSUER, issuer_key, own_key, gate_url, gate_db, _dir: dir })
 }

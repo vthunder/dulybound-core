@@ -17,6 +17,7 @@ dulybound-identity.workspace = true
 dulybound-relay.workspace = true
 record-core.workspace = true
 record-log.workspace = true
+record-gate = { path = "../record-gate" }
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

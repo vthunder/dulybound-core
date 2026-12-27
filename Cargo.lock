@@ -1910,6 +1910,7 @@ dependencies = [
  "dulybound-identity",
  "dulybound-relay",
  "record-core",
+ "record-gate",
  "record-log",
  "serde",
  "serde_json",

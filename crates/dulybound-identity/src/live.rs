@@ -22,6 +22,27 @@ pub struct Settings {
     pub dev: bool,
 }
 
+/// Why a presentation was not taken.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NotTaken {
+    /// It does not check, and never will.
+    #[error("{0}")]
+    False(String),
+    /// An issuer or a revocation list could not be looked up: it may check
+    /// in a moment.
+    #[error("{0}")]
+    Later(String),
+}
+
+impl NotTaken {
+    /// The verifier gives its reasons as text. What is not known here counts
+    /// as false: it is refused either way.
+    fn from_text(e: String) -> Self {
+        const LOOKUPS: [&str; 5] = ["discovery failed: ", "status unavailable (fail-closed): ", "did not resolve: ", "status issuer discovery '", "(cached failure)"];
+        if LOOKUPS.iter().any(|l| e.contains(l)) { Self::Later(e) } else { Self::False(e) }
+    }
+}
+
 pub struct Verify {
     verifier: Verifier,
     dns: Option<browserid_dnssec::DnsFetcher>,
@@ -55,14 +76,35 @@ impl Verify {
     /// # Errors
     ///
     /// With the reason, if it does not check.
-    pub async fn presentation(&self, presentation: &str) -> Result<Signer, String> {
+    pub async fn presentation(&self, presentation: &str) -> Result<Signer, NotTaken> {
         let id = match &self.dns {
             Some(dns) => self.verifier.verify_dnssec(presentation, dns).await,
             None => self.verifier.verify(presentation),
         }
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| NotTaken::from_text(e.to_string()))?;
         // The presentation checked, so its first object is a good access cert.
-        let cert = AccessCert::parse(presentation.split('~').next().unwrap_or_default()).map_err(|e| e.to_string())?;
+        let cert = AccessCert::parse(presentation.split('~').next().unwrap_or_default()).map_err(|e| NotTaken::False(e.to_string()))?;
         Ok(Signer { actor: id.grantee, person: id.email, scopes: id.scopes, access_key: cert.claims().access_key.clone() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_could_not_be_looked_up_is_told_from_what_is_false() {
+        for later in [
+            "assertion rejected: discovery failed: Discovery failed for a.test: no answer",
+            "assertion rejected: manager: discovery failed: x",
+            "assertion rejected: fallback discovery failed: x",
+            "assertion rejected: access cert status unavailable (fail-closed): fetch https://a.test/s: timed out",
+            "assertion rejected: registration: the registry at https://a.test/s did not resolve: x",
+        ] {
+            assert!(matches!(NotTaken::from_text(later.into()), NotTaken::Later(_)), "{later}");
+        }
+        for no in ["assertion rejected: access cert revoked", "assertion rejected: issuer 'a.test' is not an accepted fallback", "assertion rejected: Invalid signature", "assertion rejected: issuer has no key"] {
+            assert!(matches!(NotTaken::from_text(no.into()), NotTaken::False(_)), "{no}");
+        }
     }
 }

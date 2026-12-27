@@ -349,6 +349,16 @@ presentation for the log's address; under a grant, it needs the scope
   passed; `silence` is due), `held` (a deadline has passed, and a dispute stamped
   before it holds the deal), `acknowledged`, `accepted_by_silence`,
   `disputed`, `ruled`, `paid`.
+- **An entry says when it was signed.** Its assertion must carry `iat`, within
+  ten minutes of the record's time: a later reader checks it as of then.
+- **"Cannot be looked up now" is not "false".** When an issuer or a revocation
+  list does not answer, the record and the relay say `unavailable` (503): try
+  again. `bad_presentation` (401) means that it does not check.
+- **A private half reads back as it was written**: at most 32 levels deep, and
+  no number that changes when printed and read again. Otherwise `bad_entry`.
+- **A reader checks an entry once.** What checked stays checked, whatever the
+  issuer shows later. A deal it cannot check is put aside and tried again, and
+  the others go on.
 - **An issuer is not looked up for every request.** The record and the relay
   keep what they found about an issuer (its keys, or that a domain has none)
   for 5 minutes, as they keep revocation lists, and never past its proof's

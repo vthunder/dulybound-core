@@ -338,6 +338,21 @@ async fn the_log_refuses_what_does_not_fit_and_says_which_rule() {
     let r = w.http.post(format!("{}/v1/entries", w.url)).json(&elsewhere).send().await.unwrap();
     assert_eq!(r.status().as_u16(), 401);
 
+    // Dated long ago, or not at all: nobody could check it later.
+    for at in [json!(1), Value::Null] {
+        let mut old = serde_json::to_value(seller.sign(&w.issuer, &accept.entry)).unwrap();
+        let mut parts: Vec<String> = old["presentation"].as_str().unwrap().split('~').map(str::to_owned).collect();
+        let mut token: Vec<String> = parts[1].split('.').map(str::to_owned).collect();
+        let mut claims: Value = serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(&token[1]).unwrap()).unwrap();
+        claims["iat"] = at;
+        token[1] = BASE64_URL_SAFE_NO_PAD.encode(claims.to_string());
+        parts[1] = token.join(".");
+        old["presentation"] = json!(parts.join("~"));
+        let r = w.http.post(format!("{}/v1/entries", w.url)).json(&old).send().await.unwrap();
+        let said = r.json::<Value>().await.unwrap();
+        assert!(said["error"] == "bad_presentation" && said["detail"].as_str().unwrap().contains("iat"), "{said}");
+    }
+
     // Nothing refused left a trace: the deal has its proposal and no more,
     // and the acceptance still goes in as entry 1.
     let (_, deal) = w.get(&buyer, &format!("/v1/deals/{id}")).await;

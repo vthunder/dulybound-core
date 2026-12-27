@@ -17,7 +17,7 @@ use record_core::{line, Receipt, Trust};
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum Error {
     /// The record refused, under this rule.
     #[error("{rule}: {detail}")]
@@ -286,6 +286,9 @@ pub struct Fed {
 #[derive(Debug, Clone)]
 pub struct Page {
     pub entries: Vec<Fed>,
+    /// Deals with an entry here that could not be read or does not check, and
+    /// why. The cursor moves past them: ask for the whole deal later.
+    pub aside: Vec<(String, Error)>,
     /// The cursor to read on from. Save it once the entries are saved.
     pub next: Option<u64>,
     /// The record's time when it answered.
@@ -434,8 +437,12 @@ impl Client {
             entry: RawEntry,
         }
         #[derive(Deserialize)]
+        struct Named {
+            deal: String,
+        }
+        #[derive(Deserialize)]
         struct RawPage {
-            entries: Vec<RawFed>,
+            entries: Vec<Box<serde_json::value::RawValue>>,
             next: Option<u64>,
             time_ms: u64,
         }
@@ -443,14 +450,30 @@ impl Client {
         if let Some(after) = after {
             req = req.query(&[("after", after)]);
         }
-        let raw: RawPage = Self::answer(req.send().await).await?;
-        let mut entries = Vec::with_capacity(raw.entries.len());
+        let res = req.send().await;
+        let raw: RawPage = match res {
+            // From the text: an entry nested too deep must not hide the rest.
+            Ok(r) if r.status().is_success() => {
+                let text = r.text().await.map_err(|e| Error::Unreachable(e.to_string()))?;
+                serde_json::from_str(&text).map_err(|e| Error::Unchecked(e.to_string()))?
+            }
+            other => Self::answer(other).await?,
+        };
+        let (mut entries, mut aside) = (Vec::with_capacity(raw.entries.len()), Vec::new());
         for e in raw.entries {
-            let key = deal_key(&e.key)?;
-            let read = self.check_entry(&e.deal, &key, e.entry)?;
-            entries.push(Fed { deal: e.deal, key, read });
+            let read = serde_json::from_str::<RawFed>(e.get()).map_err(|e| Error::Unchecked(e.to_string())).and_then(|f| {
+                let key = deal_key(&f.key)?;
+                Ok(Fed { read: self.check_entry(&f.deal, &key, f.entry)?, deal: f.deal, key })
+            });
+            match read {
+                Ok(fed) => entries.push(fed),
+                Err(why) => {
+                    let Named { deal } = serde_json::from_str(e.get()).map_err(|e| Error::Unchecked(e.to_string()))?;
+                    aside.push((deal, why));
+                }
+            }
         }
-        Ok(Page { entries, next: raw.next, time_ms: raw.time_ms })
+        Ok(Page { entries, aside, next: raw.next, time_ms: raw.time_ms })
     }
 
     /// Public entries after the place `after` (from the first for `None`),

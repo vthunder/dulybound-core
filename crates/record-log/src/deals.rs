@@ -41,7 +41,7 @@ use sha2::{Digest, Sha256};
 
 use crate::clock::now_ms;
 use crate::sequencer::{Rejected, Sequencer, Submission};
-use crate::signed::{mark, Signed, Verify, Who, READ, WRITE};
+use crate::signed::{mark, NotTaken, Signed, Verify, Who, READ, WRITE};
 use crate::store::{New, Place, Store};
 
 /// The most one piece of content may weigh.
@@ -266,6 +266,9 @@ impl Deals {
     pub async fn submit(self: &Arc<Self>, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
+        if private.as_ref().is_some_and(|p| !reads_back(p)) {
+            return Err(refusal("bad_entry", "the private half is nested too deep, or has a number that is not the same when read back"));
+        }
         let full = Full::open(signed, private)?;
         let named = |path: &str| full.plain(path).and_then(Value::as_str).unwrap_or_default().to_owned();
         let (one, other) = if entry.kind == Kind::Proposal { (named("/parties/proposer"), named("/parties/acceptor")) } else { Default::default() };
@@ -435,7 +438,10 @@ impl Deals {
         let Some(presentation) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("BrowserID ")) else {
             return Err(refuse(StatusCode::UNAUTHORIZED, "unauthorized", "send Authorization: BrowserID <presentation>"));
         };
-        let who = self.verify.presentation(presentation.trim()).await.map_err(|e| refuse(StatusCode::UNAUTHORIZED, "bad_presentation", e))?;
+        let who = self.verify.presentation(presentation.trim()).await.map_err(|e| match e {
+            NotTaken::Later(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("who is asking cannot be looked up now; try again: {e}")),
+            NotTaken::False(e) => refuse(StatusCode::UNAUTHORIZED, "bad_presentation", e),
+        })?;
         // A presentation that came in with an entry is in the hands of
         // whoever read that entry.
         match self.store().is_spent(&mark(presentation.trim())) {
@@ -575,6 +581,24 @@ impl Deals {
         }
         Ok(false)
     }
+}
+
+/// Whether a reader of a private half comes to what was written: JSON that is
+/// printed, read and printed again is the same, and not too deep to be read
+/// within an answer.
+fn reads_back(v: &Value) -> bool {
+    fn within(v: &Value, left: u32) -> bool {
+        match v {
+            Value::Object(m) => left > 0 && m.values().all(|v| within(v, left - 1)),
+            Value::Array(a) => left > 0 && a.iter().all(|v| within(v, left - 1)),
+            _ => true,
+        }
+    }
+    if !within(v, 32) {
+        return false;
+    }
+    let text = canonical(v);
+    serde_json::from_str::<Value>(&text).is_ok_and(|again| canonical(&again) == text)
 }
 
 /// Whether an entry fits its deal at `t`; without a state, whether it opens
@@ -802,5 +826,17 @@ async fn delete_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Pat
         Ok(true) => Json(json!({ "deleted": hash })).into_response(),
         Ok(false) => refuse(StatusCode::NOT_FOUND, "no_content", "the store holds no such content of yours"),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_private_half_must_read_back_the_same() {
+        let nested = |n: u32| (0..n).fold(json!(1), |v, _| json!([v]));
+        assert!(reads_back(&json!({ "price": "1.00", "n": 0.01, "deep": nested(20) })));
+        assert!(!reads_back(&nested(33)));
     }
 }

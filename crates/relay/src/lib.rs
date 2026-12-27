@@ -22,7 +22,7 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use dulybound_identity::live::Verify;
+use dulybound_identity::live::{NotTaken, Verify};
 use dulybound_identity::{mark, Signer};
 use relay_core::{Message, Object, Signed, Statement, StatementKind, KEEP_SECS, SCOPE, STATEMENT_SECS, TEXT_MAX};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -168,7 +168,10 @@ impl Relay {
     }
 
     async fn who(&self, presentation: &str) -> Result<Signer, No> {
-        let who = self.verify.presentation(presentation).await.map_err(|e| No(StatusCode::UNAUTHORIZED, "bad_presentation", e))?;
+        let who = self.verify.presentation(presentation).await.map_err(|e| match e {
+            NotTaken::Later(e) => No(StatusCode::SERVICE_UNAVAILABLE, "unavailable", format!("who is asking cannot be looked up now; try again: {e}")),
+            NotTaken::False(e) => No(StatusCode::UNAUTHORIZED, "bad_presentation", e),
+        })?;
         if !who.may(SCOPE) {
             return Err(No(StatusCode::FORBIDDEN, "no_scope", format!("the grant does not carry {SCOPE}")));
         }
@@ -190,6 +193,9 @@ impl Relay {
 
     /// Checks who signed what came in.
     async fn signed<T: Object>(&self, signed: &Signed) -> Result<(T, Signer), No> {
+        if !dulybound_identity::made_now(&signed.presentation) {
+            return Err(No(StatusCode::UNAUTHORIZED, "bad_presentation", "the assertion must say when it was made (iat), and that must be now".into()));
+        }
         let who = self.who(&signed.presentation).await?;
         let object = signed.check::<T>(&who).map_err(|e| No(StatusCode::BAD_REQUEST, "bad_object", e.to_string()))?;
         Ok((object, who))

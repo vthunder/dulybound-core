@@ -62,16 +62,28 @@ pub struct Issuers {
     source: Source,
     /// Keys already found, by identity domain and issuer.
     found: Arc<tokio::sync::Mutex<HashMap<(String, String), (std::time::Instant, IssuerKeys)>>>,
+    /// Lookups that failed a moment ago, and why: an issuer that does not
+    /// answer costs its time once, not for everything it signed.
+    failed: Arc<tokio::sync::Mutex<HashMap<(String, String), (std::time::Instant, String)>>>,
 }
 
 /// How long a key that was looked up is used without asking again.
 const KEEP: std::time::Duration = std::time::Duration::from_secs(600);
+/// How long a lookup that failed is not tried again.
+const FAILED_FOR: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long one lookup may take.
+const LOOKUP: std::time::Duration = std::time::Duration::from_secs(5);
+/// A key kept at least this long is looked up again before something signed
+/// with another is refused.
+const LOOK_AGAIN_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
+/// How many issuers are remembered.
+const MOST: usize = 10_000;
 
 impl Issuers {
     /// Issuers by pinned keys, each believed for any identity: for tests.
     #[must_use]
     pub fn pinned(keys: impl IntoIterator<Item = (String, PublicKey)>) -> Self {
-        Self { source: Source::Pinned(keys.into_iter().collect()), found: Arc::default() }
+        Self { source: Source::Pinned(keys.into_iter().collect()), found: Arc::default(), failed: Arc::default() }
     }
 
     /// Issuers as BrowserID finds them: through DNSSEC, with `accepted` the
@@ -83,11 +95,12 @@ impl Issuers {
     pub fn dns(accepted: Vec<String>) -> Result<Self, Error> {
         let dns = browserid_dnssec::DnsFetcher::new().map_err(|e| Error::Lookup(e.to_string()))?;
         let broker = accepted.first().cloned().unwrap_or_else(|| "browserid.me".into());
-        Ok(Self { source: Source::Dns { fetcher: Arc::new(FallbackFetcher::with_dns_fetcher(dns, broker)), accepted }, found: Arc::default() })
+        Ok(Self { source: Source::Dns { fetcher: Arc::new(FallbackFetcher::with_dns_fetcher(dns, broker)), accepted }, found: Arc::default(), failed: Arc::default() })
     }
 
     /// The keys of `iss`, if it may speak for identities of `domain`.
-    async fn keys(&self, domain: &str, iss: &str) -> Result<IssuerKeys, Error> {
+    /// Those kept for longer than `keep` are looked up again.
+    async fn keys(&self, domain: &str, iss: &str, keep: std::time::Duration) -> Result<IssuerKeys, Error> {
         let (fetcher, accepted) = match &self.source {
             Source::Pinned(keys) => {
                 let key = keys.get(iss).ok_or_else(|| Error::Invalid(format!("issuer {iss} is not trusted here")))?;
@@ -97,15 +110,42 @@ impl Issuers {
         };
         let at = (domain.to_owned(), iss.to_owned());
         if let Some((when, keys)) = self.found.lock().await.get(&at) {
-            if when.elapsed() < KEEP {
+            if when.elapsed() < keep {
                 return Ok(keys.clone());
             }
         }
-        let keys = resolve_conformant_key(fetcher.as_ref(), accepted, domain, iss).await.map_err(|e| {
-            if e.starts_with("discovery failed") || e.starts_with("fallback discovery failed") { Error::Lookup(e) } else { Error::Invalid(e) }
-        })?;
-        self.found.lock().await.insert(at, (std::time::Instant::now(), keys.clone()));
-        Ok(keys)
+        if let Some((when, why)) = self.failed.lock().await.get(&at) {
+            if when.elapsed() < FAILED_FOR {
+                return Err(Error::Lookup(why.clone()));
+            }
+        }
+        let looked = match tokio::time::timeout(LOOKUP, resolve_conformant_key(fetcher.as_ref(), accepted, domain, iss)).await {
+            Ok(Ok(keys)) => Ok(keys),
+            Ok(Err(e)) if e.starts_with("discovery failed") || e.starts_with("fallback discovery failed") => Err(e),
+            Ok(Err(e)) => return Err(Error::Invalid(e)),
+            Err(_) => Err(format!("discovery failed: {iss} did not answer in time")),
+        };
+        match looked {
+            Ok(keys) => {
+                self.failed.lock().await.remove(&at);
+                let mut found = self.found.lock().await;
+                if found.len() >= MOST {
+                    found.retain(|_, (when, _)| when.elapsed() < KEEP);
+                }
+                if found.len() < MOST {
+                    found.insert(at, (std::time::Instant::now(), keys.clone()));
+                }
+                Ok(keys)
+            }
+            Err(why) => {
+                let mut failed = self.failed.lock().await;
+                failed.retain(|_, (when, _)| when.elapsed() < FAILED_FOR);
+                if failed.len() < MOST {
+                    failed.insert(at, (std::time::Instant::now(), why.clone()));
+                }
+                Err(Error::Lookup(why))
+            }
+        }
     }
 
     /// Checks `presentation`, for `audience`, as of `at_ms`.
@@ -115,6 +155,14 @@ impl Issuers {
     /// [`Error::Lookup`] if an issuer's key could not be found for now;
     /// [`Error::Invalid`] if the presentation does not check.
     pub async fn signer_at(&self, presentation: &str, audience: &str, at_ms: u64) -> Result<Signer, Error> {
+        match self.signer_with(presentation, audience, at_ms, KEEP).await {
+            // The issuer may have another key since it was looked up.
+            Err(Error::Invalid(_)) if matches!(self.source, Source::Dns { .. }) => self.signer_with(presentation, audience, at_ms, LOOK_AGAIN_AFTER).await,
+            done => done,
+        }
+    }
+
+    async fn signer_with(&self, presentation: &str, audience: &str, at_ms: u64, keep: std::time::Duration) -> Result<Signer, Error> {
         let bad = |e: &dyn std::fmt::Display| Error::Invalid(e.to_string());
         let p: ChainPresentation = parse_presentation(presentation).map_err(|e| bad(&e))?;
         let domain = |identity: &str| email_domain(identity).map(str::to_owned).ok_or_else(|| Error::Invalid(format!("{identity} is not an identity")));
@@ -130,12 +178,12 @@ impl Issuers {
         }
         let mut issuers: HashMap<String, IssuerKeys> = HashMap::new();
         for (domain, iss) in wanted {
-            let keys = self.keys(&domain, &iss).await?;
+            let keys = self.keys(&domain, &iss, keep).await?;
             issuers.insert(iss, keys);
         }
         for host in registries {
             if !issuers.contains_key(&host) {
-                let keys = self.keys(&host, &host).await?;
+                let keys = self.keys(&host, &host, keep).await?;
                 issuers.insert(host, keys);
             }
         }
@@ -169,10 +217,30 @@ fn claims(token: &str) -> Option<serde_json::Value> {
     serde_json::from_slice(&BASE64_URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?).ok()
 }
 
+/// Who a presentation says acts, and for which person: unchecked, for one
+/// that somebody trusted has checked already.
+#[must_use]
+pub fn claimed(presentation: &str) -> Option<(String, String)> {
+    let p: ChainPresentation = parse_presentation(presentation).ok()?;
+    Some((p.access_cert.claims().identity.clone(), p.warrant.claims().grantor.clone()))
+}
+
 /// When a presentation's assertion was made, by its own word.
 #[must_use]
 pub fn made_at_ms(presentation: &str) -> Option<u64> {
-    Some(claims(presentation.split('~').nth(1)?)?.get("iat")?.as_u64()? * 1000)
+    claims(presentation.split('~').nth(1)?)?.get("iat")?.as_u64()?.checked_mul(1000)
+}
+
+/// How far from now a signature may say it was made.
+pub const MADE_WITHIN_MS: u64 = 10 * 60 * 1000;
+
+/// Whether a presentation that signs something says it was made about now.
+/// A later reader checks it as of that time, so without it, or with another,
+/// nobody could check it any more.
+#[must_use]
+pub fn made_now(presentation: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+    made_at_ms(presentation).is_some_and(|at| at.abs_diff(now) <= MADE_WITHIN_MS)
 }
 
 #[cfg(test)]
