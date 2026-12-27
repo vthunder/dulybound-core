@@ -63,7 +63,7 @@ impl Client {
     /// `issuers` is where signers of what comes back are looked up.
     #[must_use]
     pub fn new(url: &str, audience: &str, issuers: Issuers) -> Self {
-        Self { url: url.trim_end_matches('/').to_owned(), audience: audience.to_owned(), http: reqwest::Client::new(), issuers }
+        Self { url: url.trim_end_matches('/').to_owned(), audience: audience.to_owned(), http: reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).timeout(std::time::Duration::from_secs(30)).build().unwrap_or_default(), issuers }
     }
 
     #[must_use]

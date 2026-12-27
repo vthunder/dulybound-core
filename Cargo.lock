@@ -1872,11 +1872,13 @@ dependencies = [
  "base64 0.22.1",
  "browserid-core",
  "dulybound-identity",
+ "rand 0.10.5",
  "record-core",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
@@ -1929,6 +1931,7 @@ dependencies = [
  "chrono",
  "hex",
  "rand 0.10.5",
+ "record-client",
  "record-core",
  "record-log",
  "reqwest",

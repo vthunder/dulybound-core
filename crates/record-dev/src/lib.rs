@@ -16,6 +16,7 @@
 //! POST /dev/outage         {"ms"}: as advance, and nothing was countersigned meanwhile: the log has a pause
 //! POST /dev/refuse         {"on"}: while on, the record takes no entries, so a dispute has to be stamped
 //! POST /v1/stamp           {"tag", "hash"}: as the gate's, for this record
+//! POST /v1/find            {"nonce", "tags"}: as the gate's, with no signature
 //! ```
 
 use std::collections::HashMap;
@@ -129,6 +130,35 @@ async fn stamp(State(dev): State<Arc<Dev>>, Json(mut s): Json<Value>) -> Json<Va
 }
 
 #[derive(Deserialize)]
+struct Find {
+    nonce: String,
+    tags: Vec<String>,
+}
+
+/// What a gate answers when asked for lines, out of the log itself.
+async fn find(State(dev): State<Arc<Dev>>, Json(f): Json<Find>) -> Json<Value> {
+    use record_core::find::{asked, Found, Line64};
+    let hex32 = |s: &str| -> [u8; 32] { (0..32).map(|i| u8::from_str_radix(s.get(2 * i..2 * i + 2).unwrap_or_default(), 16).unwrap_or_default()).collect::<Vec<u8>>().try_into().unwrap_or_default() };
+    let tags: Vec<[u8; 32]> = f.tags.iter().map(|t| hex32(t)).collect();
+    let found: record_log::log::Result<Found> = dev.sequencer.read(|l| {
+        let size = l.published()?.map_or(0, |s| s.size);
+        let mut lines = Vec::new();
+        for tag in &tags {
+            let mut there = l.stamped(tag)?;
+            there.extend(l.find_entry(tag)?.filter(|(i, _)| *i < size));
+            for (i, line) in there {
+                lines.push(Line64::new(Some(i), l.placed_ms(i)?.unwrap_or(line.time_ms), &line));
+            }
+        }
+        Ok(Found { asked: asked(&hex32(&f.nonce), &tags), time_ms: record_log::clock::now_ms(), size, pauses: l.pauses()?.iter().filter(|p| p.0 < size).count() as u64, lines })
+    });
+    match found {
+        Ok(found) => Json(json!({ "answer": serde_json::to_string(&found).unwrap_or_default(), "signature": "" })),
+        Err(e) => Json(json!({ "error": "unavailable", "detail": e.to_string() })),
+    }
+}
+
+#[derive(Deserialize)]
 struct Refuse {
     on: bool,
 }
@@ -232,7 +262,7 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     let deals = Arc::new(if gate_url.is_some() { deals.with_gate() } else { deals });
     let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: if gate_url.is_some() { "gate-token".into() } else { String::new() } };
     let dev = Arc::new(Dev { audience: url.clone(), issuer, own, people: Mutex::default(), sequencer, refusing: false.into() });
-    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/outage", post(outage)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
+    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/outage", post(outage)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).route("/v1/find", post(find)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
     tokio::spawn(async move { axum::serve(listener, routes).await });
     Ok(Running { url, relay_url, log: log_vkey, issuer: ISSUER, issuer_key, own_key, gate_url, gate_db, _dir: dir })
 }

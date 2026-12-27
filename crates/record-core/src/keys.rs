@@ -26,6 +26,13 @@ impl Key {
     pub fn stamp(&self, line: &crate::line::Line) -> Vec<u8> {
         self.plain.sign(&crate::stamp::message(line)).encode().to_vec()
     }
+
+    /// A gate's signature on what it answers when asked for lines
+    /// ([`crate::find`]).
+    #[must_use]
+    pub fn found(&self, answer: &str) -> Vec<u8> {
+        self.plain.sign(&crate::find::message(answer)).encode().to_vec()
+    }
 }
 
 /// A key from its name and 32-byte seed. For the log's own key the name is

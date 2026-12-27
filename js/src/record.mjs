@@ -62,6 +62,17 @@ export const commitment = (key, signedBytes) => mac(key, "dulybound-record/v1/co
 /** What a stamped line holds of the dispute entry it keeps a place for. */
 export const stampCommitment = (key, entryBytes) => mac(key, "dulybound-record/v1/stamp-commit", [entryBytes]);
 
+// --- base64, taken only as it is written -------------------------------------
+
+/** Bytes from base64 (or base64url, unpadded). Node reads past spaces, other
+ *  alphabets and missing padding; a verifier that does would take what
+ *  another refuses. */
+function strict(text, encoding, what) {
+  const bytes = Buffer.from(typeof text === "string" ? text : "", encoding);
+  if (typeof text !== "string" || bytes.toString(encoding) !== text) fail("malformed", `${what} is not ${encoding}`);
+  return bytes;
+}
+
 // --- canonical JSON ---------------------------------------------------------
 
 /** Canonical JSON (RFC 8785) for what entries hold: sorted keys, no
@@ -105,6 +116,10 @@ const PLAIN = {
   approved: [], opened: [], settled: [], refunded: [], ended: ["reason"], adjudicator: ["from", "to"], ruling: ["outcome"],
   paid: ["accepted", "late", "value_band", "currency"], unpaid: ["debtor", "creditor", "value_band", "currency", "ruled"],
 };
+/** Every kind of entry there is. */
+const KINDS = new Set([...PUBLIC_KINDS, "proposal", "acceptance", "withdrawal", "declined", "delivery", "acknowledgement", "changes", "silence", "dispute", "response", "replace_adjudicator", "handoff", "receipt", "failed"]);
+/** How deep an entry may be nested. */
+const DEEPEST = 127;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /** The hash of a private half, as the entry carries it. */
@@ -127,6 +142,10 @@ function checkPlain(entry) {
   if (!isObject(half)) fail("malformed", "the body is not an object");
   const extra = known && Object.keys(half).find((k) => !known.includes(k));
   if (extra) fail("malformed", `${extra} has no place in what the public can read of this entry`);
+  for (const [group, members] of [["parties", ["proposer", "acceptor"]], ["roles", ["payer", "payee"]]]) {
+    const other = known && isObject(half[group]) && Object.keys(half[group]).find((k) => !members.includes(k));
+    if (other) fail("malformed", `${group} has no ${other}`);
+  }
 }
 
 /** Text as a note is stored: 32 random bytes, then the text. */
@@ -134,9 +153,23 @@ export const noteBytes = (text) => Buffer.concat([randomBytes(32), Buffer.from(t
 /** The text of a stored note. */
 export const noteText = (stored) => Buffer.from(stored).subarray(32).toString("utf8");
 
+/** The signed object's bytes: what a line's hash is taken over. */
+const signedBytes = ({ entry, presentation, signature }) => Buffer.from(canonical({ entry, presentation, signature }), "utf8");
+
+function depth(v) {
+  let [deepest, level] = [0, [v]];
+  while ((level = level.filter((x) => x !== null && typeof x === "object")).length) {
+    if (++deepest > DEEPEST) fail("malformed", "nested too deep");
+    level = level.flatMap((x) => Object.values(x));
+  }
+}
+
 function openSigned(signed) {
-  const bytes = Buffer.from(signed.entry, "base64url");
+  if (!isObject(signed) || ![signed.entry, signed.presentation, signed.signature].every((x) => typeof x === "string")) fail("malformed", "not a signed entry");
+  const bytes = strict(signed.entry, "base64url", "an entry");
   const entry = JSON.parse(bytes.toString("utf8"));
+  if (!isObject(entry) || entry.v !== 1 || !KINDS.has(entry.kind) || typeof entry.by !== "string") fail("malformed", "not an entry");
+  depth(entry);
   if (!entryBytes(entry).equals(bytes)) fail("mismatch", "the entry is not in canonical form");
   return entry;
 }
@@ -161,6 +194,8 @@ function openJws(jws, typed, what) {
   return JSON.parse(Buffer.from(p, "base64url").toString("utf8"));
 }
 const peek = (jws) => JSON.parse(Buffer.from(String(jws).split(".")[1] || "", "base64url").toString("utf8"));
+/** `*`, `<namespace>.*`, or the holder itself. */
+const holds = (matcher, holder) => matcher === "*" || matcher === holder || (String(matcher).endsWith(".*") && String(holder).startsWith(matcher.slice(0, -1)));
 const covers = (pattern, value) => pattern === value || (pattern.includes("*") && value.startsWith(pattern.slice(0, pattern.indexOf("*"))) && value.endsWith(pattern.slice(pattern.indexOf("*") + 1)));
 
 /**
@@ -176,7 +211,7 @@ export function signerOf(signed, { audience, atMs, issuerKey }) {
   if (parts.length !== 4) fail("signer", "not a presentation");
   const keyOf = (iss, identity) => issuerKey(iss, identity) || fail("signer", `${iss} may not speak for ${identity}`);
   const at = Math.floor(atMs / 1000);
-  const current = (c, what) => { if (!(c.iat <= at + 60 && at <= c.exp)) fail("signer", `${what} was not valid then`); return c; };
+  const current = (c, what) => { if (!(c.iat <= at + CLOCKS_MS / 1000 && at <= c.exp)) fail("signer", `${what} was not valid then`); return c; };
   const [c0, , w0, g0] = parts.map(peek);
   const cert = current(openJws(parts[0], keyOf(c0.iss, c0.identity), "access cert"), "access cert");
   const assertion = current(openJws(parts[1], cert["public-key"], "assertion"), "assertion");
@@ -187,9 +222,17 @@ export function signerOf(signed, { audience, atMs, issuerKey }) {
   if (!config.identities.some((i) => covers(i, warrant.grantor))) fail("signer", "the grant is not its grantor's");
   const bindings = [].concat(warrant.binding ?? []);
   const holder = bindings.filter((b) => b.kind === "holder").map((b) => b.matcher).concat(warrant.holder ?? []);
-  if (warrant.grantee !== cert.identity || !holder.length || !holder.every((m) => covers(m, cert.holder))) fail("signer", "the grant is to someone else");
+  if (warrant.grantee !== cert.identity || !holder.length || !holder.every((m) => holds(m, cert.holder))) fail("signer", "the grant is to someone else");
+  if (bindings.some((b) => b.kind !== "holder" && !(b.kind === "requester" && assertion.req_origin && b.origin === assertion.req_origin))) fail("signer", "the grant is for requests from another site");
+  if (assertion.req_origin && !bindings.some((b) => b.kind === "requester")) fail("signer", "a request from a site, and the grant names none");
   const entry = openSigned(signed);
   const scopes = (warrant.scopes || []).map((s) => (typeof s === "string" ? s : s.scope));
+  for (const limits of [cert.constraints, config.constraints].filter((c) => c != null)) {
+    if (Object.keys(limits).some((k) => !["aud", "scopes", "max-ttl"].includes(k))) fail("signer", "a certificate has a limit not known here");
+    if (limits.aud != null && !limits.aud.hashes.includes(b64u(sha256(strict(limits.aud.salt, "base64url", "a salt"), audience)))) fail("signer", "a certificate is not for this address");
+    if (limits.scopes != null && scopes.some((s) => !limits.scopes.includes(s))) fail("signer", "a certificate does not allow what is granted");
+    if (limits["max-ttl"] != null && warrant.exp - warrant.iat > limits["max-ttl"]) fail("signer", "the grant is good for longer than a certificate allows");
+  }
   if (entry.by !== cert.identity || !(warrant.grantor === cert.identity || scopes.includes("record:write"))) fail("signer", `not an entry ${cert.identity} may write`);
   if (!checkSignature(cert["public-key"], Buffer.concat([CONTEXT, Buffer.from(signed.entry, "base64url")]), Buffer.from(signed.signature, "base64url"))) fail("signer", "the signature is not over this entry");
   return { actor: cert.identity, person: warrant.grantor, scopes };
@@ -205,7 +248,7 @@ export function signerOf(signed, { audience, atMs, issuerKey }) {
 export function checkPublic(item, trust, { audience = null, issuerKey = null } = {}) {
   const { index, line } = trust.verify(item.receipt);
   if (index !== item.index || line.timeMs !== item.time_ms) fail("mismatch", "the receipt is for another line");
-  if (line.kind !== "public" || !line.hash.equals(sha256(Buffer.from(canonical(item.signed), "utf8")))) fail("mismatch", "the line is not this public entry's");
+  if (line.kind !== "public" || !line.hash.equals(sha256(signedBytes(item.signed)))) fail("mismatch", "the line is not this public entry's");
   const open = (signed) => { const e = openSigned(signed); checkPlain(e); return e; };
   const entry = open(item.signed);
   if (!PUBLIC_KINDS.has(entry.kind)) fail("mismatch", "that kind of entry is not public");
@@ -276,19 +319,21 @@ export class Trust {
    *  signedAt: [[name, ms]] }. Every signer must have signed it. */
   openState(checkpoint) {
     const text = String(checkpoint);
-    const split = text.indexOf("\n\n");
-    if (split < 0) fail("state", "not a signed note");
+    const split = text.lastIndexOf("\n\n");
+    if (split < 0 || !text.endsWith("\n")) fail("state", "not a signed note");
     const body = text.slice(0, split + 1);
     const [origin, sizeText, hashText] = body.split("\n");
     if (!/^(0|[1-9][0-9]*)$/.test(sizeText || "")) fail("state", "the state has no size");
     const size = Number(sizeText);
-    const hash = Buffer.from(hashText || "", "base64");
+    const hash = strict(hashText || "", "base64", "the root hash");
     if (hash.length !== 32) fail("state", "the state has no root hash");
     if (origin !== this.origin) fail("origin", `the state is ${origin}'s, not ${this.origin}'s`);
-    const sigs = text.slice(split + 2).split("\n").filter((l) => l.startsWith("— ")).map((l) => {
-      const [, name, blob] = l.split(" ");
-      const b = Buffer.from(blob || "", "base64");
-      return { name, id: b.length >= 4 ? b.readUInt32BE(0) : -1, sig: b.subarray(4) };
+    const sigs = text.slice(split + 2, -1).split("\n").map((l) => {
+      const [dash, name, blob, more] = l.split(" ");
+      if (dash !== "—" || !name || !blob || more !== undefined) fail("state", "not a signed note");
+      const b = strict(blob, "base64", "a signature");
+      if (b.length < 5) fail("state", "not a signed note");
+      return { name, id: b.readUInt32BE(0), sig: b.subarray(4) };
     });
     const signedAt = [];
     for (const s of this.signers) {
@@ -304,10 +349,11 @@ export class Trust {
 
   /** Checks a receipt → { index, line, stateSize, signedAt }. */
   verify(receipt) {
-    const line = parseLine(Buffer.from(receipt.line, "base64"));
+    const line = parseLine(strict(receipt.line, "base64", "the line"));
     const state = this.openState(receipt.checkpoint);
-    const proof = (receipt.proof || []).map((h) => {
-      const b = Buffer.from(h, "base64");
+    if (!Array.isArray(receipt.proof)) fail("malformed", "the receipt has no proof");
+    const proof = receipt.proof.map((h) => {
+      const b = strict(h, "base64", "a proof hash");
       if (b.length !== 32) fail("malformed", "a proof hash is not 32 bytes");
       return b;
     });
@@ -350,26 +396,30 @@ function rootFromInclusion(index, size, leaf, proof) {
  * the log (or the gate) for the tag after the last one to know.
  */
 export function checkDeal(view, trust, { first = 0 } = {}) {
-  const key = Buffer.from(view.key, "base64url");
+  const key = strict(view.key, "base64url", "the deal's key");
   if (key.length !== 32) fail("malformed", "the deal's key is not 32 bytes");
   const out = [];
   let n = first, lastTime = 0;
   for (const e of view.entries || []) {
     if (e.n !== n) fail("gap", `entry ${n} is missing`);
+    // What no signed state shows yet may still be anything: read up to there.
+    if (!e.receipt && n > 0) break;
     if (!e.receipt) fail("unpublished", `entry ${n} has no receipt yet`);
     const checked = trust.verify(e.receipt);
-    const signedBytes = Buffer.from(canonical(e.signed), "utf8");
     if (checked.index !== e.index) fail("mismatch", `entry ${n}: the receipt is for another line`);
-    const bytes = Buffer.from(e.signed.entry, "base64url");
-    const entry = JSON.parse(bytes.toString("utf8"));
+    const entry = openSigned(e.signed);
+    checkPlain(entry);
     const open = PUBLIC_KINDS.has(entry.kind);
     if (checked.line.kind !== (open ? "public" : "entry") || !checked.line.tag.equals(entryTag(key, view.id, n))) fail("mismatch", `entry ${n}: the line is not this deal's entry ${n}`);
-    if (!checked.line.hash.equals(open ? sha256(signedBytes) : commitment(key, signedBytes))) fail("mismatch", `entry ${n}: the line is for other content`);
+    if (!checked.line.hash.equals(open ? sha256(signedBytes(e.signed)) : commitment(key, signedBytes(e.signed)))) fail("mismatch", `entry ${n}: the line is for other content`);
     if (checked.line.timeMs < lastTime) fail("mismatch", `entry ${n}: earlier than the entry before it`);
     lastTime = checked.line.timeMs;
-    if (!entryBytes(entry).equals(bytes)) fail("mismatch", `entry ${n}: not in canonical form`);
     if (n === 0 ? dealId(entry) !== view.id : entry.deal !== view.id) fail("mismatch", `entry ${n}: belongs to another deal`);
-    if (HALVED_KINDS.has(entry.kind) && (!e.private || privateHash(e.private) !== entry.body.private)) fail("mismatch", `entry ${n}: the private half is not the one it carries the hash of`);
+    if (!HALVED_KINDS.has(entry.kind) && e.private != null) fail("mismatch", `entry ${n}: this kind of entry has no private half`);
+    if (HALVED_KINDS.has(entry.kind)) {
+      if (!isObject(e.private) || strict(e.private.salt ?? "", "base64url", "the salt").length !== 32) fail("malformed", `entry ${n}: a private half is an object with a salt of 32 bytes`);
+      if (privateHash(e.private) !== entry.body.private) fail("mismatch", `entry ${n}: the private half is not the one it carries the hash of`);
+    }
     out.push({ n, private: e.private ?? null, index: e.index, timeMs: checked.line.timeMs, kind: entry.kind, by: entry.by, body: entry.body, entry, signed: e.signed });
     n += 1;
   }
@@ -442,15 +492,23 @@ export class Record {
   /**
    * Writes an entry `{ kind, deal?, body?, private?, carries? }` by this
    * agent; for a kind of two halves `body` and `private` are what `halves`
-   * gives. With a proposal, `key` is the deal's key (32 bytes). Returns `{ deal, n, index, time_ms,
+   * gives. `key` is the deal's key (32 bytes): a
+   * proposal brings it, and the receipt is checked with it. Returns `{ deal, n, index, time_ms,
    * receipt, status }`, or throws a RecordError whose `code` is the rule the
    * log refused it under.
    */
   async write(entry, { key = null } = {}) {
     const signed = signEntry({ ...entry, by: this.by }, await this.agent.assertionWithAccessKey(this.audience));
-    const body = { ...signed, ...(entry.private ? { private: entry.private } : {}), ...(key ? { key: b64u(key) } : {}) };
+    const body = { ...signed, ...(entry.private ? { private: entry.private } : {}), ...(key && entry.kind === "proposal" ? { key: b64u(key) } : {}) };
     const placed = await this.#json(await this.http(`${this.url}/v1/entries`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }));
-    if (this.trust && placed.receipt) this.trust.verify(placed.receipt);
+    if (!this.trust) return placed;
+    if (!placed.receipt) fail("unproved", "the record gave no receipt for the entry: read the deal to see whether it has it");
+    // For this very entry, not just any line. With no key given the tag,
+    // which says which deal and place it is, cannot be checked.
+    const { index, line } = this.trust.verify(placed.receipt);
+    const open = PUBLIC_KINDS.has(entry.kind);
+    const ofKey = !key || (line.tag.equals(entryTag(key, entry.deal ?? placed.deal, placed.n)) && (open || line.hash.equals(commitment(key, signedBytes(signed)))));
+    if (index !== placed.index || (entry.deal ?? placed.deal) !== placed.deal || line.kind !== (open ? "public" : "entry") || !ofKey || (open && !line.hash.equals(sha256(signedBytes(signed))))) fail("mismatch", "the receipt is not for the entry that was sent");
     return placed;
   }
 
@@ -460,6 +518,7 @@ export class Record {
   async deal(id, { after = null, wait = 0 } = {}) {
     const q = after == null ? "" : `?after=${after}&wait=${wait}`;
     const view = await this.#json(await this.#read(`/v1/deals/${encodeURIComponent(id)}${q}`));
+    if (view.id !== id) fail("mismatch", `asked for ${id}, the record sent ${view.id}`);
     if (this.trust) view.checked = checkDeal(view, this.trust, { first: after == null ? 0 : after + 1 });
     return view;
   }

@@ -274,6 +274,25 @@ presentation for the log's address; under a grant, it needs the scope
   1 MiB, checked against its hash on the way in. Whoever put it there can
   delete it; the entry that names its hash stays.
 
+The answer to a write counts only with a receipt for the entry that was sent.
+The key and state that `GET /v1/deals/{id}` gives are for convenience: a
+client works both out, or checks them, from the entries (design.md, "A party
+reads its deal"). An entry whose `v` is not 1 is refused, by the log and by
+readers.
+
+The gate, at its own address:
+
+- `POST /v1/stamp`: stamps a line for a refused dispute (design.md, "A
+  refused dispute").
+- `POST /v1/find` with `{nonce, tags}` (hex, 32 bytes each, at most 32
+  tags): the lines that carry the tags. Answers `{answer, signature}`.
+  `answer` is JSON as text: `{asked, time_ms, size, pauses, lines}`, with
+  `asked` the SHA-256 of the nonce and the tags in their order (base64),
+  `size` that of the last state the gate signed, and `lines` a list of
+  `{index, placed_ms, line}`; `index` is null for a line the gate stamped
+  that is not in a state it signed yet. The signature is by the gate's key
+  over `dulybound-gate/v1/found`, a newline and `answer`. No sign-in.
+
 ## Open questions
 
 1. **The scope's name.** `record:write` is new, and people approve grants

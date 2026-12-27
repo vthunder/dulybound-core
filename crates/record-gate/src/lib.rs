@@ -16,6 +16,9 @@
 //! not include it gets no more signatures from the gate, so it cannot
 //! publish anything, and everyone can see that it stopped.
 //!
+//! Anyone can also ask which lines carry some tags (`POST /v1/find`): with a
+//! deal's key a reader so learns whether the record left something out.
+//!
 //! To the log the gate looks like a witness: `POST /add-checkpoint`, as in
 //! C2SP tlog-witness. The gate fetches lines from the log's `/v1/lines`
 //! rather than being sent them (tlog-mirror's `add-entries`): what it checks
@@ -34,6 +37,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
+use record_core::find::{self, Found, Line64, SignedAnswer};
 use record_core::keys::{key, verifier, Key};
 use record_core::receipt::CLOCKS_MS;
 use record_core::{Hash, Kind, Line, Trust, LINE_LEN};
@@ -56,6 +60,9 @@ const SIGN_IN_WITHIN: Duration = Duration::from_secs(8);
 
 /// How many stamped lines go to the log in one request; it takes 1000.
 const HAND_OVER: usize = 500;
+
+/// The most lines the gate takes in one answer of the log's.
+const LINES_AT_ONCE: u64 = 1 << 20;
 
 pub struct Settings {
     /// The gate's name, URL-like.
@@ -259,6 +266,43 @@ impl Gate {
             Err(_) => tracing::warn!("a sign-in could not be checked in time"),
         }
         Asker::Address(address)
+    }
+
+    /// Which lines carry these tags, in the last state this gate signed and
+    /// among those it stamped since. Signed by the gate.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn find(&self, nonce: &[u8; 32], tags: &[[u8; 32]]) -> anyhow::Result<SignedAnswer> {
+        let found = {
+            let inner = self.inner();
+            // The copy may hold lines taken for a state not signed yet.
+            let size = inner.db.query_row("SELECT size FROM signed WHERE id = 1", [], |r| r.get::<_, i64>(0)).optional()?.unwrap_or(0) as u64;
+            let mut lines = Vec::new();
+            for tag in tags {
+                let mut there = inner.copy.stamped(tag)?;
+                there.extend(inner.copy.find_entry(tag)?);
+                there.retain(|(index, _)| *index < size);
+                for (index, line) in &there {
+                    lines.push(Line64::new(Some(*index), inner.copy.placed_ms(*index)?.unwrap_or(line.time_ms), line));
+                }
+                let mut st = inner.db.prepare_cached("SELECT hash, time_ms FROM stamps WHERE tag = ?1 ORDER BY time_ms")?;
+                for row in st.query_map(params![tag.as_slice()], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?)))? {
+                    let (hash, time_ms) = row?;
+                    let Ok(hash) = hash.try_into() else { continue };
+                    let line = Line { kind: Kind::Stamped, time_ms: time_ms as u64, tag: *tag, hash };
+                    if !there.iter().any(|(_, l)| *l == line) {
+                        lines.push(Line64::new(None, line.time_ms, &line));
+                    }
+                }
+            }
+            let pauses = inner.copy.pauses()?.iter().filter(|(index, _)| *index < size).count() as u64;
+            Found { asked: find::asked(nonce, tags), time_ms: now_ms(), size, pauses, lines }
+        };
+        let answer = serde_json::to_string(&found)?;
+        let signature = BASE64_STANDARD.encode(self.key.found(&answer));
+        Ok(SignedAnswer { answer, signature })
     }
 
     /// Hands lines over as they are stamped, a few at once, and every three
@@ -517,9 +561,14 @@ impl Gate {
     /// The log's lines from `at`, as many as it sends at once: one at least,
     /// and none from `to` on.
     async fn fetch_some(&self, at: u64, to: u64) -> anyhow::Result<Vec<Line>> {
-        let bytes = self.http.get(format!("{}/v1/lines?from={at}&to={to}", self.settings.log_url)).send().await?.error_for_status()?.bytes().await?;
+        let mut res = self.http.get(format!("{}/v1/lines?from={at}&to={to}", self.settings.log_url)).send().await?.error_for_status()?;
+        let most = (to - at).min(LINES_AT_ONCE) as usize * LINE_LEN;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            anyhow::ensure!(bytes.len() + chunk.len() <= most, "the log sent more lines than asked for");
+            bytes.extend_from_slice(&chunk);
+        }
         anyhow::ensure!(!bytes.is_empty() && bytes.len() % LINE_LEN == 0, "the log sent {} bytes for lines {at} to {to}", bytes.len());
-        anyhow::ensure!((bytes.len() / LINE_LEN) as u64 <= to - at, "the log sent more lines than asked for");
         bytes.chunks(LINE_LEN).zip(at..).map(|(chunk, n)| Line::from_bytes(chunk).ok_or_else(|| anyhow::anyhow!("line {n} is not a line"))).collect()
     }
 }
@@ -555,6 +604,20 @@ struct Stamp {
     sign_in: Option<SignIn>,
 }
 
+#[derive(Deserialize)]
+struct Find {
+    /// 32 bytes, hex: the answer names it, so an older one is of no use.
+    nonce: String,
+    /// 32 bytes each, hex; [`find::TAGS`] at most.
+    tags: Vec<String>,
+}
+
+/// The question in `POST /v1/find`, if it is one.
+fn question(f: &Find) -> Option<([u8; 32], Vec<[u8; 32]>)> {
+    let tags = (f.tags.len() <= find::TAGS).then(|| f.tags.iter().map(|t| hex32(t)).collect::<Option<Vec<_>>>())??;
+    Some((hex32(&f.nonce)?, tags))
+}
+
 fn hex32(s: &str) -> Option<[u8; 32]> {
     hex::decode(s).ok()?.try_into().ok()
 }
@@ -572,6 +635,19 @@ pub fn router(gate: std::sync::Arc<Gate>) -> Router {
             g.last(q.before).await.map_or_else(|e| text(StatusCode::SERVICE_UNAVAILABLE, e.to_string()), |t| Json(json!({ "time_ms": t })).into_response())
         }))
         .route("/add-checkpoint", post(|State(g): State<std::sync::Arc<Gate>>, body: Bytes| async move { g.add_checkpoint(&body).await }))
+        .route(
+            "/v1/find",
+            post(|State(g): State<std::sync::Arc<Gate>>, Json(f): Json<Find>| async move {
+                let Some((nonce, tags)) = question(&f) else {
+                    return (StatusCode::BAD_REQUEST, Json(json!({ "error": "bad_request", "detail": format!("nonce and tags are 32 bytes each, in hex; {} tags at most", find::TAGS) }))).into_response();
+                };
+                match tokio::task::spawn_blocking(move || g.find(&nonce, &tags)).await {
+                    Ok(Ok(said)) => Json(said).into_response(),
+                    Ok(Err(e)) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "unavailable", "detail": e.to_string() }))).into_response(),
+                    Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": "unavailable", "detail": "the lookup did not finish" }))).into_response(),
+                }
+            }),
+        )
         .route(
             "/v1/stamp",
             post(|State(g): State<std::sync::Arc<Gate>>, headers: HeaderMap, Json(b): Json<Stamp>| async move {

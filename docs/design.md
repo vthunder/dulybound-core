@@ -64,11 +64,26 @@ The entry counts from step 5. There is no "pending".
 ### 2. A party reads its deal
 
 1. The agent asks the store for the deal's entries and their receipts.
-2. It checks each receipt against the countersigners' keys.
+2. It checks each receipt against the countersigners' keys, and that the
+   receipt is for the line of that very entry of the deal it asked for.
 3. To be sure nothing is withheld, it works out the tag of the next entry
-   the deal would have, and the deal's stamped-dispute tag, and looks for
-   them in the public log (Dulybound's copy or the gate's). Absent means
-   the deal has nothing further as of that log state.
+   the deal would have, and the deal's stamped-dispute tags, and asks the
+   gate which lines carry them (`POST /v1/find`). The gate answers from its
+   copy of the log, signed, with a nonce of the asker's in it. No line means
+   the deal has nothing further. The answer also says how many pauses the
+   log has, and the gate's time: a record whose clock is far from it is not
+   believed on the time.
+4. It works out the deal's state itself, from the entries, the stamped lines
+   and the pauses. If the rules do not allow what the record sent, that is an
+   error; the record's own word for the state is never used.
+
+If the gate does not answer, the deal can still be read, marked as not
+confirmed: there may be a newer entry, or a stamped dispute. Nobody may then
+act on the other side's silence; a service waits until the gate confirms.
+
+The same goes for writing. "Placed" counts only with a receipt for the entry
+that was sent. Without one the agent reads the deal until it shows the entry,
+or, for a dispute, goes to the gate (flow 4).
 
 ### 3. A paymaster or adjudicator that is not Dulybound's
 
@@ -88,8 +103,9 @@ Dulybound runs the log and a paymaster. It could refuse a buyer's dispute
 and then charge because the buyer "said nothing". The gate, a countersigner
 Dulybound's log cannot do without, stops that.
 
-1. The buyer's agent submits the dispute. The log refuses it or does not
-   answer.
+1. The buyer's agent submits the dispute. The log refuses it, does not
+   answer, or proves nothing. That the log calls it too late does not settle
+   it if the agent's own clock says otherwise: the gate's time will.
 2. The agent sends the gate one log line: the deal's stamped-dispute tag
    (worked out from the deal key) and the dispute entry's hash under the
    deal key. The gate cannot read either. The agent signs in.
@@ -321,12 +337,14 @@ requires both signatures on a receipt.
   witnesses can be stock too.
 - **The gate** is a C2SP tlog-mirror with two additions. A mirror receives
   and checks every log line before it signs, and serves its copy of the
-  log. The additions: a `stamp` endpoint, and one rule before signing, that
-  every line it stamped more than a minute ago is in its copy. Nothing on
-  the wire of either protocol changes.
+  log. The additions: a `stamp` endpoint, a `find` endpoint, and one rule
+  before signing, that every line it stamped more than a minute ago is in its
+  copy. Nothing on the wire of either protocol changes.
 
 The gate's copy is the public log only: lines of a time, a tag and a hash.
-It holds no deal data. It is an independent place to list a deal from, and
+It holds no deal data. Whoever asks it for a deal's tags shows it that those
+lines belong together, and from which address, but not whose deal it is or
+what about; it does not log what it is asked. It is an independent place to list a deal from, and
 an archive of the log outside Dulybound.
 
 At first Dulybound runs one witness and one gate, on infrastructure apart

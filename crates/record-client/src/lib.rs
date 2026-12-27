@@ -5,16 +5,21 @@
 //! and, to write, the access key's seed that made it (browserid-agent's
 //! `assertion_with_access_seed`).
 
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
 use base64::prelude::*;
 use browserid_core::KeyPair;
 use dulybound_identity::{Issuers, Signer};
 use record_core::deal::{deal_digest, deal_id, Deal, Entry, Kind, Status};
+use record_core::find::{self, SignedAnswer};
 use record_core::full::Full;
 use record_core::signed::Signed;
 use record_core::public::{line_hash, Item, Public};
-use record_core::tags::{commitment, entry_tag};
+use record_core::receipt::CLOCKS_MS;
+use record_core::tags::{commitment, entry_tag, stamp_commitment, stamp_tag};
 use record_core::{line, Receipt, Trust};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 #[derive(Clone, Debug, thiserror::Error)]
@@ -27,6 +32,10 @@ pub enum Error {
     /// What the record sent does not check against the log.
     #[error("the record's answer does not check: {0}")]
     Unchecked(String),
+    /// The record says it took the entry, and nothing proves it yet: that
+    /// comes once the countersigners have signed. Read the deal to see.
+    #[error("not proved to be in the log yet: {0}")]
+    Unproved(String),
 }
 
 impl Error {
@@ -73,11 +82,10 @@ pub struct Stamp {
 /// if there is no answer, [`Error::Unchecked`] if the gate did not stamp what
 /// it was asked to.
 pub async fn stamp(http: &reqwest::Client, url: &str, trust: &Trust, presentation: &str, access_seed: &[u8; 32], tag: &[u8; 32], hash: &[u8; 32]) -> Result<Stamp> {
-    let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
     let down = |e: reqwest::Error| Error::Unreachable(format!("the gate: {e}"));
     let key = KeyPair::from_seed(access_seed).map_err(|e| Error::Unchecked(format!("the access key: {e}")))?;
     let ask = serde_json::json!({ "tag": hex(tag), "hash": hex(hash), "presentation": presentation, "signature": BASE64_URL_SAFE_NO_PAD.encode(key.sign(&record_core::stamp::ask(tag, hash))) });
-    let res = http.post(format!("{}/v1/stamp", url.trim_end_matches('/'))).timeout(std::time::Duration::from_secs(20)).json(&ask).send().await.map_err(down)?;
+    let res = http.post(format!("{}/v1/stamp", url.trim_end_matches('/'))).timeout(Duration::from_secs(20)).json(&ask).send().await.map_err(down)?;
     let status = res.status();
     let answer: Value = res.json().await.map_err(down)?;
     if status.is_client_error() {
@@ -96,6 +104,91 @@ pub async fn stamp(http: &reqwest::Client, url: &str, trust: &Trust, presentatio
         return Err(Error::Unchecked("the gate's signature on the stamp".into()));
     }
     Ok(stamp)
+}
+
+/// A line a gate stamped for a dispute in a deal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stamped {
+    /// Its place in the log; `None` if it has none yet.
+    pub index: Option<u64>,
+    /// When it reached the log, as the gate saw it.
+    pub placed_ms: u64,
+    pub time_ms: u64,
+    pub hash: [u8; 32],
+}
+
+/// What a gate said about some tags.
+#[derive(Debug, Clone)]
+pub struct Found {
+    /// The gate's time.
+    pub time_ms: u64,
+    /// How many pauses the log has.
+    pub pauses: u64,
+    /// Every line with one of the tags, with its place and when it came.
+    pub lines: Vec<(Option<u64>, u64, line::Line)>,
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Asks the gate at `url` which lines carry these tags. It keeps a copy of
+/// the log, so its answer holds against the record's.
+///
+/// # Errors
+///
+/// [`Error::Unreachable`] if there is no answer, [`Error::Unchecked`] if it
+/// is not the gate's, or not to this question.
+pub async fn find(http: &reqwest::Client, url: &str, trust: &Trust, tags: &[[u8; 32]]) -> Result<Found> {
+    let down = |e: String| Error::Unreachable(format!("the gate: {e}"));
+    let nonce: [u8; 32] = rand::random();
+    let ask = serde_json::json!({ "nonce": hex(&nonce), "tags": tags.iter().map(|t| hex(t)).collect::<Vec<_>>() });
+    let res = http.post(format!("{}/v1/find", url.trim_end_matches('/'))).timeout(Duration::from_secs(10)).json(&ask).send().await.map_err(|e| down(e.to_string()))?;
+    if !res.status().is_success() {
+        return Err(down(res.status().to_string()));
+    }
+    let said: SignedAnswer = res.json().await.map_err(|e| down(e.to_string()))?;
+    let bad = |why: &str| Error::Unchecked(format!("the gate's answer: {why}"));
+    let found = trust.found(&said, &find::asked(&nonce, tags)).ok_or_else(|| bad("not signed by the gate, or not to what was asked"))?;
+    let lines = found.lines.iter().map(|l| Some((l.index, l.placed_ms, l.line().filter(|line| tags.contains(&line.tag))?))).collect::<Option<_>>().ok_or_else(|| bad("a line that was not asked for"))?;
+    Ok(Found { time_ms: found.time_ms, pauses: found.pauses, lines })
+}
+
+/// The state a deal's entries leave, by the rules, with the places stamped
+/// for its disputes and the log's pauses.
+///
+/// # Errors
+///
+/// Says which entry the rules do not allow.
+pub fn replay(key: &[u8; 32], entries: &[Read], stamps: &[Stamped], pauses: &[line::Pause]) -> std::result::Result<Deal, String> {
+    let open = |e: &Read| Full::open(&e.signed, e.private.clone()).map_err(|r| format!("entry {}: {r}", e.n));
+    let first = entries.first().ok_or("the deal has no proposal")?;
+    let mut deal = Deal::open(&open(first)?, first.time_ms).map_err(|r| format!("entry 0: {r}"))?;
+    deal.pauses = pauses.to_vec();
+    // The log judged each entry with the stamped lines before it, and by its
+    // own clock of when they came, which only it knows to the second. So a
+    // place counts as short as can be against what a deadline allows, and as
+    // long as can be for the dispute it was held for.
+    let mut coming: Vec<&Stamped> = stamps.iter().collect();
+    for e in &entries[1..] {
+        coming.retain(|s| {
+            let there = s.index.is_some_and(|i| i < e.index);
+            if there {
+                deal.hold_placed(s.time_ms, s.hash, 0);
+            }
+            !there
+        });
+        let placed = if e.entry.kind == Kind::Dispute { u64::MAX } else { 0 };
+        deal.holds.iter_mut().for_each(|h| h.placed_ms = placed);
+        deal.take(&open(e)?, Some(&stamp_commitment(key, &e.entry.bytes())), e.time_ms).map_err(|r| format!("entry {}: {r}", e.n))?;
+    }
+    for s in coming {
+        deal.hold_placed(s.time_ms, s.hash, s.placed_ms);
+    }
+    for h in &mut deal.holds {
+        h.placed_ms = stamps.iter().find(|s| s.time_ms == h.time_ms && s.hash == h.hash).map_or(h.time_ms, |s| s.placed_ms);
+    }
+    Ok(deal)
 }
 
 /// Text as a note is stored: 32 random bytes, then the text. An entry holds
@@ -194,7 +287,6 @@ struct RawView {
     id: String,
     key: String,
     time_ms: u64,
-    deal: Deal,
     entries: Vec<RawEntry>,
 }
 
@@ -226,15 +318,25 @@ impl Read {
     }
 }
 
-/// A deal as the record has it.
+/// A deal: its entries, each proved to be in the log, and the state they
+/// leave by the rules. If it is `whole`, nothing here is the record's word.
 #[derive(Debug, Clone)]
 pub struct View {
     pub id: String,
     pub key: [u8; 32],
-    /// The record's time when it answered.
+    /// The time when it was read: the record's, or the gate's if the record's
+    /// is far from it.
     pub time_ms: u64,
     pub deal: Deal,
     pub entries: Vec<Read>,
+    /// The places stamped for disputes in it.
+    pub stamps: Vec<Stamped>,
+    /// Whether the gate confirmed that nothing is left out. If it could not
+    /// be asked, there may be more entries, or a stamped dispute: do nothing
+    /// that rests on the other side's silence.
+    pub whole: bool,
+    /// How many more entries the record names that nothing proves yet.
+    pub unproved: usize,
 }
 
 impl View {
@@ -249,6 +351,17 @@ impl View {
     pub fn last(&self, kind: Kind) -> Option<&Read> {
         self.entries.iter().rev().find(|e| e.entry.kind == kind)
     }
+}
+
+/// A deal's entries, each checked by itself: see [`Client::open`].
+#[derive(Debug, Clone)]
+pub struct Opened {
+    pub key: [u8; 32],
+    /// The record's time when it answered.
+    pub time_ms: u64,
+    pub entries: Vec<Read>,
+    /// How many more entries the record names that nothing proves yet.
+    pub unproved: usize,
 }
 
 fn deal_key(text: &str) -> Result<[u8; 32]> {
@@ -309,15 +422,60 @@ pub struct Listed {
 pub struct Client {
     url: String,
     http: reqwest::Client,
-    trust: Option<std::sync::Arc<Trust>>,
+    trust: Option<Arc<Trust>>,
+    gate: Option<String>,
+    /// The log's pauses, each with its place, as last read.
+    pauses: Arc<RwLock<Vec<(u64, line::Pause)>>>,
+}
+
+/// How long the record has to answer, and to take or give content.
+const ANSWER: Duration = Duration::from_secs(30);
+const CONTENT: Duration = Duration::from_secs(120);
+
+/// Why a deal could not be put together.
+enum Not {
+    /// The gate knows of more than the record shows. For a moment that is
+    /// so of every new line: the gate signs before the record publishes.
+    Behind(String),
+    Failed(Error),
+}
+
+impl From<Error> for Not {
+    fn from(e: Error) -> Self {
+        Self::Failed(e)
+    }
 }
 
 impl Client {
     /// `trust` names the log and the countersigners whose signatures every
-    /// state must carry. Without it nothing read is checked: for tests only.
+    /// state must carry.
     #[must_use]
-    pub fn new(url: &str, trust: Option<Trust>) -> Self {
-        Self { url: url.trim_end_matches('/').to_owned(), http: reqwest::Client::new(), trust: trust.map(std::sync::Arc::new) }
+    pub fn new(url: &str, trust: Trust) -> Self {
+        Self { trust: Some(Arc::new(trust)), ..Self::unchecked(url) }
+    }
+
+    /// FOR TESTS ONLY: a client that believes whatever it is told.
+    #[must_use]
+    pub fn unchecked(url: &str) -> Self {
+        let http = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(ANSWER).build().unwrap_or_default();
+        Self { url: url.trim_end_matches('/').to_owned(), http, trust: None, gate: None, pauses: Arc::default() }
+    }
+
+    /// The gate at `url` is asked whether a deal is whole.
+    #[must_use]
+    pub fn with_gate(mut self, url: &str) -> Self {
+        self.gate = Some(url.trim_end_matches('/').to_owned());
+        self
+    }
+
+    /// Asks the gate which lines carry these tags: see [`find`].
+    ///
+    /// # Errors
+    ///
+    /// As [`find`]; [`Error::Unreachable`] if there is no gate to ask.
+    pub async fn find(&self, tags: &[[u8; 32]]) -> Result<Found> {
+        let (Some(gate), Some(trust)) = (&self.gate, &self.trust) else { return Err(Error::Unreachable("no gate was named".into())) };
+        find(&self.http, gate, trust, tags).await
     }
 
     async fn answer<T: serde::de::DeserializeOwned>(res: reqwest::Result<reqwest::Response>) -> Result<T> {
@@ -349,7 +507,7 @@ impl Client {
     /// # Errors
     ///
     /// If the record does not answer, or one does not check.
-    pub async fn pauses(&self, after: Option<u64>) -> Result<Vec<(u64, line::Pause)>> {
+    async fn pauses_after(&self, after: Option<u64>) -> Result<Vec<(u64, line::Pause)>> {
         #[derive(Deserialize)]
         struct One {
             index: u64,
@@ -361,7 +519,7 @@ impl Client {
         struct All {
             pauses: Vec<One>,
         }
-        let mut req = self.http.get(format!("{}/v1/pauses", self.url)).timeout(std::time::Duration::from_secs(20));
+        let mut req = self.http.get(format!("{}/v1/pauses", self.url)).timeout(Duration::from_secs(20));
         if let Some(after) = after {
             req = req.query(&[("after", after)]);
         }
@@ -380,52 +538,112 @@ impl Client {
         Ok(out)
     }
 
+    /// The log's pauses as last read: deadlines wait for them.
+    #[must_use]
+    pub fn pauses(&self) -> Vec<line::Pause> {
+        self.pauses.read().unwrap_or_else(PoisonError::into_inner).iter().map(|p| p.1).collect()
+    }
+
+    /// Reads and checks the pauses that are new, and gives them all.
+    ///
+    /// # Errors
+    ///
+    /// If the record does not answer, or one does not check.
+    pub async fn read_pauses(&self) -> Result<Vec<line::Pause>> {
+        let last = self.pauses.read().unwrap_or_else(PoisonError::into_inner).last().map(|p| p.0);
+        let new = self.pauses_after(last).await?;
+        {
+            let mut kept = self.pauses.write().unwrap_or_else(PoisonError::into_inner);
+            let last = kept.last().map(|p| p.0);
+            kept.extend(new.into_iter().filter(|p| last.is_none_or(|l| p.0 > l)));
+        }
+        Ok(self.pauses())
+    }
+
     fn auth(presentation: &str) -> String {
         format!("BrowserID {presentation}")
     }
 
-    /// Writes a signed entry, with its private half if it has one. With a
-    /// proposal, `key` is the deal's key.
+    /// Writes a signed entry, with its private half if it has one. `key` is
+    /// the deal's: a proposal brings it, and with it the receipt is checked
+    /// to be for this entry.
     ///
     /// # Errors
     ///
-    /// [`Error::Refused`] names the rule.
-    pub async fn write(&self, signed: &Signed, private: Option<&Value>, key: Option<&[u8; 32]>) -> Result<Placed> {
+    /// [`Error::Refused`] names the rule. With [`Error::Unproved`] the entry
+    /// may be in the deal or not.
+    pub async fn write(&self, signed: &Signed, private: Option<&Value>, key: &[u8; 32]) -> Result<Placed> {
+        let entry = signed.entry().map_err(|r| Error::Unchecked(r.to_string()))?;
         let mut body = serde_json::to_value(signed).expect("a signed entry is JSON");
         if let Some(private) = private {
             body["private"] = private.clone();
         }
-        if let Some(key) = key {
+        if entry.kind == Kind::Proposal {
             body["key"] = Value::String(BASE64_URL_SAFE_NO_PAD.encode(key));
         }
-        let placed: Placed = Self::answer(self.http.post(format!("{}/v1/entries", self.url)).json(&body).send().await).await?;
-        if let (Some(trust), Some(receipt)) = (&self.trust, &placed.receipt) {
-            trust.verify(receipt).map_err(|e| Error::Unchecked(e.to_string()))?;
+        let mut placed: Placed = Self::answer(self.http.post(format!("{}/v1/entries", self.url)).json(&body).send().await).await?;
+        let Some(trust) = &self.trust else { return Ok(placed) };
+        let Some(receipt) = &placed.receipt else { return Err(Error::Unproved("the record gave no receipt for the entry".into())) };
+        let checked = trust.verify(receipt).map_err(|e| Error::Unchecked(e.to_string()))?;
+        let id = entry.deal.clone().unwrap_or_else(|| deal_id(&entry.digest()));
+        let digest = deal_digest(&id).ok_or_else(|| Error::Unchecked("not a deal's id".into()))?;
+        if placed.deal != id || checked.index != placed.index || checked.line.tag != entry_tag(key, &digest, placed.n) || !holds(&checked.line, key, signed, entry.kind) {
+            return Err(Error::Unchecked("the receipt is not for the entry that was sent".into()));
         }
+        placed.time_ms = checked.line.time_ms;
         Ok(placed)
     }
 
-    /// Reads a deal, checking every entry against the log. `after` and
-    /// `wait_secs` hold the read until there is an entry past that number.
+    /// Waits up to `wait_secs` for the deal to have an entry past number
+    /// `after`, by the record's word.
     ///
     /// # Errors
     ///
-    /// If the record refuses, or what it sends does not check.
-    pub async fn deal(&self, presentation: &str, id: &str, after: Option<u64>, wait_secs: u64) -> Result<View> {
-        let mut req = self.http.get(format!("{}/v1/deals/{id}", self.url)).header("authorization", Self::auth(presentation));
-        if let Some(after) = after {
-            req = req.query(&[("after", after), ("wait", wait_secs)]).timeout(std::time::Duration::from_secs(wait_secs + 15));
-        }
-        let raw: RawView = Self::answer(req.send().await).await?;
-        self.check(raw, after.map_or(0, |a| a + 1))
+    /// If the record refuses.
+    pub async fn wait(&self, presentation: &str, id: &str, after: u64, wait_secs: u64) -> Result<()> {
+        let req = self.http.get(format!("{}/v1/deals/{id}", self.url)).header("authorization", Self::auth(presentation)).query(&[("after", after), ("wait", wait_secs)]).timeout(Duration::from_secs(wait_secs + 15));
+        Self::answer::<Value>(req.send().await).await.map(|_| ())
     }
 
-    fn check(&self, raw: RawView, first: u64) -> Result<View> {
-        let bad = |why: String| Error::Unchecked(why);
+    /// Reads a deal: checks every entry against the log, asks the gate
+    /// whether there is more, and works the state out. `known` are the stamps
+    /// an earlier read found, for when the gate does not answer.
+    ///
+    /// # Errors
+    ///
+    /// If the record refuses, or what it sends does not check, or is not all.
+    pub async fn deal(&self, presentation: &str, id: &str, known: &[Stamped]) -> Result<View> {
+        let mut wait = Duration::from_millis(250);
+        loop {
+            let raw: Value = Self::answer(self.http.get(format!("{}/v1/deals/{id}", self.url)).header("authorization", Self::auth(presentation)).send().await).await?;
+            match self.put_together(id, &raw, known).await {
+                Ok(view) => return Ok(view),
+                Err(Not::Failed(e)) => return Err(e),
+                Err(Not::Behind(why)) if wait > Duration::from_secs(4) => return Err(Error::Unchecked(format!("{id}: {why}"))),
+                Err(Not::Behind(_)) => tokio::time::sleep(wait).await,
+            }
+            wait *= 2;
+        }
+    }
+
+    /// Checks a deal as the record sent it, entry by entry: the deal asked
+    /// for, each entry with a receipt for its own line, none missing between
+    /// them, in the order of their times. It does not check that the rules
+    /// allow them, or that there are no more: [`Self::deal`] does.
+    ///
+    /// # Errors
+    ///
+    /// Says what does not check.
+    pub fn open(&self, id: &str, sent: &Value) -> Result<Opened> {
+        let raw = RawView::deserialize(sent).map_err(|e| Error::Unchecked(e.to_string()))?;
+        let bad = |why: String| Error::Unchecked(format!("{id}: {why}"));
+        if raw.id != id {
+            return Err(bad(format!("the record sent {} instead", raw.id)));
+        }
         let key = deal_key(&raw.key)?;
-        let mut entries = Vec::with_capacity(raw.entries.len());
-        for (i, e) in raw.entries.into_iter().enumerate() {
-            let n = first + i as u64;
+        let given = raw.entries.len();
+        let mut entries: Vec<Read> = Vec::with_capacity(given);
+        for (n, e) in (0..).zip(raw.entries) {
             if e.n != n {
                 return Err(bad(format!("entry {n} is missing")));
             }
@@ -434,9 +652,67 @@ impl Client {
             if self.trust.is_some() && e.receipt.is_none() && n > 0 {
                 break;
             }
-            entries.push(self.check_entry(&raw.id, &key, e)?);
+            let e = self.check_entry(id, &key, e)?;
+            if entries.last().is_some_and(|before| before.time_ms > e.time_ms) {
+                return Err(bad(format!("entry {n} is earlier than the one before it")));
+            }
+            entries.push(e);
         }
-        Ok(View { id: raw.id, key, time_ms: raw.time_ms, deal: raw.deal, entries })
+        Ok(Opened { key, time_ms: raw.time_ms, unproved: given - entries.len(), entries })
+    }
+
+    async fn put_together(&self, id: &str, sent: &Value, known: &[Stamped]) -> std::result::Result<View, Not> {
+        let bad = |why: String| Error::Unchecked(format!("{id}: {why}"));
+        let Opened { key, mut time_ms, entries, unproved } = self.open(id, sent)?;
+        let digest = deal_digest(id).ok_or_else(|| bad("not a deal's id".into()))?;
+        let mut pauses = self.pauses();
+        let (stamps, whole) = match self.stamps(&key, &digest, entries.len() as u64).await {
+            Ok((stamps, found)) => {
+                if time_ms.abs_diff(found.time_ms) > CLOCKS_MS {
+                    time_ms = found.time_ms;
+                }
+                if found.pauses != pauses.len() as u64 {
+                    pauses = self.read_pauses().await?;
+                    if found.pauses > pauses.len() as u64 {
+                        return Err(Not::Behind("the record leaves out a pause".into()));
+                    }
+                }
+                (stamps, true)
+            }
+            Err(Not::Failed(Error::Unreachable(_))) => {
+                pauses = self.read_pauses().await?;
+                (known.to_vec(), false)
+            }
+            Err(e) => return Err(e),
+        };
+        let deal = replay(&key, &entries, &stamps, &pauses).map_err(|why| if whole { bad(why) } else { Error::Unreachable(format!("the gate did not say what it stamped, and without that {id} does not add up: {why}")) })?;
+        Ok(View { id: id.to_owned(), key, time_ms, deal, entries, stamps, whole, unproved })
+    }
+
+    /// The places stamped in a deal of `entries` entries, by the gate's word,
+    /// which must know of no entry after those.
+    async fn stamps(&self, key: &[u8; 32], digest: &[u8; 32], entries: u64) -> std::result::Result<(Vec<Stamped>, Found), Not> {
+        // Who has a dispute stamped uses the tag after as many stamps as it
+        // knows of, so there are none past the first tags without one.
+        let (next, mut from, mut upto) = (entry_tag(key, digest, entries), 0, 4);
+        let mut stamps: Vec<Stamped> = Vec::new();
+        loop {
+            let tags: Vec<[u8; 32]> = std::iter::once(next).chain((from..upto).map(|n| stamp_tag(key, digest, n))).collect();
+            let found = self.find(&tags).await?;
+            for (index, placed_ms, line) in &found.lines {
+                match line.kind {
+                    line::Kind::Stamped if line.tag != next => stamps.push(Stamped { index: *index, placed_ms: *placed_ms, time_ms: line.time_ms, hash: line.hash }),
+                    line::Kind::Entry | line::Kind::Public if line.tag == next => return Err(Not::Behind(format!("the record leaves out entry {entries}"))),
+                    // Anyone may have any tag stamped.
+                    _ => {}
+                }
+            }
+            if (stamps.len() as u64) < upto {
+                stamps.sort_by_key(|s| (s.index.is_none(), s.index, s.time_ms));
+                return Ok((stamps, found));
+            }
+            (from, upto) = (upto, (stamps.len() as u64 + 1).min(upto + find::TAGS as u64 - 1));
+        }
     }
 
     /// One entry of `deal`, against its receipt and itself.
@@ -487,7 +763,7 @@ impl Client {
             next: Option<u64>,
             time_ms: u64,
         }
-        let mut req = self.http.get(format!("{}/v1/entries", self.url)).header("authorization", Self::auth(presentation)).query(&[("wait", wait_secs)]).timeout(std::time::Duration::from_secs(wait_secs + 30));
+        let mut req = self.http.get(format!("{}/v1/entries", self.url)).header("authorization", Self::auth(presentation)).query(&[("wait", wait_secs)]).timeout(Duration::from_secs(wait_secs + 30));
         if let Some(after) = after {
             req = req.query(&[("after", after)]);
         }
@@ -524,7 +800,7 @@ impl Client {
     ///
     /// If the record does not answer.
     pub async fn public(&self, after: Option<u64>, wait_secs: u64) -> Result<PublicPage> {
-        let mut req = self.http.get(format!("{}/v1/public", self.url)).query(&[("wait", wait_secs)]).timeout(std::time::Duration::from_secs(wait_secs + 30));
+        let mut req = self.http.get(format!("{}/v1/public", self.url)).query(&[("wait", wait_secs)]).timeout(Duration::from_secs(wait_secs + 30));
         if let Some(after) = after {
             req = req.query(&[("after", after)]);
         }
@@ -551,7 +827,7 @@ impl Client {
     /// If the record refuses.
     pub async fn put(&self, presentation: &str, deal: &str, bytes: Vec<u8>) -> Result<String> {
         let hash = record_core::signed::content_hash(&bytes);
-        let _: Value = Self::answer(self.http.put(format!("{}/v1/deals/{deal}/content/{hash}", self.url)).header("authorization", Self::auth(presentation)).body(bytes).send().await).await?;
+        let _: Value = Self::answer(self.http.put(format!("{}/v1/deals/{deal}/content/{hash}", self.url)).timeout(CONTENT).header("authorization", Self::auth(presentation)).body(bytes).send().await).await?;
         Ok(hash)
     }
 
@@ -561,7 +837,7 @@ impl Client {
     ///
     /// If the record refuses or sends other content.
     pub async fn get(&self, presentation: &str, deal: &str, hash: &str) -> Result<Vec<u8>> {
-        let res = self.http.get(format!("{}/v1/deals/{deal}/content/{hash}", self.url)).header("authorization", Self::auth(presentation)).send().await;
+        let res = self.http.get(format!("{}/v1/deals/{deal}/content/{hash}", self.url)).timeout(CONTENT).header("authorization", Self::auth(presentation)).send().await;
         match res {
             Ok(r) if r.status().is_success() => {
                 let bytes = r.bytes().await.map_err(|e| Error::Unreachable(e.to_string()))?.to_vec();

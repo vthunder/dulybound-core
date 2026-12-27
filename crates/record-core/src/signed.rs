@@ -39,6 +39,9 @@ impl Signed {
         if entry.bytes() != bytes {
             return Err(bad("the entry is not in canonical JSON"));
         }
+        if entry.v != 1 {
+            return Err(bad("v must be 1"));
+        }
         Ok(entry)
     }
 

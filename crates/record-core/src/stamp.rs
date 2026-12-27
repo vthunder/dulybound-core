@@ -29,13 +29,18 @@ pub fn message(line: &Line) -> Vec<u8> {
 /// it stamped.
 #[must_use]
 pub fn verify(vkey: &str, line: &Line, signature: &[u8]) -> bool {
+    line.kind == Kind::Stamped && signed(vkey, &message(line), signature)
+}
+
+/// Whether `signature` is one of the key `vkey` on `message`.
+pub(crate) fn signed(vkey: &str, message: &[u8], signature: &[u8]) -> bool {
     let key = || {
         let typed = BASE64_STANDARD.decode(vkey.splitn(3, '+').nth(2)?).ok()?;
         let raw = typed.strip_prefix(&[signed_note::SignatureType::MlDsa44 as u8])?;
         Some(VerifyingKey::<MlDsa44>::decode(&raw.try_into().ok()?))
     };
     let (Some(key), Ok(signature)) = (key(), Signature::<MlDsa44>::try_from(signature)) else { return false };
-    line.kind == Kind::Stamped && key.verify(&message(line), &signature).is_ok()
+    key.verify(message, &signature).is_ok()
 }
 
 #[cfg(test)]

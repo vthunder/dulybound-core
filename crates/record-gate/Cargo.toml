@@ -27,6 +27,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+record-client.workspace = true
 browserid-core.workspace = true
 chrono.workspace = true
 tempfile.workspace = true

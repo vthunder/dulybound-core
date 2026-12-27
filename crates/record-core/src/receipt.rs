@@ -95,6 +95,19 @@ impl Trust {
         self.countersigners.is_empty() || self.countersigners.iter().any(|c| crate::stamp::verify(c, line, signature))
     }
 
+    /// The gate's answer about the lines that carry some tags, if a
+    /// countersigner signed it and it answers `asked`. With no countersigners
+    /// there is nobody to sign, and every such answer passes.
+    #[must_use]
+    pub fn found(&self, said: &crate::find::SignedAnswer, asked: &str) -> Option<crate::find::Found> {
+        let signature = BASE64_STANDARD.decode(&said.signature).unwrap_or_default();
+        let message = crate::find::message(&said.answer);
+        if !self.countersigners.is_empty() && !self.countersigners.iter().any(|c| crate::stamp::signed(c, &message, &signature)) {
+            return None;
+        }
+        serde_json::from_str(&said.answer).ok().filter(|f: &crate::find::Found| f.asked == asked)
+    }
+
     /// Checks a signed state: every required signature is on it and valid,
     /// and it is this log's. Returns the state and when each signed it.
     ///

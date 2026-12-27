@@ -477,3 +477,42 @@ async fn what_the_gate_told_the_log_stays_true() {
     assert!(ask("gate-token", now() + 60_000).await.json::<Value>().await.unwrap()["time_ms"].is_u64());
     assert!(w.line(3).await["receipt"].is_null());
 }
+
+/// A reader with a deal's key asks for the tags its lines would have.
+#[tokio::test]
+async fn the_gate_says_which_lines_carry_a_tag_and_signs_it() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    let http = reqwest::Client::new();
+    let ask = async |trust: &Trust, tags: &[[u8; 32]]| record_client::find(&http, &w.gate_url, trust, tags).await;
+    let none = ask(&w.trust, &[[1; 32], [2; 32]]).await.unwrap();
+    assert!(none.lines.is_empty() && none.pauses == 0);
+
+    assert!(w.line(1).await["receipt"].is_object());
+    let (_, stamped) = w.stamp(2).await;
+    let found = ask(&w.trust, &[[1; 32], [2; 32], [3; 32]]).await.unwrap();
+    assert_eq!(found.lines.len(), 2);
+    assert_eq!((found.lines[0].0, found.lines[0].2.kind), (Some(0), Kind::Entry));
+    // A stamp counts from when it was made, in the log or not yet.
+    assert_eq!((found.lines[1].2.kind, json!(found.lines[1].2.time_ms)), (Kind::Stamped, stamped["time_ms"].clone()));
+    for _ in 0..50 {
+        if ask(&w.trust, &[[2; 32]]).await.unwrap().lines[0].0 == Some(1) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let later = ask(&w.trust, &[[2; 32]]).await.unwrap();
+    assert_eq!((later.lines.len(), later.lines[0].0), (1, Some(1)), "in the log now, and named once");
+
+    // Another key's answer is not the gate's, and no answer is for another question.
+    let keys = |gate: [u8; 32]| Trust::new(&key("record.test/log", &[9; 32]).unwrap().verifier_key, &[&key("gate.test/g", &gate).unwrap().verifier_key]).unwrap();
+    assert!(matches!(ask(&keys([12; 32]), &[[1; 32]]).await, Err(record_client::Error::Unchecked(_))));
+    let said: record_core::find::SignedAnswer = http.post(format!("{}/v1/find", w.gate_url)).json(&json!({ "nonce": hex::encode([5; 32]), "tags": [hex::encode([1; 32])] })).send().await.unwrap().json().await.unwrap();
+    let asked = |nonce: u8, tag: u8| record_core::find::asked(&[nonce; 32], &[[tag; 32]]);
+    assert!(w.trust.found(&said, &asked(5, 1)).is_some());
+    assert!(w.trust.found(&said, &asked(6, 1)).is_none() && w.trust.found(&said, &asked(5, 2)).is_none());
+    let changed = record_core::find::SignedAnswer { answer: said.answer.replace("\"pauses\":0", "\"pauses\":1"), ..said.clone() };
+    assert!(w.trust.found(&changed, &asked(5, 1)).is_none());
+    // Too many at once.
+    let many: Vec<String> = (0..33).map(|n| hex::encode([n; 32])).collect();
+    assert_eq!(http.post(format!("{}/v1/find", w.gate_url)).json(&json!({ "nonce": hex::encode([5; 32]), "tags": many })).send().await.unwrap().status(), 400);
+}
