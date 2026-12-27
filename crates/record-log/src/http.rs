@@ -101,7 +101,8 @@ struct NewLine {
 
 /// Whether `given` is the secret, in a time that says nothing about how much
 /// of it was right. No secret set: nothing is.
-pub(crate) fn same_secret(given: &str, secret: &str) -> bool {
+#[must_use]
+pub fn same_secret(given: &str, secret: &str) -> bool {
     use sha2::{Digest, Sha256};
     !secret.is_empty() && Sha256::digest(given.as_bytes()) == Sha256::digest(secret.as_bytes())
 }

@@ -124,7 +124,7 @@ impl World {
         let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
         log.only_grows().unwrap();
-        let sequencer = Sequencer::start(log, Options { gather, witnesses });
+        let sequencer = Sequencer::start(log, Options { gather, witnesses, ..Options::default() });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(more(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into())));
         deals.repair().unwrap();
@@ -999,7 +999,17 @@ async fn a_missed_deadline_waits_for_what_the_gate_stamped() {
     let line = json!({ "tag": hex::encode(record_core::tags::stamp_tag(&[5; 32], &deal_digest(&stamped).unwrap(), 0)), "hash": hex::encode(record_core::tags::stamp_commitment(&[5; 32], &dispute.entry.bytes())), "time_ms": deadline - 700 });
     assert_eq!(hand(json!([line]), later + 1).await, 0);
     assert_eq!(end(&stamped).await.1["error"], "held");
-    assert_eq!(end(&quiet).await.0, 200);
+    // A pause might still have moved the other deadline until a state is
+    // countersigned after it: that is asked for at once.
+    let mut ended = end(&quiet).await;
+    for _ in 0..30 {
+        if ended.1["error"] != "held" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        ended = end(&quiet).await;
+    }
+    assert_eq!(ended.0, 200, "{}", ended.1);
     assert_eq!(w.write(&buyer, &dispute, None).await.0, 200);
 }
 
@@ -1083,4 +1093,34 @@ async fn a_placed_entry_stays_as_it_is() {
         assert!(db.execute_batch(sql).is_err(), "{sql}");
     }
     assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.1["entries"].as_array().unwrap().len(), 3);
+}
+
+/// While nothing was countersigned nobody could rely on the log: a delivery
+/// is due later by that, and is not missed before.
+#[tokio::test]
+async fn a_pause_gives_a_late_delivery_its_time_back() {
+    let w = World::gated().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let (_, opened) = w.write(&buyer, &proposal_in("s1", |half| half["schedule"]["deliver_secs"] = json!(2)), Some(&[5; 32])).await;
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    assert_eq!(w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.0, 200);
+    let (_, a) = w.write(&pay, &w.approval(&pay, &id).await, None).await;
+    let since = a["time_ms"].as_u64().unwrap();
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:d" }));
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    assert_eq!(w.write(&seller, &delivery, None).await.1["error"], "too_late");
+
+    let pause = w.sequencer.with(|l| l.pause(since + 100, since + 2200, 1000)).unwrap().unwrap();
+    // A second one of the same while says nothing new.
+    assert_eq!(w.sequencer.with(|l| l.pause(since + 100, since + 2200, 1000)).unwrap(), None);
+    w.sequencer.beat_soon();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    w.sequencer.note_stamps_until(u64::MAX);
+    let shown = w.http.get(format!("{}/v1/pauses", w.url)).send().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(shown["pauses"][0]["start_ms"], since + 100);
+    let receipt = serde_json::from_value(shown["pauses"][0]["receipt"].clone()).unwrap();
+    assert_eq!(w.trust.verify(&receipt).unwrap().line.pause(), Some(pause));
+    assert_eq!(w.write(&pay, &entry(Kind::Ended, PAY, Some(&id), json!({ "reason": "missed" })), None).await.1["error"], "too_early");
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.1["status"]["deliver_by_ms"], since + 2000 + (pause.end_ms - pause.start_ms));
+    assert_eq!(w.write(&seller, &delivery, None).await.0, 200);
 }

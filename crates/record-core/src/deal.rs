@@ -12,6 +12,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::full::Full;
+use crate::line::Pause;
 use crate::money::{value_band, Price};
 use crate::signed::Signed;
 
@@ -25,6 +26,8 @@ pub const SILENCE_GRACE_MS: u64 = 5 * 60 * 1000;
 /// when the stamped line reached the log: while the log is away nobody can
 /// hand the dispute in.
 pub const HOLD_MS: u64 = 48 * 3600 * 1000;
+/// The most that pauses move one deadline.
+pub const MOST_PAUSE_MS: u64 = 48 * 3_600_000;
 /// How long after a failed charge a debt may be declared.
 pub const UNPAID_AFTER_MS: u64 = 7 * 24 * 3600 * 1000;
 
@@ -244,6 +247,10 @@ pub struct Deal {
     /// Each party's latest nomination of another adjudicator.
     pub nominations: Vec<(String, String)>,
     pub holds: Vec<Hold>,
+    /// The log's pauses: deadlines that were running then are later by them.
+    /// Not of the deal's own entries, so whoever works a deal out sets them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pauses: Vec<Pause>,
     /// The hashes of the signed entries a public entry must carry.
     pub proposal: String,
     pub acceptance: Option<String>,
@@ -362,6 +369,7 @@ impl Deal {
             handoffs: Vec::new(),
             nominations: Vec::new(),
             holds: Vec::new(),
+            pauses: Vec::new(),
             proposal: full.hash.clone(),
             acceptance: None,
             dispute: None,
@@ -389,11 +397,37 @@ impl Deal {
     pub fn deadline_ms(&self) -> Option<u64> {
         match self.phase {
             Phase::Proposed => Some(self.terms.expires_at.saturating_mul(1000)),
-            Phase::Accepted { at_ms } => Some(at_ms.saturating_add(APPROVAL_WINDOW_MS)),
-            Phase::Awaiting { since_ms } => Some(since_ms.saturating_add(self.terms.deliver_secs.saturating_mul(1000))),
-            Phase::Review { delivered_ms } => Some(delivered_ms.saturating_add(self.terms.review_secs.saturating_mul(1000))),
+            Phase::Accepted { at_ms } => Some(self.over_ms(at_ms, APPROVAL_WINDOW_MS)),
+            Phase::Awaiting { since_ms } => Some(self.over_ms(since_ms, self.terms.deliver_secs.saturating_mul(1000))),
+            Phase::Review { delivered_ms } => Some(self.over_ms(delivered_ms, self.terms.review_secs.saturating_mul(1000))),
             _ => None,
         }
+    }
+
+    /// When a window of `length_ms` that opened at `from_ms` is over: later
+    /// by what the log's pauses took of it, 48 hours at most. (An offer's
+    /// expiry is a date, and does not move.)
+    #[must_use]
+    pub fn over_ms(&self, from_ms: u64, length_ms: u64) -> u64 {
+        let mut pauses = self.pauses.clone();
+        pauses.sort_unstable_by_key(|p| p.start_ms);
+        let (mut over, mut moved, mut from) = (from_ms.saturating_add(length_ms), 0, from_ms);
+        for p in pauses {
+            if p.start_ms > over {
+                break;
+            }
+            let lost = p.end_ms.saturating_sub(p.start_ms.max(from)).min(MOST_PAUSE_MS - moved);
+            over = over.saturating_add(lost);
+            moved += lost;
+            from = from.max(p.end_ms);
+        }
+        over
+    }
+
+    /// The first moment a charge that failed may be declared a debt.
+    #[must_use]
+    pub fn unpaid_at_ms(&self) -> Option<u64> {
+        self.failed_ms.map(|f| self.over_ms(f, UNPAID_AFTER_MS))
     }
 
     /// The stamped dispute from before the current deadline that holds the
@@ -587,8 +621,8 @@ impl Deal {
             }
             Unpaid => {
                 by(&self.terms.paymaster, "a debt")?;
-                match self.failed_ms {
-                    Some(f) if !self.unpaid && self.paid.is_none() && now_ms >= f + UNPAID_AFTER_MS => {
+                match self.unpaid_at_ms() {
+                    Some(due) if !self.unpaid && self.paid.is_none() && now_ms >= due => {
                         let creditor = full.str("/creditor").unwrap_or_default();
                         let debtor = full.str("/debtor").unwrap_or_default();
                         if !self.is_party(debtor) || debtor == creditor || !(self.is_party(creditor) || creditor == self.adjudicator || creditor == self.terms.paymaster) {
@@ -792,7 +826,7 @@ impl Deal {
             Phase::Proposed if past(self.deadline_ms()) => Status::Expired,
             Phase::Proposed => Status::Proposed { expires_ms: self.terms.expires_at.saturating_mul(1000) },
             Phase::Accepted { .. } if past(self.deadline_ms()) => Status::Lapsed,
-            Phase::Accepted { at_ms } => Status::Accepted { approve_by_ms: at_ms + APPROVAL_WINDOW_MS },
+            Phase::Accepted { .. } => Status::Accepted { approve_by_ms: self.deadline_ms().unwrap_or(u64::MAX) },
             Phase::Withdrawn => Status::Withdrawn,
             Phase::Declined => Status::Declined,
             Phase::Awaiting { .. } | Phase::Review { .. } => {
@@ -1333,5 +1367,31 @@ mod tests {
         for [given, wanted] in vectors {
             assert_eq!(canonical(&serde_json::from_str(&given).unwrap()), wanted, "{given}");
         }
+    }
+
+    #[test]
+    fn a_pause_moves_the_deadlines_it_falls_into_and_no_others() {
+        const HOUR: u64 = 60 * MIN;
+        let mut d = Deal::open(&proposal(), T).unwrap();
+        let over = |d: &mut Deal, pauses: &[(u64, u64)]| {
+            d.pauses = pauses.iter().map(|(a, b)| Pause { start_ms: T + a * MIN, end_ms: T + b * MIN }).collect();
+            (d.over_ms(T + HOUR, HOUR) - T) / MIN
+        };
+        assert_eq!(over(&mut d, &[]), 120);
+        // Before it, across its start, within, across its end, after it.
+        assert_eq!(over(&mut d, &[(10, 50)]), 120);
+        assert_eq!(over(&mut d, &[(40, 70)]), 130);
+        assert_eq!(over(&mut d, &[(70, 80)]), 130);
+        assert_eq!(over(&mut d, &[(110, 170)]), 180);
+        assert_eq!(over(&mut d, &[(121, 170)]), 120);
+        // One moves the deadline into the next; what they share counts once.
+        assert_eq!(over(&mut d, &[(125, 135), (70, 80)]), 140);
+        assert_eq!(over(&mut d, &[(70, 90), (80, 100)]), 150);
+        // 48 hours at most, together.
+        assert_eq!(over(&mut d, &[(70, 70 + 40 * 60), (80 + 40 * 60, 80 + 80 * 60)]), 120 + 48 * 60);
+        // The offer's own date stands.
+        let expires = d.deadline_ms();
+        d.pauses.clear();
+        assert_eq!(d.deadline_ms(), expires);
     }
 }

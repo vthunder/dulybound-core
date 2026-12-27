@@ -63,6 +63,7 @@ async fn main() -> anyhow::Result<()> {
         log_url: env("GATE_LOG_URL").context("GATE_LOG_URL is not set")?.trim_end_matches('/').to_owned(),
         log_token: env("GATE_LOG_TOKEN").unwrap_or_default(),
         grace: env("GATE_GRACE_SECS").and_then(|v| v.parse().ok()).map_or(GRACE, Duration::from_secs),
+        pause_over: Duration::from_millis(record_core::line::PAUSE_OVER_MS),
         limits: env("GATE_LIMITS").map(|v| v.parse()).transpose().map_err(|e| anyhow::anyhow!("GATE_LIMITS: {e}"))?.unwrap_or_default(),
         sign_in: Some(Verify::new(&record_log::signed::Settings {
             audience: env("GATE_AUDIENCE").or_else(|| env("GATE_LOG_URL")).unwrap_or_default().trim_end_matches('/').to_owned(),

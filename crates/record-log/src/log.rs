@@ -22,6 +22,7 @@ use std::time::{Duration, SystemTime};
 use base64::prelude::*;
 use record_core::keys::Key;
 use record_core::{Hash, Kind, Line, Receipt, LINE_LEN};
+use record_core::line::Pause;
 use rusqlite::{params, Connection, OptionalExtension};
 use signed_note::{Note, NoteSignature};
 use tlog_checkpoint::TreeWithTimestamp;
@@ -115,7 +116,9 @@ impl Log {
                published INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS lines_tag ON lines (substr(line, 10, 32));
-             CREATE INDEX IF NOT EXISTS lines_entries ON lines (idx) WHERE substr(line, 1, 1) <> x'02';",
+             CREATE INDEX IF NOT EXISTS lines_entries ON lines (idx) WHERE substr(line, 1, 1) <> x'02';
+             CREATE INDEX IF NOT EXISTS lines_pauses ON lines (idx) WHERE substr(line, 1, 1) = x'04';
+             CREATE TABLE IF NOT EXISTS kept (name TEXT PRIMARY KEY, value INTEGER NOT NULL);",
         )?;
         // Added after the first lines were written.
         if !db.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('lines') WHERE name = 'placed_ms')", [], |r| r.get::<_, bool>(0))? {
@@ -222,7 +225,7 @@ impl Log {
     ///
     /// If the database cannot be read.
     pub fn find_entry(&self, tag: &[u8; 32]) -> Result<Option<(u64, Line)>> {
-        self.find_tag(tag, |l| l.kind != Kind::Stamped)
+        self.find_tag(tag, |l| !matches!(l.kind, Kind::Stamped | Kind::Pause))
     }
 
     /// Every line a gate stamped that carries `tag`: either party of a deal
@@ -258,6 +261,60 @@ impl Log {
              CREATE TRIGGER IF NOT EXISTS hashes_same BEFORE UPDATE ON hashes BEGIN SELECT RAISE(ABORT, 'a hash never changes'); END;
              CREATE TRIGGER IF NOT EXISTS states_stay BEFORE DELETE ON states BEGIN SELECT RAISE(ABORT, 'a signed state stays'); END;",
         )?)
+    }
+
+    /// The log's pauses, each with its place, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn pauses(&self) -> Result<Vec<(u64, Pause)>> {
+        let mut st = self.db.prepare_cached("SELECT idx, line FROM lines WHERE substr(line, 1, 1) = x'04' ORDER BY idx")?;
+        let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (index, line) = row?;
+            out.extend(Line::from_bytes(&line).and_then(|l| l.pause()).map(|p| (index, p)));
+        }
+        Ok(out)
+    }
+
+    /// Adds the pause that began at `start_ms` and ends now, unless an
+    /// earlier pause leaves less than `over_ms` of it.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn pause(&mut self, start_ms: u64, now_ms: u64, over_ms: u64) -> Result<Option<Pause>> {
+        let start_ms = start_ms.max(self.pauses()?.last().map_or(0, |(_, p)| p.end_ms));
+        let end_ms = now_ms.max(self.last_entry_ms()?);
+        if end_ms.saturating_sub(start_ms) <= over_ms {
+            return Ok(None);
+        }
+        let pause = Pause { start_ms, end_ms };
+        self.append(&[Line::of_pause(pause)])?;
+        Ok(Some(pause))
+    }
+
+    /// Since when the log's state is countersigned anew though nothing is
+    /// new: a longer silence before that was no outage.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn beats_since(&self) -> Result<Option<u64>> {
+        let t: Option<i64> = self.db.query_row("SELECT value FROM kept WHERE name = 'beats_since'", [], |r| r.get(0)).optional()?;
+        Ok(t.map(|t| t as u64))
+    }
+
+    /// Notes that it is, from `time_ms` on, unless it was already.
+    ///
+    /// # Errors
+    ///
+    /// If the database fails.
+    pub fn note_beats(&self, time_ms: u64) -> Result<()> {
+        self.db.execute("INSERT OR IGNORE INTO kept (name, value) VALUES ('beats_since', ?1)", params![int(time_ms)])?;
+        Ok(())
     }
 
     /// The place of exactly this line.
@@ -363,6 +420,20 @@ impl Log {
         let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
         self.db.execute("INSERT INTO states (size, time_ms, note) VALUES (?1, ?2, ?3) ON CONFLICT (size) DO UPDATE SET time_ms = ?2, note = ?3 WHERE published = 0", params![int(size), int(time_ms), note])?;
         Ok(State { size, time_ms, note })
+    }
+
+    /// The published state signed again, at `time_ms`: the same lines, seen to
+    /// be all there are at a later time. Not kept until it is published.
+    ///
+    /// # Errors
+    ///
+    /// If there is none, or the signing fails.
+    pub fn sign_again(&self, time_ms: u64) -> Result<State> {
+        let last = self.published()?.ok_or(LogError::State("no state is published yet"))?;
+        let time_ms = time_ms.max(last.time_ms);
+        let tree = TreeWithTimestamp::from_hash_reader(last.size, &Hashes(&self.db), time_ms)?;
+        let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
+        Ok(State { size: last.size, time_ms, note })
     }
 
     /// The tiles and entry bundles for the lines from `old` to `new`.
@@ -497,10 +568,20 @@ impl Log {
             .query_row("SELECT time_ms, note FROM states WHERE size = ?1", params![int(size)], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
             .ok_or(LogError::State("no signed state of that size"))?;
+        self.publish_state(&State { size, time_ms: time_ms as u64, note }, countersignatures)
+    }
+
+    /// As [`Self::publish`], for a state in hand ([`Self::sign_again`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::publish`].
+    pub fn publish_state(&mut self, state: &State, countersignatures: &[NoteSignature]) -> Result<State> {
+        let (size, time_ms, note) = (state.size, state.time_ms, &state.note);
         if self.published()?.is_some_and(|p| p.size > size) {
             return Err(LogError::State("a later state is already published"));
         }
-        let signed = Note::from_bytes(&note).map_err(|e| LogError::Sign(e.to_string()))?;
+        let signed = Note::from_bytes(note).map_err(|e| LogError::Sign(e.to_string()))?;
         let mut sigs = signed.signatures().to_vec();
         for c in countersignatures {
             if !sigs.iter().any(|s| s.id() == c.id() && s.name() == c.name()) {
@@ -511,9 +592,9 @@ impl Log {
         // The file first: a state counts as published only once readers can
         // see it, and one that is not is tried again.
         self.write_file("checkpoint", &note)?;
-        self.db.execute("UPDATE states SET note = ?2, published = 1 WHERE size = ?1", params![int(size), note])?;
+        self.db.execute("UPDATE states SET note = ?2, time_ms = ?3, published = 1 WHERE size = ?1", params![int(size), note, int(time_ms)])?;
         self.tidy(size);
-        Ok(State { size, time_ms: time_ms as u64, note })
+        Ok(State { size, time_ms, note })
     }
 
     /// A receipt for the line at `index`, against the published state.

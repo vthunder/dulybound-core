@@ -28,7 +28,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -68,6 +68,8 @@ pub struct Settings {
     /// Lets the gate hand the log its stamped lines.
     pub log_token: String,
     pub grace: Duration,
+    /// How long this gate signed nothing before the log may call it a pause.
+    pub pause_over: Duration,
     pub limits: Limits,
     /// Checks who asks for a stamp. `None`: everyone is a stranger.
     pub sign_in: Option<Verify>,
@@ -89,8 +91,9 @@ pub struct Gate {
     key: Key,
     settings: Settings,
     http: reqwest::Client,
-    /// One state is considered at a time.
-    turn: tokio::sync::Mutex<()>,
+    /// One state is considered at a time. States the log signed up to this
+    /// time are not signed any more: the log was told what came before it.
+    turn: tokio::sync::Mutex<u64>,
     /// Stamped lines are handed over by one caller at a time.
     handing: tokio::sync::Mutex<()>,
     /// Rung when there is a line to hand over.
@@ -159,7 +162,7 @@ impl Gate {
         if !db.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('signed') WHERE name = 'time_ms')", [], |r| r.get::<_, bool>(0))? {
             db.execute_batch("ALTER TABLE signed ADD COLUMN time_ms INTEGER")?;
         }
-        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(()), handing: tokio::sync::Mutex::new(()), stamped: tokio::sync::Notify::new(), log, inner: Mutex::new(Inner { copy, db, used: Used::default() }) };
+        let gate = Self { key, settings, http: reqwest::Client::builder().timeout(Duration::from_secs(10)).build()?, turn: tokio::sync::Mutex::new(0), handing: tokio::sync::Mutex::new(()), stamped: tokio::sync::Notify::new(), log, inner: Mutex::new(Inner { copy, db, used: Used::default() }) };
         // What the gate signed is what counts. A stop between taking lines and
         // signing leaves lines too many; a copy that does not hash to the
         // state signed is of no use, and is taken again from the log.
@@ -189,6 +192,17 @@ impl Gate {
     fn signed(&self) -> anyhow::Result<Option<CheckpointState>> {
         let row: Option<(i64, Vec<u8>)> = self.inner().db.query_row("SELECT size, hash FROM signed WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
         Ok(row.and_then(|(size, hash)| Some(CheckpointState { size: size as u64, hash: Hash(hash.try_into().ok()?) })))
+    }
+
+    /// When the log had signed the state that this gate signed last. The log
+    /// asks at `before_ms`, to say a pause that began then. That line stays in
+    /// the log for good, so the answer must stay true: a request that hung
+    /// somewhere, with a state from before the question, is refused later.
+    async fn last(&self, before_ms: u64) -> anyhow::Result<Option<u64>> {
+        let mut told = self.turn.lock().await;
+        *told = (*told).max(before_ms.min(now_ms() + CLOCKS_MS) / 1000 * 1000);
+        let at: Option<i64> = self.inner().db.query_row("SELECT time_ms FROM signed WHERE id = 1", [], |r| r.get(0)).optional()?.flatten();
+        Ok(at.map(|t| t as u64))
     }
 
     /// Stamps a line: gives the tag and hash the gate's time, and keeps it
@@ -368,7 +382,10 @@ impl Gate {
             return text(StatusCode::FORBIDDEN, "the state was not signed just now, by this gate's clock");
         }
 
-        let _turn = self.turn.lock().await;
+        let told = self.turn.lock().await;
+        if log_time <= *told {
+            return text(StatusCode::FORBIDDEN, "the state was signed before the log asked when this gate signed last");
+        }
         let current = match self.signed() {
             Ok(c) => c,
             Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -457,6 +474,7 @@ impl Gate {
         // Placed after the log signed the state before, and in order.
         let from = before.map_or(0, |t| (t as u64).saturating_sub(CLOCKS_MS));
         let (mut last, until) = (inner.copy.last_entry_ms()?, now_ms() + CLOCKS_MS);
+        let mut paused_until = inner.copy.pauses()?.last().map_or(0, |(_, p)| p.end_ms);
         for (line, index) in lines.iter().zip(first..) {
             if line.kind == Kind::Stamped {
                 if index >= self.settings.lost_stamps_below && stamped_at(&inner.db, &line.tag, &line.hash)? != Some(line.time_ms) {
@@ -466,6 +484,14 @@ impl Gate {
             }
             if line.time_ms < last.max(from) || line.time_ms > until {
                 return Ok(Some(format!("line {index} is dated {}, when it cannot have been placed", line.time_ms)));
+            }
+            if let Some(p) = line.pause() {
+                // Only what this gate saw itself: it signed no state then.
+                let true_from = before.map(|t| (t as u64).max(paused_until));
+                if true_from.is_none_or(|from| p.start_ms < from) || p.end_ms.saturating_sub(p.start_ms) <= self.settings.pause_over.as_millis() as u64 {
+                    return Ok(Some(format!("line {index} says a pause from {} to {}, and this gate signed a state meanwhile", p.start_ms, p.end_ms)));
+                }
+                paused_until = p.end_ms;
             }
             last = line.time_ms;
         }
@@ -515,6 +541,11 @@ async fn healthz(gate: std::sync::Arc<Gate>) -> Response {
 }
 
 #[derive(Deserialize)]
+struct Asked {
+    before: u64,
+}
+
+#[derive(Deserialize)]
 struct Stamp {
     /// 32 bytes, hex.
     tag: String,
@@ -532,6 +563,14 @@ pub fn router(gate: std::sync::Arc<Gate>) -> Router {
     Router::new()
         .route("/healthz", get(|State(g): State<std::sync::Arc<Gate>>| healthz(g)))
         .route("/v1/keys", get(|State(g): State<std::sync::Arc<Gate>>| async move { Json(json!({ "gate": g.verifier_key(), "log": g.settings.log_origin, "grace_secs": g.settings.grace.as_secs() })) }))
+        .route("/v1/last", get(|State(g): State<std::sync::Arc<Gate>>, headers: HeaderMap, Query(q): Query<Asked>| async move {
+            // Only the log: the answer binds the gate.
+            let token = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer ")).unwrap_or_default();
+            if g.settings.log_token.is_empty() || !record_log::http::same_secret(token, &g.settings.log_token) {
+                return text(StatusCode::UNAUTHORIZED, "only the log asks this");
+            }
+            g.last(q.before).await.map_or_else(|e| text(StatusCode::SERVICE_UNAVAILABLE, e.to_string()), |t| Json(json!({ "time_ms": t })).into_response())
+        }))
         .route("/add-checkpoint", post(|State(g): State<std::sync::Arc<Gate>>, body: Bytes| async move { g.add_checkpoint(&body).await }))
         .route(
             "/v1/stamp",

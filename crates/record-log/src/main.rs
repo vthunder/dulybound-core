@@ -7,7 +7,8 @@
 //! - `RECORD_BIND`: where to listen (default `127.0.0.1:7896`; `PORT` alone
 //!   means `0.0.0.0:$PORT`).
 //! - `RECORD_WITNESSES`: the countersigners every state needs, one per line
-//!   or separated by `;`: `<submission url> <verifier key>`.
+//!   or separated by `;`: `<submission url> <verifier key>`. The gate last:
+//!   what it signed is then what was published, and it judges pauses by that.
 //! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
 //!   (default 250).
 //! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given, and retire
@@ -89,7 +90,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let gather = Duration::from_millis(env("RECORD_GATHER_MS").and_then(|v| v.parse().ok()).unwrap_or(250));
-    let sequencer = Sequencer::start(log, Options { gather, witnesses });
+    let sequencer = Sequencer::start(log, Options { gather, witnesses, gate_token: env("RECORD_GATE_TOKEN").unwrap_or_default(), ..Options::default() });
     let deals = match env("RECORD_AUDIENCE") {
         Some(audience) => {
             let list = |k: &str, d: &str| env(k).unwrap_or_else(|| d.into()).split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect::<Vec<_>>();

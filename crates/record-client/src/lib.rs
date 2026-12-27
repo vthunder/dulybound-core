@@ -260,7 +260,7 @@ fn holds(line: &line::Line, key: &[u8; 32], signed: &Signed, kind: Kind) -> bool
     match line.kind {
         line::Kind::Entry => !kind.is_public() && line.hash == commitment(key, &signed.bytes()),
         line::Kind::Public => kind.is_public() && line.hash == line_hash(signed),
-        line::Kind::Stamped => false,
+        line::Kind::Stamped | line::Kind::Pause => false,
     }
 }
 
@@ -344,6 +344,42 @@ impl Client {
         Ok(Self::answer::<Time>(self.http.get(format!("{}/v1/time", self.url)).send().await).await?.time_ms)
     }
 
+    /// The log's pauses after place `after`, checked: each with its place.
+    ///
+    /// # Errors
+    ///
+    /// If the record does not answer, or one does not check.
+    pub async fn pauses(&self, after: Option<u64>) -> Result<Vec<(u64, line::Pause)>> {
+        #[derive(Deserialize)]
+        struct One {
+            index: u64,
+            start_ms: u64,
+            end_ms: u64,
+            receipt: Receipt,
+        }
+        #[derive(Deserialize)]
+        struct All {
+            pauses: Vec<One>,
+        }
+        let mut req = self.http.get(format!("{}/v1/pauses", self.url)).timeout(std::time::Duration::from_secs(20));
+        if let Some(after) = after {
+            req = req.query(&[("after", after)]);
+        }
+        let all: All = Self::answer(req.send().await).await?;
+        let mut out = Vec::with_capacity(all.pauses.len());
+        for p in all.pauses {
+            let said = line::Pause { start_ms: p.start_ms, end_ms: p.end_ms };
+            if let Some(trust) = &self.trust {
+                let checked = trust.verify(&p.receipt).map_err(|e| Error::Unchecked(format!("the pause at {}: {e}", p.index)))?;
+                if checked.index != p.index || checked.line.pause() != Some(said) {
+                    return Err(Error::Unchecked(format!("line {} is not the pause the record says", p.index)));
+                }
+            }
+            out.push((p.index, said));
+        }
+        Ok(out)
+    }
+
     fn auth(presentation: &str) -> String {
         format!("BrowserID {presentation}")
     }
@@ -392,6 +428,11 @@ impl Client {
             let n = first + i as u64;
             if e.n != n {
                 return Err(bad(format!("entry {n} is missing")));
+            }
+            // What no countersigned state shows yet may still be anything:
+            // the deal is read up to there, and goes on once it is.
+            if self.trust.is_some() && e.receipt.is_none() && n > 0 {
+                break;
             }
             entries.push(self.check_entry(&raw.id, &key, e)?);
         }

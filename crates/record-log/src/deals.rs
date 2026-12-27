@@ -33,6 +33,7 @@ use axum::{Json, Router};
 use base64::prelude::*;
 use record_core::deal::{canonical, deal_digest, deal_id, Deal, Entry, Kind, Refusal};
 use record_core::full::Full;
+use record_core::line::Pause;
 use record_core::public::line_hash;
 use record_core::tags::{commitment, entry_tag, stamp_commitment, stamp_tag};
 use serde::Deserialize;
@@ -298,7 +299,7 @@ impl Deals {
         let one_writer = self.lock_of(&id).lock_owned().await;
         // Read before the stamped lines are looked for: what the gate hands in
         // after this may be missed below.
-        let stamps_until = self.sequencer.stamps_until();
+        let stamps_until = self.sequencer.settled_until();
 
         let known = self.store().deal(&id).map_err(|e| down(&e))?;
         let (key, mut state) = match (entry.kind, known, key) {
@@ -315,6 +316,7 @@ impl Deals {
             }
         }
         if let Some(state) = &mut state {
+            state.pauses = self.pauses();
             if self.holds(&key, &digest, state) {
                 self.store().save_state(&id, state).map_err(|e| down(&e))?;
             }
@@ -326,7 +328,12 @@ impl Deals {
         // the log to refuse: that would hold the deal's turn for as long as
         // the log gathers lines.
         let deadline = self.waits_for_gate(state.as_ref(), entry.kind);
-        fits(state.as_ref(), &full, stamp.as_ref(), deadline, stamps_until, now_ms())?;
+        if let Err(no) = fits(state.as_ref(), &full, stamp.as_ref(), deadline, stamps_until, now_ms()) {
+            if no.rule == "held" {
+                self.sequencer.beat_soon();
+            }
+            return Err(no);
+        }
 
         let (deals, signed) = (self.clone(), signed.clone());
         let entry = Admitted { id, digest, key, n, signed, full, person: who.person, state, stamp, stamps_until };
@@ -341,9 +348,20 @@ impl Deals {
     }
 
     /// The deadline that must have passed in silence before an entry of this
-    /// kind counts, if a gate stamps disputes for this log.
+    /// kind counts, if a gate stamps disputes for this log. A pause may still
+    /// move it, until a state is countersigned after it.
     fn waits_for_gate(&self, state: Option<&Deal>, kind: Kind) -> Option<u64> {
-        state.filter(|_| self.gated && matches!(kind, Kind::Silence | Kind::Ended)).and_then(Deal::deadline_ms)
+        let state = state.filter(|_| self.gated)?;
+        match kind {
+            Kind::Silence | Kind::Ended => state.deadline_ms(),
+            Kind::Unpaid => state.unpaid_at_ms(),
+            _ => None,
+        }
+    }
+
+    /// The log's pauses, as published states show them.
+    fn pauses(&self) -> Vec<Pause> {
+        self.sequencer.pauses().map_err(|e| tracing::error!("reading the pauses: {e}")).unwrap_or_default().into_iter().map(|(_, p)| p).collect()
     }
 
     /// Hands an entry to the log and writes down what the log answers.
@@ -413,6 +431,7 @@ impl Deals {
             let state = match self.store().deal(&p.deal)? {
                 Some((key, Some(mut s))) => {
                     let digest = deal_digest(&p.deal).expect("checked above");
+                    s.pauses = self.pauses();
                     self.holds(&key, &digest, &mut s);
                     let hash = stamp_commitment(&key, &full.entry.bytes());
                     s.take(&full, Some(&hash), line.time_ms).map(|()| s)
@@ -470,6 +489,7 @@ impl Deals {
         let Some((key, Some(mut state))) = self.store().deal(id)? else { return Ok(None) };
         // For this answer only. A read has no turn, and an entry may be taken
         // meanwhile: to write the state here would undo it.
+        state.pauses = self.pauses();
         if let Some(digest) = deal_digest(id) {
             self.holds(&key, &digest, &mut state);
         }
@@ -610,7 +630,7 @@ fn fits(state: Option<&Deal>, full: &Full, stamp: Option<&[u8; 32]>, deadline: O
         None => Deal::open(full, t).map(|_| ())?,
     }
     if deadline.is_some_and(|d| stamps_until <= d) {
-        return Err(refusal("held", "the gate has not yet handed in what it stamped up to the deadline; ask again shortly"));
+        return Err(refusal("held", "it is not yet settled what came before the deadline: the gate hands in what it stamped, and a state is countersigned after it; ask again shortly"));
     }
     Ok(())
 }
@@ -632,11 +652,24 @@ fn refused(r: &Refusal) -> Response {
     refuse(status, r.rule, r.detail.clone())
 }
 
+/// The log's pauses with their receipts, those after place `after` if given.
+async fn pauses(State(d): State<Arc<Deals>>, Query(q): Query<ReadQuery>) -> Response {
+    let found = d.sequencer.pauses().and_then(|all| {
+        let new = all.into_iter().filter(|(i, _)| q.after.is_none_or(|a| *i > a));
+        new.map(|(i, p)| Ok(json!({ "index": i, "start_ms": p.start_ms, "end_ms": p.end_ms, "receipt": d.sequencer.read(|l| l.receipt(i))? }))).collect::<Result<Vec<_>, crate::log::LogError>>()
+    });
+    match found {
+        Ok(found) => Json(json!({ "pauses": found })).into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
 pub fn router(deals: Arc<Deals>) -> Router {
     Router::new()
         .route("/v1/time", get(|| async { Json(json!({ "time_ms": now_ms() })) }))
         .route("/v1/entries", post(write).get(entries))
         .route("/v1/public", get(public))
+        .route("/v1/pauses", get(pauses))
         .route("/v1/public/{place}", get(public_at))
         .route("/v1/retired", post(retire))
         .route("/v1/deals", get(list))
@@ -675,9 +708,14 @@ async fn list(State(deals): State<Arc<Deals>>, headers: HeaderMap) -> Response {
         Ok(w) => w,
         Err(r) => return r,
     };
-    let now = now_ms();
+    let (now, pauses) = (now_ms(), deals.pauses());
     match deals.store().deals_of(&[&who.actor, &who.person], 200) {
-        Ok(found) => Json(json!({ "deals": found.iter().map(|l| json!({ "id": l.deal, "status": l.state.status(now), "entries": l.state.entries, "updated_ms": l.updated_ms, "terms": l.state.terms })).collect::<Vec<_>>() })).into_response(),
+        Ok(mut found) => {
+            for l in &mut found {
+                l.state.pauses.clone_from(&pauses);
+            }
+            Json(json!({ "deals": found.iter().map(|l| json!({ "id": l.deal, "status": l.state.status(now), "entries": l.state.entries, "updated_ms": l.updated_ms, "terms": l.state.terms })).collect::<Vec<_>>() })).into_response()
+        }
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
 }

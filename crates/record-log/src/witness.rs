@@ -43,6 +43,27 @@ impl Witness {
         self.verifier.name().as_str()
     }
 
+    /// When the state was signed, by the log's word, that this countersigner
+    /// signed last. `None` from one that does not say: only a gate does,
+    /// and only to the log, which has its `token`. After that it signs no
+    /// state from `now_ms` or before.
+    ///
+    /// # Errors
+    ///
+    /// If it does not answer.
+    pub async fn last_signed(&self, http: &reqwest::Client, token: &str, now_ms: u64) -> Result<Option<u64>, WitnessError> {
+        let down = |e: reqwest::Error| WitnessError::Unreachable(e.to_string());
+        let res = http.get(format!("{}/v1/last?before={now_ms}", self.url)).bearer_auth(token).send().await.map_err(down)?;
+        match res.status().as_u16() {
+            200 => {
+                let said: serde_json::Value = res.json().await.map_err(down)?;
+                Ok(said["time_ms"].as_u64())
+            }
+            404 | 405 => Ok(None),
+            s => Err(WitnessError::Refused(s, "asked when it last signed".into())),
+        }
+    }
+
     /// Asks for this countersigner's signature on `note`, the state the log
     /// signed, given the proof that it extends the state of `old_size`.
     /// The signature returned has been checked.

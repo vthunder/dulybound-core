@@ -34,8 +34,8 @@ const fail = (code, detail) => { throw new RecordError(code, detail); };
 export function parseLine(bytes) {
   const b = Buffer.from(bytes);
   if (b.length !== LINE_LEN) fail("malformed", "a line is 73 bytes");
-  const kind = b[0] === 1 ? "entry" : b[0] === 2 ? "stamped" : b[0] === 3 ? "public" : fail("malformed", "unknown kind of line");
-  return { kind, timeMs: Number(b.readBigUInt64BE(1)), tag: b.subarray(9, 41), hash: b.subarray(41, 73), bytes: b };
+  const kind = b[0] === 1 ? "entry" : b[0] === 2 ? "stamped" : b[0] === 3 ? "public" : b[0] === 4 && b.subarray(17).every((x) => x === 0) ? "pause" : fail("malformed", "unknown kind of line");
+  return { kind, timeMs: Number(b.readBigUInt64BE(1)), tag: b.subarray(9, 41), hash: b.subarray(41, 73), bytes: b, ...(kind === "pause" && { startMs: Number(b.readBigUInt64BE(9)) }) };
 }
 
 function mac(key, label, parts) {

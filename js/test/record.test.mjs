@@ -159,3 +159,14 @@ test("a gate's stamp checks, for the line that was asked for only", async () => 
   assert.equal(asked.presentation, "p");
   assert.equal(asked.tag, stampTag(Buffer.alloc(32, 5), deal, 0).toString("hex"));
 });
+
+test("a pause's line reads back, and nothing else passes for one", () => {
+  const b = Buffer.alloc(73);
+  b[0] = 4;
+  b.writeBigUInt64BE(1797541990456n, 1);
+  b.writeBigUInt64BE(1797541860123n, 9);
+  const { kind, startMs, timeMs } = parseLine(b);
+  assert.deepEqual({ kind, startMs, timeMs }, { kind: "pause", startMs: 1797541860123, timeMs: 1797541990456 });
+  b[72] = 1;
+  assert.throws(() => parseLine(b), RecordError);
+});

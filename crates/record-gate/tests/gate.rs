@@ -1,9 +1,11 @@
 //! A log with a gate as its countersigner: the gate keeps a copy, signs what
 //! it has checked, and stops signing when the log leaves out a stamped line.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::response::IntoResponse;
 use base64::prelude::*;
 use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatcher, Purpose, ScopeEntry, Warrant};
 use browserid_core::{Assertion, KeyPair, StatusRef};
@@ -34,7 +36,7 @@ const AUDIENCE: &str = "https://record.test";
 const ISSUER: &str = "idp.test";
 
 fn settings(log_vkey: &str, log_url: &str) -> Settings {
-    Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey: log_vkey.into(), log_url: log_url.into(), log_token: "gate-token".into(), grace: Duration::from_secs(60), limits: Limits::default(), sign_in: None, lost_stamps_below: 0 }
+    Settings { name: "gate.test/g".into(), seed: GATE_SEED, log_origin: "record.test/log".into(), log_vkey: log_vkey.into(), log_url: log_url.into(), log_token: "gate-token".into(), grace: Duration::from_secs(60), pause_over: Duration::from_secs(300), limits: Limits::default(), sign_in: None, lost_stamps_below: 0 }
 }
 
 /// A log whose only countersigner is a gate. `gate_token` is what the log
@@ -45,6 +47,12 @@ async fn start(token: &str, grace: Duration) -> World {
 }
 
 async fn start_with(change: impl FnOnce(Settings) -> Settings) -> World {
+    let o = Options::default();
+    start_beating(change, o.beat, o.pause_over, Arc::default()).await
+}
+
+/// While `away`, the gate answers nobody.
+async fn start_beating(change: impl FnOnce(Settings) -> Settings, beat: Duration, pause_over: Duration, away: Arc<AtomicBool>) -> World {
     let issuer = KeyPair::generate();
     let dir = tempfile::tempdir().unwrap();
     let log_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -55,16 +63,20 @@ async fn start_with(change: impl FnOnce(Settings) -> Settings) -> World {
     let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
     let log_vkey = log.verifier_key().to_owned();
     let trust = Trust::new(&log_vkey, &[&gate_vkey]).unwrap();
-    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: vec![Witness::new(&gate_url, &gate_vkey).unwrap()] });
+    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: vec![Witness::new(&gate_url, &gate_vkey).unwrap()], beat, pause_over, gate_token: "gate-token".into() });
     let app = App { sequencer: sequencer.clone(), countersigners: vec![gate_vkey], admin_token: "admin".into(), gate_token: "gate-token".into() };
     let public = dir.path().join("public");
     tokio::spawn(async move { axum::serve(log_listener, router(app, None, public)).await.unwrap() });
 
     let sign_in = Verify::new(&record_log::signed::Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
-    let gate = Arc::new(Gate::open(&dir.path().join("gate"), change(Settings { sign_in: Some(sign_in), ..settings(&log_vkey, &log_url) })).unwrap());
+    let gate = Arc::new(Gate::open(&dir.path().join("gate"), change(Settings { sign_in: Some(sign_in), pause_over, ..settings(&log_vkey, &log_url) })).unwrap());
     let handing = gate.clone();
     tokio::spawn(async move { handing.keep_handing_over().await });
-    tokio::spawn(async move { axum::serve(gate_listener, record_gate::router(gate)).await.unwrap() });
+    let routes = record_gate::router(gate).layer(axum::middleware::from_fn(move |req, next: axum::middleware::Next| {
+        let away = away.load(Ordering::SeqCst);
+        async move { if away { axum::http::StatusCode::BAD_GATEWAY.into_response() } else { next.run(req).await } }
+    }));
+    tokio::spawn(async move { axum::serve(gate_listener, routes).await.unwrap() });
     World { log_url, gate_url, http: reqwest::Client::new(), trust, sequencer, issuer, dir }
 }
 
@@ -411,4 +423,57 @@ async fn an_older_gates_database_is_brought_along() {
         assert_eq!(gate.stamp([1; 32], [2; 32], &by).unwrap().unwrap().time_ms, 1234);
         assert!(gate.stamp([1; 32], [3; 32], &by).unwrap().unwrap().time_ms > 1234);
     }
+}
+
+/// With nothing new the state is signed again and again; a while without
+/// that is a pause in the log, once, from what the gate signed last.
+#[tokio::test]
+async fn an_outage_shows_in_the_log_as_a_pause() {
+    let away = Arc::new(AtomicBool::new(false));
+    let w = start_beating(|s| s, Duration::from_millis(500), Duration::from_secs(5), away.clone()).await;
+    assert!(w.line(1).await["receipt"].is_object());
+    let published = || w.sequencer.read(|l| l.published().unwrap().unwrap());
+    let first = published();
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let beaten = published();
+    assert!(beaten.size == first.size && beaten.time_ms > first.time_ms + 3000, "nothing new, and signed again");
+    assert!(w.sequencer.pauses().unwrap().is_empty());
+
+    away.store(true, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let last = published();
+    away.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let pauses = w.sequencer.pauses().unwrap();
+    let [(index, pause)] = pauses.as_slice() else { panic!("{pauses:?}") };
+    assert!(pause.start_ms == last.time_ms / 1000 * 1000 && pause.end_ms > pause.start_ms + 5000, "{pause:?}, last published {}", last.time_ms);
+    let receipt = w.sequencer.read(|l| l.receipt(*index)).unwrap();
+    assert_eq!(w.trust.verify(&receipt).unwrap().line.pause(), Some(*pause));
+    assert!(w.line(2).await["receipt"].is_object());
+}
+
+/// The log cannot call a pause what was none.
+#[tokio::test]
+async fn a_pause_the_gate_did_not_see_gets_no_signature() {
+    use record_core::line::Pause;
+    for (from, to) in [(-600_000, 0), (-3_600_000, -3_000_000), (0, 600_000), (-1000, 0)] {
+        let w = start("gate-token", Duration::from_secs(60)).await;
+        assert!(w.line(1).await["receipt"].is_object());
+        let at = |off: i64| now().saturating_add_signed(off);
+        w.slip_in(&[record_core::Line::of_pause(Pause { start_ms: at(from), end_ms: at(to) })]);
+        assert!(w.line(2).await["receipt"].is_null(), "{from} to {to}");
+    }
+}
+
+/// Once the log was told when the gate signed last, a state from before that
+/// gets no signature: the log may have written a pause by the answer.
+#[tokio::test]
+async fn what_the_gate_told_the_log_stays_true() {
+    let w = start("gate-token", Duration::from_secs(60)).await;
+    assert!(w.line(1).await["receipt"].is_object());
+    let ask = async |token: &str, before: u64| w.http.get(format!("{}/v1/last?before={before}", w.gate_url)).bearer_auth(token).send().await.unwrap();
+    assert_eq!(ask("another", now() + 60_000).await.status(), 401);
+    assert!(w.line(2).await["receipt"].is_object(), "a stranger's question binds nobody");
+    assert!(ask("gate-token", now() + 60_000).await.json::<Value>().await.unwrap()["time_ms"].is_u64());
+    assert!(w.line(3).await["receipt"].is_null());
 }

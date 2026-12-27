@@ -155,7 +155,8 @@ files (C2SP tlog-tiles). This is the structure MTC's issuance log uses.
 One log line per entry, fixed size:
 
 ```
-version   1 byte    1 private entry, 2 stamped dispute, 3 public entry
+version   1 byte    1 private entry, 2 stamped dispute, 3 public entry,
+                    4 pause (see "Outages")
 time      8 bytes   set by the log, UNIX milliseconds
 tag      32 bytes   HMAC(deal key, deal id, entry number in the deal)
 hash     32 bytes   HMAC(deal key, the signed entry)
@@ -202,6 +203,26 @@ The gate checks it before it signs: an entry is dated no earlier than the
 log's last state the gate signed, no later than now, and in order, give or
 take five minutes for clocks. A verifier refuses a receipt whose line is
 dated after somebody signed for it.
+
+### Outages
+
+Deadlines wait while the log is down, and nobody's word is taken for it:
+
+- With nothing new, the log has its state countersigned again every minute.
+- When more than five minutes pass without that, the log adds a **pause**
+  line (version 4) before it goes on: `time` is the end, the first 8 bytes of
+  `tag` the start, the rest zeros.
+- The gate signs a state with such a line only if it signed nothing itself
+  from the start to the end. It is asked last of the countersigners, so what
+  it signed is what was published. When the log asks it for its last
+  signature, the gate signs no older state after that: the line is there for
+  good, and must stay true.
+- Anyone works out the same deadlines from the lines alone. A pause never
+  moves money, it only gives time; at most 48 hours for one deadline, so that
+  knocking the service over, or whoever runs it, cannot hold a deal for ever.
+
+Not covered: the log works, but one party cannot reach it. For a dispute that
+party has the gate's stamp; a late delivery has nothing.
 
 ### The past does not change
 

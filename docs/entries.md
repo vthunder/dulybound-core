@@ -226,6 +226,15 @@ All times are the log's. With A the time of `approved`:
 
 An entry at exactly its deadline is in time.
 
+**Pauses.** The deadlines for the approval, a delivery, a review and a debt are
+later by the time in which no state of the log was countersigned (design.md,
+"Outages"): each by all of that which falls into it, and by 48 hours at most.
+An offer's `expires_at` is a date and does not move. `ended`, `silence` and
+`unpaid` are taken only once a state was countersigned after the deadline, as
+until then a pause may still move it; before that the log answers `held`.
+`GET /v1/pauses` (`?after=<place>`) gives anyone the pauses with their
+receipts: `{pauses: [{index, start_ms, end_ms, receipt}]}`.
+
 ## What changes from today
 
 - **Every entry counts.** Today a late or out-of-place entry sits on the

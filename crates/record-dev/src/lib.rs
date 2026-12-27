@@ -13,6 +13,7 @@
 //!                          -> {"presentation": ..., "access_seed": <base64url>}
 //! POST /dev/stamped        {"tag", "hash", "time_ms"}: a line as a gate would hand it in
 //! POST /dev/advance        {"ms"}: moves the record's clock forward, so a deadline passes at once
+//! POST /dev/outage         {"ms"}: as advance, and nothing was countersigned meanwhile: the log has a pause
 //! POST /dev/refuse         {"on"}: while on, the record takes no entries, so a dispute has to be stamped
 //! POST /v1/stamp           {"tag", "hash"}: as the gate's, for this record
 //! ```
@@ -150,6 +151,20 @@ struct Advance {
     ms: u64,
 }
 
+async fn outage(State(dev): State<Arc<Dev>>, Json(a): Json<Advance>) -> Json<Value> {
+    let from = record_log::clock::now_ms();
+    record_log::clock::advance(a.ms);
+    let pause = dev.sequencer.with(|l| l.pause(from, record_log::clock::now_ms(), 0));
+    dev.sequencer.beat_soon();
+    for _ in 0..100 {
+        if dev.sequencer.pauses().is_ok_and(|p| p.last().is_some_and(|p| p.1.start_ms >= from)) {
+            return Json(json!({ "pause": pause.ok().flatten() }));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    Json(json!({ "error": "the pause was not published" }))
+}
+
 async fn advance(Json(a): Json<Advance>) -> Json<Value> {
     record_log::clock::advance(a.ms);
     Json(json!({ "time_ms": record_log::clock::now_ms() }))
@@ -191,7 +206,7 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     if GATED.load(std::sync::atomic::Ordering::SeqCst) {
         let l = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
         let at = format!("http://{}", l.local_addr()?);
-        let set = record_gate::Settings { name: "gate.test/g".into(), seed: [11; 32], log_origin: "record.test/dev".into(), log_vkey: log_vkey.clone(), log_url: url.clone(), log_token: "gate-token".into(), grace: Duration::from_secs(1), limits: record_gate::limits::Limits::default(), sign_in: None, lost_stamps_below: 0 };
+        let set = record_gate::Settings { name: "gate.test/g".into(), seed: [11; 32], log_origin: "record.test/dev".into(), log_vkey: log_vkey.clone(), log_url: url.clone(), log_token: "gate-token".into(), grace: Duration::from_secs(1), pause_over: Duration::from_millis(record_core::line::PAUSE_OVER_MS), limits: record_gate::limits::Limits::default(), sign_in: None, lost_stamps_below: 0 };
         let gate = Arc::new(record_gate::Gate::open(&dir.path().join("gate"), set)?);
         witnesses.push(record_log::witness::Witness::new(&at, gate.verifier_key()).map_err(|e| anyhow::anyhow!("{e:?}"))?);
         let handing = gate.clone();
@@ -204,7 +219,7 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
         tokio::spawn(async move { axum::serve(l, record_gate::router(gate)).await });
         gate_url = Some(at);
     }
-    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses });
+    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(5), witnesses, ..Options::default() });
     let settings = |audience: &str| Settings { audience: audience.to_owned(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed()), (OWN.into(), own.public_key().to_typed())], dev: true };
     let verify = Verify::new(&settings(&url))?;
     let relay_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -217,7 +232,7 @@ pub async fn start(port: u16) -> anyhow::Result<Running> {
     let deals = Arc::new(if gate_url.is_some() { deals.with_gate() } else { deals });
     let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: if gate_url.is_some() { "gate-token".into() } else { String::new() } };
     let dev = Arc::new(Dev { audience: url.clone(), issuer, own, people: Mutex::default(), sequencer, refusing: false.into() });
-    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
+    let routes = router(app, Some(deals), dir.path().join("public")).merge(Router::new().route("/dev/presentation", post(presentation)).route("/dev/stamped", post(stamped)).route("/dev/advance", post(advance)).route("/dev/outage", post(outage)).route("/dev/refuse", post(refuse)).route("/v1/stamp", post(stamp)).with_state(dev.clone())).layer(axum::middleware::from_fn_with_state(dev, taking));
     tokio::spawn(async move { axum::serve(listener, routes).await });
     Ok(Running { url, relay_url, log: log_vkey, issuer: ISSUER, issuer_key, own_key, gate_url, gate_db, _dir: dir })
 }

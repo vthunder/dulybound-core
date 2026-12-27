@@ -18,8 +18,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use record_core::deal::Refusal;
+use record_core::line::{Pause, PAUSE_OVER_MS};
 use record_core::{Kind, Line, Receipt};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::time::Instant;
 
 use crate::clock::now_ms;
@@ -84,6 +85,7 @@ pub struct Sequencer {
     tx: mpsc::Sender<(Submission, Reply)>,
     log: Arc<Mutex<Log>>,
     stamps_until: Arc<AtomicU64>,
+    beat_soon: Arc<Notify>,
 }
 
 /// The log, also after a panic while somebody held it: everything it changes
@@ -96,7 +98,22 @@ fn lock(log: &Mutex<Log>) -> MutexGuard<'_, Log> {
 pub struct Options {
     /// How long to gather submissions before signing a state.
     pub gather: Duration,
+    /// The countersigners, in the order they are asked. A gate comes last, so
+    /// that what it signed is what was published: it judges pauses by that.
     pub witnesses: Vec<Witness>,
+    /// How old the published state gets before it is signed again though
+    /// nothing is new.
+    pub beat: Duration,
+    /// How long nothing was countersigned before that is a pause.
+    pub pause_over: Duration,
+    /// What the gate knows the log by. Empty: there is no gate, and no pause.
+    pub gate_token: String,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self { gather: Duration::from_millis(250), witnesses: Vec::new(), beat: Duration::from_secs(60), pause_over: Duration::from_millis(PAUSE_OVER_MS), gate_token: String::new() }
+    }
 }
 
 impl Sequencer {
@@ -105,8 +122,9 @@ impl Sequencer {
     pub fn start(log: Log, options: Options) -> Self {
         let (tx, rx) = mpsc::channel(1024);
         let log = Arc::new(Mutex::new(log));
-        tokio::spawn(run(log.clone(), rx, options));
-        Self { tx, log, stamps_until: Arc::default() }
+        let beat_soon = Arc::new(Notify::new());
+        tokio::spawn(run(log.clone(), rx, options, beat_soon.clone()));
+        Self { tx, log, stamps_until: Arc::default(), beat_soon }
     }
 
     /// Submits a line and waits for its place and receipt.
@@ -136,6 +154,34 @@ impl Sequencer {
         self.stamps_until.fetch_max(time_ms, Ordering::SeqCst);
     }
 
+    /// The time up to which it is known what was in time: the gate handed in
+    /// what it stamped until then, and a state was countersigned since, so
+    /// that no pause can still move a deadline before it. 0 if the log
+    /// cannot be read.
+    #[must_use]
+    pub fn settled_until(&self) -> u64 {
+        // To the second, as signatures say it: a pause may begin there.
+        let published = self.read(Log::published).ok().flatten().map_or(0, |s| s.time_ms / 1000 * 1000);
+        self.stamps_until().min(published)
+    }
+
+    /// Asks for the state to be countersigned again now, not within a minute.
+    pub fn beat_soon(&self) {
+        self.beat_soon.notify_one();
+    }
+
+    /// The pauses that published states show, each with its place.
+    ///
+    /// # Errors
+    ///
+    /// If the log cannot be read.
+    pub fn pauses(&self) -> Result<Vec<(u64, Pause)>, LogError> {
+        self.read(|l| {
+            let size = l.published()?.map_or(0, |s| s.size);
+            Ok(l.pauses()?.into_iter().filter(|(i, _)| *i < size).collect())
+        })
+    }
+
     /// Whether the task that places lines has ended. It never does of itself,
     /// and without it the log takes nothing: only a restart helps.
     #[must_use]
@@ -160,13 +206,13 @@ impl Sequencer {
     }
 }
 
-async fn run(log: Arc<Mutex<Log>>, rx: mpsc::Receiver<(Submission, Reply)>, options: Options) {
+async fn run(log: Arc<Mutex<Log>>, rx: mpsc::Receiver<(Submission, Reply)>, options: Options, beat_soon: Arc<Notify>) {
     let (placed, to_publish) = mpsc::unbounded_channel();
     // In one task, so that if either fails both end, and the log is seen to
     // have stopped.
     tokio::select! {
         () = place_all(&log, rx, options.gather, placed) => {}
-        () = publish_all(&log, to_publish, &options.witnesses) => {}
+        () = publish_all(&log, to_publish, &options, &beat_soon) => {}
     }
 }
 
@@ -186,7 +232,10 @@ async fn place_all(log: &Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Re
 
 /// Signs and publishes a new state whenever lines were placed, and tries
 /// again every two seconds while there is one that could not be published.
-async fn publish_all(log: &Arc<Mutex<Log>>, mut placed: mpsc::UnboundedReceiver<Waiting>, witnesses: &[Witness]) {
+/// With nothing new it signs the published state again each minute, so that
+/// an outage shows in the log's own signatures and nobody has to be believed.
+async fn publish_all(log: &Arc<Mutex<Log>>, mut placed: mpsc::UnboundedReceiver<Waiting>, options: &Options, beat_soon: &Notify) {
+    let witnesses = &options.witnesses;
     let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client");
     // The size each countersigner last signed, as far as we know.
     let mut signed: HashMap<String, u64> = HashMap::new();
@@ -200,14 +249,39 @@ async fn publish_all(log: &Arc<Mutex<Log>>, mut placed: mpsc::UnboundedReceiver<
                 Some(w) => waiting.push(w),
                 None => return,
             },
-            // With nothing new, a state left unpublished is tried again.
-            _ = retry.tick(), if unpublished(log) => {}
+            // With nothing new, a state left unpublished is tried again, and
+            // one that grew old is signed again.
+            _ = retry.tick() => if !unpublished(log) && !older(log, options.beat) {
+                continue;
+            },
+            () = beat_soon.notified() => if !unpublished(log) && !older(log, Duration::from_millis(1)) {
+                continue;
+            },
         }
         while let Ok(w) = placed.try_recv() {
             waiting.push(w);
         }
 
-        let state = lock(log).sign_state(now_ms());
+        // What was away for a while is noted before anything else is signed.
+        match gap(log, &http, options).await {
+            Ok(Some(start)) => match lock(log).pause(start, now_ms(), options.pause_over.as_millis() as u64) {
+                Ok(Some(p)) => tracing::warn!(start_ms = p.start_ms, end_ms = p.end_ms, "nothing was countersigned for {} s: deadlines are later by that", (p.end_ms - p.start_ms) / 1000),
+                Ok(None) => {}
+                Err(e) => tracing::error!("noting a pause: {e}"),
+            },
+            Ok(None) => {}
+            Err(why) => {
+                tracing::warn!("not signing a state: {why}");
+                answer_without_receipt(&mut waiting, |_| true);
+                continue;
+            }
+        }
+
+        let again = !unpublished(log);
+        let state = {
+            let mut log = lock(log);
+            if again { log.sign_again(now_ms()) } else { log.sign_state(now_ms()) }
+        };
         let state = match state {
             Ok(s) => s,
             Err(e) => {
@@ -238,7 +312,7 @@ async fn publish_all(log: &Arc<Mutex<Log>>, mut placed: mpsc::UnboundedReceiver<
         };
 
         let mut log = lock(log);
-        if let Err(e) = log.publish(state.size, &signatures) {
+        if let Err(e) = log.publish_state(&state, &signatures).and_then(|s| log.note_beats(s.time_ms)) {
             tracing::error!(size = state.size, "publishing a state: {e}");
             answer_without_receipt(&mut waiting, |w| w.index < state.size);
             continue;
@@ -258,6 +332,32 @@ async fn countersign_all(log: &Arc<Mutex<Log>>, http: &reqwest::Client, witnesse
         signatures.push(countersign(log, http, w, from, state).await.map_err(|e| format!("{}: {e}", w.name()))?);
     }
     Ok(signatures)
+}
+
+/// Whether the published state was signed longer ago than `than`.
+fn older(log: &Arc<Mutex<Log>>, than: Duration) -> bool {
+    lock(log).published().ok().flatten().is_some_and(|s| now_ms().saturating_sub(s.time_ms) >= than.as_millis() as u64)
+}
+
+/// Since when nothing was countersigned, if that is long enough for a pause:
+/// the gate says when it last signed. Without a gate there are no pauses, as
+/// nobody could tell that they are true.
+async fn gap(log: &Arc<Mutex<Log>>, http: &reqwest::Client, options: &Options) -> Result<Option<u64>, String> {
+    let known = {
+        let log = lock(log);
+        log.beats_since().and_then(|b| Ok(b.and(log.published()?))).map_err(|e| e.to_string())?
+    };
+    let long = |since: u64| now_ms().saturating_sub(since) > options.pause_over.as_millis() as u64;
+    let Some(published) = known.map(|s| s.time_ms).filter(|t| long(*t) && !options.gate_token.is_empty()) else { return Ok(None) };
+    for w in options.witnesses.iter().rev() {
+        let asked = now_ms();
+        if let Some(at) = w.last_signed(http, &options.gate_token, asked).await.map_err(|e| format!("{}: {e}", w.name()))? {
+            // The gate signs nothing any more from the second it was asked in.
+            tokio::time::sleep(Duration::from_millis(1001 - asked % 1000)).await;
+            return Ok(Some(at.max(published / 1000 * 1000)).filter(|at| long(*at)));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the log has lines that no published state covers.
