@@ -19,7 +19,7 @@
 //! Reads of a deal carry `Authorization: BrowserID <presentation>`, a presentation for
 //! the record's address.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -72,7 +72,9 @@ const OF_A_KIND: usize = 20;
 /// Answers one caller has in the making, or not yet taken, at once.
 const ANSWERS: usize = 4;
 /// The same for all who read without a sign-in together.
-const OPEN_ANSWERS_ALL: usize = 8;
+const OPEN_ANSWERS_ALL: usize = 2;
+/// Pages of the public feed kept as they were made.
+const PAGES_KEPT: usize = 8;
 const DAY_MS: u64 = 24 * 3600 * 1000;
 /// How many deals' locks are kept before those nobody holds are let go.
 const LOCKS_KEPT: usize = 256;
@@ -138,6 +140,7 @@ pub struct Deals {
     disk: Option<std::path::PathBuf>,
     turns: Turns<String>,
     open_turns: Turns<()>,
+    made: Mutex<Made>,
     waits: Arc<Waits>,
     open_waits: Arc<Waits>,
 }
@@ -211,10 +214,35 @@ fn replaced(full: &Full) -> Option<&str> {
     full.plain("/from").filter(|_| full.entry.kind == Kind::Adjudicator).and_then(Value::as_str)
 }
 
+/// A page of a feed: its entries as JSON, and the cursor to go on from.
+#[derive(Clone)]
+struct Page {
+    entries: Arc<str>,
+    empty: bool,
+    next: Option<u64>,
+}
+
+impl Page {
+    fn of(entries: &[Value], next: Option<u64>) -> anyhow::Result<Self> {
+        Ok(Self { entries: serde_json::to_string(entries)?.into(), empty: entries.is_empty(), next })
+    }
+}
+
+/// Public pages made lately, the latest first: everybody's are the same. What
+/// is in the log does not change, so a page that was full stays right, and the
+/// last one until there is more. Only a retirement takes entries away.
+#[derive(Default)]
+struct Made {
+    /// How many retirements, or their taking back, there were.
+    retirements: u64,
+    /// After where, and for one that was not full, how far it had read.
+    pages: VecDeque<(Option<u64>, Option<u64>, Page)>,
+}
+
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), retire_token: String::new(), limits: Limits::default(), disk: None, turns: Turns::new(ANSWERS), open_turns: Turns::new(OPEN_ANSWERS_ALL), waits: Waits::new(Limits::default().waits, usize::MAX), open_waits: Waits::new(Limits::default().open_waits, Limits::default().open_waits_all) }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), retire_token: String::new(), limits: Limits::default(), disk: None, turns: Turns::new(ANSWERS), open_turns: Turns::new(OPEN_ANSWERS_ALL), made: Mutex::default(), waits: Waits::new(Limits::default().waits, usize::MAX), open_waits: Waits::new(Limits::default().open_waits, Limits::default().open_waits_all) }
     }
 
     /// Other limits than the usual, for a store that is on the disk of `at`.
@@ -692,13 +720,13 @@ impl Deals {
 
     /// A page of the entries `who` may read after `after`, and the cursor to
     /// go on from.
-    fn page_for(&self, who: &Who, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    fn page_for(&self, who: &Who, after: Option<u64>) -> anyhow::Result<Page> {
         let store = self.store();
         let below = self.settled(&store)?;
         let (found, more) = store.entries_for(asks(who), after, below, PAGE, PAGE_BYTES)?;
         drop(store);
         let next = if more { found.last().and_then(|(_, _, e)| e.index) } else { below.checked_sub(1).max(after) };
-        let entries = found
+        let entries: Vec<Value> = found
             .iter()
             .map(|(deal, key, e)| {
                 let mut item = self.item(e);
@@ -707,7 +735,7 @@ impl Deals {
                 item
             })
             .collect();
-        Ok((entries, next))
+        Page::of(&entries, next)
     }
 
     /// The place below which feeds may read: every entry before it is in the
@@ -729,14 +757,41 @@ impl Deals {
     }
 
     /// A page of public entries after `after`, and the cursor to go on from.
-    fn public_page(&self, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
+    fn public_page(&self, after: Option<u64>) -> anyhow::Result<Page> {
         let store = self.store();
         let below = self.settled(&store)?;
+        // With the store locked nobody is retired meanwhile.
+        let retirements = {
+            let made = self.made();
+            if let Some((.., page)) = made.pages.iter().find(|(from, read, _)| *from == after && read.is_none_or(|to| to == below)) {
+                return Ok(page.clone());
+            }
+            made.retirements
+        };
         let (found, more) = store.public(after, below, PAGE, PAGE_BYTES)?;
         drop(store);
         let next = if more { found.last().map(|e| e.index) } else { below.checked_sub(1).max(after) };
         let entries = found.into_iter().map(|e| self.public_item(&e)).collect::<anyhow::Result<Vec<_>>>()?;
-        Ok((entries, next))
+        let page = Page::of(&entries, next)?;
+        let mut made = self.made();
+        if made.retirements == retirements {
+            made.pages.retain(|(from, ..)| *from != after);
+            made.pages.push_front((after, (!more).then_some(below), page.clone()));
+            made.pages.truncate(PAGES_KEPT);
+        }
+        Ok(page)
+    }
+
+    fn made(&self) -> std::sync::MutexGuard<'_, Made> {
+        self.made.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Drops the pages made before somebody was retired, or was taken back.
+    /// Call with the store locked, before it changes.
+    fn unmake(&self) {
+        let mut made = self.made();
+        made.retirements += 1;
+        made.pages.clear();
     }
 
     fn public_item(&self, e: &crate::store::PublicEntry) -> anyhow::Result<Value> {
@@ -754,6 +809,7 @@ impl Deals {
     pub fn retire(&self, identity: &str) -> anyhow::Result<usize> {
         let mut store = self.store();
         let deals = Self::party_to(&store, identity)?;
+        self.unmake();
         store.retire(identity, &deals)?;
         Ok(deals.len())
     }
@@ -767,6 +823,7 @@ impl Deals {
     pub fn unretire(&self, identity: &str) -> anyhow::Result<usize> {
         let mut store = self.store();
         let deals = Self::party_to(&store, identity)?;
+        self.unmake();
         for other in store.unretire(identity, &deals)? {
             let theirs = Self::party_to(&store, &other)?;
             store.retire(&other, &theirs)?;
@@ -952,7 +1009,7 @@ enum Reads<'a> {
 /// `{entries, next, time_ms}`.
 /// After a wait, a caller let in by its headers is checked again: what let it in
 /// may have been withdrawn meanwhile.
-async fn feed(deals: &Arc<Deals>, q: &ReadQuery, page: impl Fn(&Deals) -> anyhow::Result<(Vec<Value>, Option<u64>)> + Clone + Send + 'static, who: Reads<'_>) -> Response {
+async fn feed(deals: &Arc<Deals>, q: &ReadQuery, page: impl Fn(&Deals) -> anyhow::Result<Page> + Clone + Send + 'static, who: Reads<'_>) -> Response {
     let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
     let listens = match &who {
@@ -978,16 +1035,15 @@ async fn feed(deals: &Arc<Deals>, q: &ReadQuery, page: impl Fn(&Deals) -> anyhow
         };
         drop(among);
         match built.map_err(anyhow::Error::from).flatten() {
-            Ok((entries, next)) => {
-                if let (true, false, Reads::Person(_, headers)) = (waited, entries.is_empty(), &who) {
+            Ok(page) => {
+                if let (true, false, Reads::Person(_, headers)) = (waited, page.empty, &who) {
                     if let Err(no) = deals.caller(headers, READ).await {
                         return no;
                     }
                 }
-                let over = !entries.is_empty() || tokio::time::Instant::now() >= until;
-                let answer = move || Json(json!({ "entries": entries, "next": next, "time_ms": now_ms() })).into_response();
-                if over {
-                    return sent(answer(), turn).await;
+                if !page.empty || tokio::time::Instant::now() >= until {
+                    let body = format!("{{\"entries\":{},\"next\":{},\"time_ms\":{}}}", page.entries, json!(page.next), now_ms());
+                    return sent(([(header::CONTENT_TYPE, "application/json")], body).into_response(), turn).await;
                 }
                 drop(turn);
                 // One read too many hears nothing until its time is up.
