@@ -11,8 +11,8 @@
 //!   what it signed is then what was published, and it judges pauses by that.
 //! - `RECORD_GATHER_MS`: how long to gather lines before signing a state
 //!   (default 250).
-//! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given, and retire
-//!   an identity. Unset: off.
+//! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
+//! - `RECORD_RETIRE_TOKEN`: lets operators retire an identity. Unset: off.
 //! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped. Each
 //!   must carry the signature of one of `RECORD_WITNESSES`.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
@@ -103,7 +103,7 @@ async fn main() -> anyhow::Result<()> {
             if settings.dev {
                 tracing::warn!("RECORD_DEV is on: pinned issuers, no revocation checks");
             }
-            let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?).with_admin(env("RECORD_ADMIN_TOKEN").unwrap_or_default());
+            let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?).with_retiring(env("RECORD_RETIRE_TOKEN").unwrap_or_default());
             let deals = if env("RECORD_GATE_TOKEN").is_some() { deals.with_gate() } else { deals };
             deals.repair()?;
             tracing::info!(audience, "taking entries");

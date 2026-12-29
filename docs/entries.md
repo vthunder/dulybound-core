@@ -55,7 +55,7 @@ taken it, never before, then writes `paid` with `accepted: "silence"`.
 ### A missed delivery
 
 If the delivery deadline passes with no `delivery`, the deal is over and
-nothing is owed. The paymaster writes `ended`. (Today nothing is written.)
+nothing is owed. The paymaster writes `ended` with the reason `missed`.
 
 ### A dispute
 
@@ -63,15 +63,22 @@ Either party may write `dispute` once the deal is approved, until it is
 accepted or ended. Then:
 
 1. The adjudicator writes `opened`, saying how long the other party has to
-   answer.
+   answer: at most 14 days. Not an adjudicator that acts for the person of
+   one of the parties (`not_independent`).
 2. The other party may write `response`.
-3. The adjudicator writes `ruling`.
+3. The adjudicator writes `ruling`, once there is a `response` or that time
+   is over (before: `too_early`).
 4. The paymaster writes `paid`, `refunded`, or nothing owed, as the ruling
    says.
 
 While disputed, either party may write `replace_adjudicator`. When both
 parties' latest name the same identity and the ruling window has passed,
-the paymaster writes `adjudicator`, and from then that identity rules.
+the paymaster writes `adjudicator`, and from then that identity rules. It
+opens the dispute anew. The one before it reads the deal as it was then.
+
+If there is no ruling 30 days after the `dispute`, or after the adjudicator
+last changed, the paymaster writes `ended` with the reason `unruled`. The deal
+is over and nobody pays.
 
 ### A dispute the log would not take
 
@@ -182,7 +189,7 @@ Paymaster entries (by the paymaster the proposal names):
 |---|---|---|
 | `approved` (public) | private half: `held`, `hold_expires_at?`. Carries the `proposal` and `acceptance` | accepted, within the approval window |
 | `declined` | `reason` | accepted, not yet approved |
-| `ended` (public) | `reason` (`missed`) | awaiting delivery, deadline passed |
+| `ended` (public) | `reason` (`missed`, `unruled`) | awaiting delivery, deadline passed; or disputed, 30 days without a ruling |
 | `silence` | empty | under review, the review deadline 5 minutes past, no dispute stamped before it |
 | `paid` (public) | `accepted` (`acknowledged`, `silence`, `ruled`), `late`, `value_band`, `currency` | after an `acknowledgement`, a `silence` or a `ruling`, once the charge went through |
 | `failed` | empty | in place of `paid`, when the charge failed |
@@ -196,7 +203,7 @@ Adjudicator entries (by the adjudicator the deal currently names):
 | kind | body | when |
 |---|---|---|
 | `opened` (public) | private half: `window_secs`. Carries the `dispute` | disputed, not yet opened |
-| `ruling` (public) | public half: `outcome` (`payee`, `payer`, `split`). Private half: the shares of a split, which side pays the adjudicator's fee, the reasoning's hash, `considered` (what it read) | disputed |
+| `ruling` (public) | public half: `outcome` (`payee`, `payer`, `split`). Private half: the shares of a split, which side pays the adjudicator's fee, the reasoning's hash, `considered` (what it read) | opened, and answered or the time for that over |
 
 Content (terms, a delivery, a note, a ruling's reasoning) is never in an
 entry. The entry carries its hash, `sha256:` and hex, of the bytes as
@@ -208,8 +215,13 @@ currency: `lt1`, `1-10`, `10-100`, `100-1k`, `1k-10k`, `gte10k`. A lower edge
 is inside its range. The log knows the price and refuses a wrong range.
 
 A proposal's `contribution` is `{recipient, fn: "max", amount, percentage}`,
-with `amount` at least 0.01 and `percentage` at least 0.01: the floor SBO's
-policy enforced, now the log's.
+with `amount` at least 0.01, as text, and `percentage` from 0.01 to 100.
+
+Identities are at most 254 characters, `name@host`. Where a hash belongs
+(`commitment`, `note`, `reasoning`) only `sha256:` and 64 hex digits are
+taken. A `proposal`, an `acceptance` and a `dispute` are at most 400,000 bytes
+each as signed, so that the entry that carries them fits. Else `bad_entry` or
+`bad_proposal`.
 
 ## The clock
 
@@ -226,7 +238,8 @@ All times are the log's. With A the time of `approved`:
 
 An entry at exactly its deadline is in time.
 
-**Pauses.** The deadlines for the approval, a delivery, a review and a debt are
+**Pauses.** The deadlines for the approval, a delivery, a review, a debt and a
+dispute's two (the answer, the ruling) are
 later by the time in which no state of the log was countersigned (design.md,
 "Outages"): each by all of that which falls into it, and by 48 hours at most.
 An offer's `expires_at` is a date and does not move. `ended`, `silence` and
@@ -355,10 +368,15 @@ The gate, at its own address:
   time are the same one, so a client gives those it reads with another
   length of time, or asks again a second later.
 - **Retiring an identity** is an operator's call (`POST /v1/retired`, with
-  the admin token). It withdraws the public entries of every deal in which
-  the identity was a party, itself or through an agent acting for it. Not
-  those where it was only the paymaster or the adjudicator. The other party
-  can still read the deal. A withdrawn place answers `withdrawn`.
+  `RECORD_RETIRE_TOKEN`; without that setting there is none):
+  `{identity, service?, undo?}`. It withdraws the public entries of every deal
+  in which the identity was a party, itself or through an agent acting for
+  it. The other party can still read the deal. A withdrawn place answers
+  `withdrawn`. An identity that is some deal's paymaster or adjudicator is
+  retired only with `service: true` (else 409 `service`), as those deals would
+  stand still; nothing of theirs is withdrawn. `undo: true` takes it back.
+- **Content goes with the last who put it there**, and not while the deal is
+  under way (409 `under_way`): it may be evidence.
 - **Notes** are refused to the paymaster once an entry names them.
 - **Checking a carried entry's signer**: its own line is private, so an
   outsider judges its certificates as of the time its assertion was made.

@@ -141,6 +141,24 @@ impl Store {
                by TEXT NOT NULL,
                PRIMARY KEY (deal, hash)
              );
+             -- Everyone who put a piece of content there, and whom they acted for:
+             -- it goes when the last of them takes it back.
+             CREATE TABLE IF NOT EXISTS putters (
+               deal TEXT NOT NULL,
+               hash TEXT NOT NULL,
+               by TEXT NOT NULL,
+               person TEXT NOT NULL,
+               PRIMARY KEY (deal, hash, by)
+             ) WITHOUT ROWID;
+             -- Adjudicators that were replaced: the deal as it was at entry `n`,
+             -- which is the last they may read.
+             CREATE TABLE IF NOT EXISTS departed (
+               deal TEXT NOT NULL,
+               who TEXT NOT NULL,
+               n INTEGER NOT NULL,
+               state TEXT NOT NULL,
+               PRIMARY KEY (deal, who)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS spent (mark BLOB PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS retired (who TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS withdrawn (deal TEXT PRIMARY KEY);",
@@ -164,6 +182,13 @@ impl Store {
                 db.execute("INSERT OR IGNORE INTO acting (deal, actor, person) VALUES (?1, ?2, ?3)", params![deal, entry.by, person])?;
             }
         }
+        // Content from before `putters`.
+        db.execute(
+            "INSERT INTO putters (deal, hash, by, person)
+             SELECT c.deal, c.hash, c.by, COALESCE((SELECT person FROM acting a WHERE a.deal = c.deal AND a.actor = c.by), c.by) FROM content c
+             WHERE NOT EXISTS (SELECT 1 FROM putters p WHERE p.deal = c.deal AND p.hash = c.hash)",
+            [],
+        )?;
         // An entry that has its place in the log stays as it is, whatever
         // the code above does.
         db.execute_batch(
@@ -232,6 +257,59 @@ impl Store {
         }
         tx.execute("INSERT OR IGNORE INTO acting (deal, actor, person) VALUES (?1, ?2, ?3)", params![deal, actor, person])?;
         tx.commit()
+    }
+
+    /// The adjudicator `old` was replaced by entry `n`, which left `state`:
+    /// it, and whoever it acts for, reads the deal up to there and nothing
+    /// later. Whoever is still in the deal some other way goes on reading.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn replaced(&mut self, deal: &str, old: &str, n: u64, state: &Deal) -> Result<()> {
+        let text = serde_json::to_string(state).expect("a deal is JSON");
+        let tx = self.db.transaction()?;
+        let t = &state.terms;
+        let named = [&t.proposer, &t.acceptor, &t.paymaster, &state.adjudicator];
+        let acting: Vec<(String, String)> = {
+            let mut st = tx.prepare_cached("SELECT actor, person FROM acting WHERE deal = ?1")?;
+            st.query_map(params![deal], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_>>()?
+        };
+        let stays = |who: &str| named.iter().any(|w| *w == who) || acting.iter().any(|(a, p)| p == who && named.contains(&a));
+        for who in std::iter::once(old).chain(acting.iter().filter(|(a, _)| a == old).map(|(_, p)| p.as_str())).filter(|w| !stays(w)) {
+            tx.execute("INSERT OR REPLACE INTO departed (deal, who, n, state) VALUES (?1, ?2, ?3, ?4)", params![deal, who, int(n), text])?;
+        }
+        // The new one may have been here before.
+        for who in std::iter::once(&state.adjudicator).chain(acting.iter().filter(|(a, _)| *a == state.adjudicator).map(|(_, p)| p)) {
+            tx.execute("DELETE FROM departed WHERE deal = ?1 AND who = ?2", params![deal, who])?;
+        }
+        tx.commit()
+    }
+
+    /// For a member that was replaced: the last entry it may read, and the
+    /// deal as it was then. `None` for one that is still in the deal.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn departed(&self, deal: &str, who: Caller<'_>) -> Result<Option<(u64, Deal)>> {
+        let mut st = self.db.prepare_cached(&format!(
+            "SELECT d.n, d.state FROM members m LEFT JOIN departed d ON d.deal = m.deal AND d.who = m.who WHERE m.deal = :deal AND {MAY_READ} ORDER BY d.n IS NOT NULL, d.n DESC LIMIT 1"
+        ))?;
+        let found: Option<(Option<i64>, Option<String>)> = st.query_row(named_params! { ":deal": deal, ":actor": who.actor, ":person": who.person }, |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+        Ok(match found {
+            Some((Some(n), Some(state))) => serde_json::from_str(&state).ok().map(|s| (n as u64, s)),
+            _ => None,
+        })
+    }
+
+    /// Whether any deal names `who` as its paymaster or its adjudicator.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn is_service(&self, who: &str) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM deals WHERE state IS NOT NULL AND ?1 IN (json_extract(state, '$.terms.paymaster'), json_extract(state, '$.adjudicator')))", params![who], |r| r.get(0))
     }
 
     /// Replaces a deal's state, when it changed with no new entry.
@@ -329,7 +407,7 @@ impl Store {
     pub fn entries_for(&self, who: Caller<'_>, after: Option<u64>, below: u64, limit: u64) -> Result<Vec<(String, [u8; 32], Stored)>> {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT e.deal, d.key, e.n, e.idx, e.time_ms, e.signed, e.person, e.private FROM entries e JOIN deals d ON d.id = e.deal
-             WHERE e.idx >= :from AND e.idx < :below AND EXISTS (SELECT 1 FROM members m WHERE m.deal = e.deal AND {MAY_READ}) ORDER BY e.idx LIMIT :limit",
+             WHERE e.idx >= :from AND e.idx < :below AND EXISTS (SELECT 1 FROM members m LEFT JOIN departed l ON l.deal = m.deal AND l.who = m.who WHERE m.deal = e.deal AND {MAY_READ} AND (l.n IS NULL OR e.n <= l.n)) ORDER BY e.idx LIMIT :limit",
         ))?;
         let rows = st.query_map(named_params! { ":from": int(after.map_or(0, |a| a.saturating_add(1))), ":below": int(below), ":limit": int(limit), ":actor": who.actor, ":person": who.person }, |r| {
             let key: Vec<u8> = r.get(1)?;
@@ -367,6 +445,27 @@ impl Store {
             tx.execute("INSERT OR IGNORE INTO withdrawn (deal) VALUES (?1)", params![deal])?;
         }
         tx.commit()
+    }
+
+    /// Takes a retirement back. `deals` are those the identity was a party
+    /// to: they are served again, unless another party to them is retired
+    /// (which the caller sees to by retiring those again).
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn unretire(&mut self, who: &str, deals: &[String]) -> Result<Vec<String>> {
+        let tx = self.db.transaction()?;
+        tx.execute("DELETE FROM retired WHERE who = ?1", params![who])?;
+        for deal in deals {
+            tx.execute("DELETE FROM withdrawn WHERE deal = ?1", params![deal])?;
+        }
+        let others = {
+            let mut st = tx.prepare("SELECT who FROM retired")?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_>>()?
+        };
+        tx.commit()?;
+        Ok(others)
     }
 
     /// Whether any of `who` was retired.
@@ -428,17 +527,28 @@ impl Store {
                 }
             }
         }
+        if self.db.query_row("SELECT EXISTS (SELECT 1 FROM departed WHERE who IN (?1, ?2))", params![who.actor, who.person], |r| r.get(0))? {
+            for l in &mut out {
+                if let Some((_, state)) = self.departed(&l.deal, who)? {
+                    l.state = state;
+                }
+            }
+        }
         out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
         Ok(out)
     }
 
-    /// Keeps content under its hash. The same content twice is kept once.
+    /// Keeps content under its hash, and who put it there for whom. The same
+    /// content twice is kept once.
     ///
     /// # Errors
     ///
     /// If the database cannot be written.
-    pub fn put_content(&mut self, deal: &str, hash: &str, bytes: &[u8], by: &str) -> Result<()> {
-        self.db.execute("INSERT OR IGNORE INTO content (deal, hash, bytes, by) VALUES (?1, ?2, ?3, ?4)", params![deal, hash, bytes, by]).map(|_| ())
+    pub fn put_content(&mut self, deal: &str, hash: &str, bytes: &[u8], by: Caller<'_>) -> Result<()> {
+        let tx = self.db.transaction()?;
+        tx.execute("INSERT OR IGNORE INTO content (deal, hash, bytes, by) VALUES (?1, ?2, ?3, ?4)", params![deal, hash, bytes, by.actor])?;
+        tx.execute("INSERT OR IGNORE INTO putters (deal, hash, by, person) VALUES (?1, ?2, ?3, ?4)", params![deal, hash, by.actor, by.person])?;
+        tx.commit()
     }
 
     /// # Errors
@@ -448,22 +558,24 @@ impl Store {
         self.db.query_row("SELECT bytes FROM content WHERE deal = ?1 AND hash = ?2", params![deal, hash], |r| r.get(0)).optional()
     }
 
-    /// Removes content that one of `who` put there. The hash stays in the
-    /// entry that names it.
+    /// Takes back what `who` put there, or what an agent acting for it did.
+    /// The content goes with the last of those who put it there. The hash
+    /// stays in the entry that names it. Says whether there was anything of
+    /// `who`'s.
     ///
     /// # Errors
     ///
     /// If the database cannot be written.
-    pub fn delete_content(&mut self, deal: &str, hash: &str, who: &[&str]) -> Result<bool> {
-        let mut gone = 0;
-        for w in who {
-            gone += self.db.execute("DELETE FROM content WHERE deal = ?1 AND hash = ?2 AND by = ?3", params![deal, hash, w])?;
-        }
+    pub fn delete_content(&mut self, deal: &str, hash: &str, who: &str) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        let theirs = tx.execute("DELETE FROM putters WHERE deal = ?1 AND hash = ?2 AND ?3 IN (by, person)", params![deal, hash, who])?;
+        let gone = tx.execute("DELETE FROM content WHERE deal = ?1 AND hash = ?2 AND NOT EXISTS (SELECT 1 FROM putters p WHERE p.deal = ?1 AND p.hash = ?2)", params![deal, hash])?;
+        tx.commit()?;
         if gone > 0 {
             // It is still in the write-ahead log until that starts again. If
             // a reader is in the way now, a later write does it.
             let _ = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
-        Ok(gone > 0)
+        Ok(theirs > 0)
     }
 }

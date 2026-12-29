@@ -56,6 +56,9 @@ const PAGE: u64 = 50;
 /// The most entries one writer may have waiting for one deal's turn: a party
 /// that floods its deal must not push the other past a deadline.
 const WAITING_MAX: usize = 4;
+/// The most an entry another one must carry may weigh, signature and papers
+/// included: an `approved` carries two.
+const CARRIED_MAX: usize = 400_000;
 /// How many deals' locks are kept before those nobody holds are let go.
 const LOCKS_KEPT: usize = 256;
 
@@ -78,7 +81,7 @@ pub struct Deals {
     /// Entries whose place, or whose refusal, the store could not write yet.
     unwritten: AtomicUsize,
     /// Lets an operator retire an identity. Empty: off.
-    admin_token: String,
+    retire_token: String,
 }
 
 fn refusal(rule: &'static str, detail: impl Into<String>) -> Refusal {
@@ -145,16 +148,21 @@ fn members<'a>(state: &'a Deal, entry: &'a Entry, person: &'a str) -> Vec<&'a st
     vec![&t.proposer, &t.acceptor, &t.paymaster, &state.adjudicator, &entry.by, person]
 }
 
+/// The adjudicator this entry replaces, if it does.
+fn replaced(full: &Full) -> Option<&str> {
+    full.plain("/from").filter(|_| full.entry.kind == Kind::Adjudicator).and_then(Value::as_str)
+}
+
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), admin_token: String::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), retire_token: String::new() }
     }
 
     /// Lets whoever has `token` retire an identity.
     #[must_use]
-    pub fn with_admin(mut self, token: String) -> Self {
-        self.admin_token = token;
+    pub fn with_retiring(mut self, token: String) -> Self {
+        self.retire_token = token;
         self
     }
 
@@ -275,10 +283,14 @@ impl Deals {
     /// A refusal names the rule; `unavailable` means the log or the store
     /// failed and the entry may be sent again.
     pub async fn submit(self: &Arc<Self>, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
+        let weighs = signed.bytes().len();
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
         if private.as_ref().is_some_and(|p| !reads_back(p)) {
             return Err(refusal("bad_entry", "the private half is nested too deep, or has a number that is not the same when read back"));
+        }
+        if matches!(entry.kind, Kind::Proposal | Kind::Acceptance | Kind::Dispute) && weighs > CARRIED_MAX {
+            return Err(refusal("bad_entry", format!("this entry is carried by another one, so with its signature it is at most {CARRIED_MAX} bytes")));
         }
         let full = Full::open(signed, private)?;
         let named = |path: &str| full.plain(path).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -321,6 +333,14 @@ impl Deals {
         };
         if let Some(state) = &state {
             self.has_part(&id, state, &entry.by, &who)?;
+            // Nobody rules on a deal of the person they act for.
+            if matches!(entry.kind, Kind::Opened | Kind::Ruling) {
+                for party in [&state.terms.payer, &state.terms.payee] {
+                    if *party == who.person || self.store().acts_for(&id, party).map_err(|e| down(&e))?.is_some_and(|p| p == who.person) {
+                        return Err(refusal("not_independent", "an adjudicator acts for neither party's person"));
+                    }
+                }
+            }
             if self.store().repeats(&id, signed).map_err(|e| down(&e))? {
                 return Err(refusal("repeated", "the deal already holds this signed entry"));
             }
@@ -410,7 +430,12 @@ impl Deals {
             refusal("unavailable", format!("a placed entry no longer fits: {e}"))
         })?;
         let members = members(&state, entry, &person);
-        self.write_surely(&id, n, |store| store.placed(&id, n, placed.index, time_ms, &state, &members, (&entry.by, &person))).await;
+        let replaced = replaced(&full);
+        self.write_surely(&id, n, |store| {
+            store.placed(&id, n, placed.index, time_ms, &state, &members, (&entry.by, &person))?;
+            replaced.map_or(Ok(()), |old| store.replaced(&id, old, n, &state))
+        })
+        .await;
         self.changed.notify_waiters();
         Ok(Taken { deal: id, n, index: placed.index, time_ms, line: placed.line.to_bytes().to_vec(), receipt: placed.receipt, state })
     }
@@ -457,6 +482,9 @@ impl Deals {
                 }
             };
             self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &p.person), (&full.entry.by, &p.person))?;
+            if let Some(old) = replaced(&full) {
+                self.store().replaced(&p.deal, old, p.n, &state)?;
+            }
             tracing::info!(deal = p.deal, n = p.n, index, "an entry placed before a stop is now in its deal");
         }
         Ok(())
@@ -495,7 +523,8 @@ impl Deals {
         }
     }
 
-    fn view(&self, id: &str, after: Option<u64>) -> Result<Option<Value>, rusqlite::Error> {
+    /// The deal as `who` may read it.
+    fn view(&self, id: &str, after: Option<u64>, who: &Who) -> Result<Option<Value>, rusqlite::Error> {
         let Some((key, Some(mut state))) = self.store().deal(id)? else { return Ok(None) };
         // For this answer only. A read has no turn, and an entry may be taken
         // meanwhile: to write the state here would undo it.
@@ -503,9 +532,24 @@ impl Deals {
         if let Some(digest) = deal_digest(id) {
             self.holds(&key, &digest, &mut state);
         }
-        let entries: Vec<Value> = self.store().entries(id, after)?.iter().map(|e| self.item(e)).collect();
+        let mut entries = self.store().entries(id, after)?;
+        if let Some((last, then)) = self.store().departed(id, asks(who))? {
+            entries.retain(|e| e.n <= last);
+            state = Deal { pauses: state.pauses, ..then };
+        }
+        let entries: Vec<Value> = entries.iter().map(|e| self.item(e)).collect();
         let now = now_ms();
         Ok(Some(json!({ "id": id, "key": BASE64_URL_SAFE_NO_PAD.encode(key), "time_ms": now, "status": state.status(now), "deal": state, "entries": entries })))
+    }
+
+    /// The deal's state now, with the log's pauses and stamped lines.
+    fn stands(&self, id: &str) -> Result<Option<Deal>, rusqlite::Error> {
+        let Some((key, Some(mut state))) = self.store().deal(id)? else { return Ok(None) };
+        state.pauses = self.pauses();
+        if let Some(digest) = deal_digest(id) {
+            self.holds(&key, &digest, &mut state);
+        }
+        Ok(Some(state))
     }
 
     /// An entry as a deal's members read it.
@@ -577,6 +621,29 @@ impl Deals {
     /// If the store fails.
     pub fn retire(&self, identity: &str) -> anyhow::Result<usize> {
         let mut store = self.store();
+        let deals = Self::party_to(&store, identity)?;
+        store.retire(identity, &deals)?;
+        Ok(deals.len())
+    }
+
+    /// Takes a retirement back. A deal with another party that is retired
+    /// stays withdrawn.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub fn unretire(&self, identity: &str) -> anyhow::Result<usize> {
+        let mut store = self.store();
+        let deals = Self::party_to(&store, identity)?;
+        for other in store.unretire(identity, &deals)? {
+            let theirs = Self::party_to(&store, &other)?;
+            store.retire(&other, &theirs)?;
+        }
+        Ok(deals.len())
+    }
+
+    /// The deals an identity was a party to, itself or through an agent.
+    fn party_to(store: &Store, identity: &str) -> anyhow::Result<Vec<String>> {
         let mut deals = Vec::new();
         for l in store.deals_of(Caller { actor: identity, person: identity }, u64::MAX >> 1)? {
             let t = &l.state.terms;
@@ -591,17 +658,23 @@ impl Deals {
                 deals.push(l.deal);
             }
         }
-        store.retire(identity, &deals)?;
-        Ok(deals.len())
+        Ok(deals)
     }
 
-    /// Whether `hash` is a note's, and `who` is here only as the paymaster:
-    /// notes are between the parties and the adjudicator.
+    /// Whether `hash` is a note's, and `who` is neither a party, nor the
+    /// adjudicator, nor somebody one of them acts for: notes are between
+    /// those, and the paymaster is let in for the money only.
     fn note_hidden(&self, deal: &str, hash: &str, who: &Who) -> anyhow::Result<bool> {
         let store = self.store();
         let Some((_, Some(state))) = store.deal(deal)? else { return Ok(false) };
-        if who.actor != state.terms.paymaster || who.actor == state.adjudicator {
-            return Ok(false);
+        let t = &state.terms;
+        if who.actor != t.paymaster || who.actor == state.adjudicator {
+            for named in [&t.payer, &t.payee, &state.adjudicator] {
+                let person = store.acts_for(deal, named)?;
+                if [&who.actor, &who.person].iter().any(|w| *w == named || person.as_ref() == Some(*w)) {
+                    return Ok(false);
+                }
+            }
         }
         for e in store.entries(deal, None)? {
             let entry = serde_json::from_slice::<Signed>(&e.signed)?.entry();
@@ -785,17 +858,33 @@ async fn public_at(State(deals): State<Arc<Deals>>, Path(place): Path<u64>) -> R
 #[derive(Deserialize)]
 struct Retire {
     identity: String,
+    /// Said on purpose: the identity is some deal's paymaster or adjudicator,
+    /// and those deals stand still from then on.
+    #[serde(default)]
+    service: bool,
+    /// Takes an earlier retirement back.
+    #[serde(default)]
+    undo: bool,
 }
 
 async fn retire(State(deals): State<Arc<Deals>>, headers: HeaderMap, Json(b): Json<Retire>) -> Response {
     let given = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).and_then(|v| v.strip_prefix("Bearer "));
-    if !given.is_some_and(|g| crate::http::same_secret(g, &deals.admin_token)) {
-        return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "retiring an identity needs the admin token");
+    if !given.is_some_and(|g| crate::http::same_secret(g, &deals.retire_token)) {
+        return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "retiring an identity needs its own token");
     }
-    match deals.retire(&b.identity) {
+    let service = deals.store().is_service(&b.identity);
+    match service {
+        Ok(true) if !b.service && !b.undo => {
+            return refuse(StatusCode::CONFLICT, "service", "deals name this identity as their paymaster or adjudicator, and would all stand still; say \"service\": true if that is meant");
+        }
+        Ok(_) => {}
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+    let done = if b.undo { deals.unretire(&b.identity) } else { deals.retire(&b.identity) };
+    match done {
         Ok(n) => {
-            tracing::info!(deals = n, "an identity was retired");
-            Json(json!({ "retired": b.identity, "deals": n })).into_response()
+            tracing::warn!(identity = b.identity, deals = n, undo = b.undo, service = b.service, "an identity was retired, or that was taken back");
+            Json(json!({ (if b.undo { "back" } else { "retired" }): b.identity, "deals": n })).into_response()
         }
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
@@ -808,16 +897,17 @@ struct ReadQuery {
 }
 
 async fn read(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path(id): Path<String>, Query(q): Query<ReadQuery>) -> Response {
-    if let Err(r) = deals.reader(&headers, &id).await {
-        return r;
-    }
+    let who = match deals.reader(&headers, &id).await {
+        Ok(who) => who,
+        Err(r) => return r,
+    };
     let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
     loop {
         let changed = deals.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let view = match deals.view(&id, q.after) {
+        let view = match deals.view(&id, q.after, &who) {
             Ok(Some(v)) => v,
             Ok(None) => return refuse(StatusCode::NOT_FOUND, "no_deal", "there is no such deal"),
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
@@ -848,15 +938,28 @@ async fn put_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((
     if !who.may(WRITE) {
         return refuse(StatusCode::FORBIDDEN, "no_scope", format!("the grant does not carry {WRITE}"));
     }
+    if let Some(r) = departed(&deals, &id, &who) {
+        return r;
+    }
     if body.len() > CONTENT_MAX {
         return refuse(StatusCode::PAYLOAD_TOO_LARGE, "too_large", format!("content is at most {CONTENT_MAX} bytes"));
     }
     if content_hash(&body) != hash {
         return refuse(StatusCode::BAD_REQUEST, "wrong_hash", "the content does not have that hash");
     }
-    match deals.store().put_content(&id, &hash, &body, &who.actor) {
+    match deals.store().put_content(&id, &hash, &body, asks(&who)) {
         Ok(()) => Json(json!({ "hash": hash, "bytes": body.len() })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+}
+
+/// The answer to an adjudicator that was replaced: the deal's content is no
+/// longer its business.
+fn departed(deals: &Deals, id: &str, who: &Who) -> Option<Response> {
+    match deals.store().departed(id, asks(who)) {
+        Ok(None) => None,
+        Ok(Some(_)) => Some(refuse(StatusCode::FORBIDDEN, "replaced", "another adjudicator took over this deal")),
+        Err(e) => Some(refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string())),
     }
 }
 
@@ -865,6 +968,9 @@ async fn content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((id, 
         Ok(w) => w,
         Err(r) => return r,
     };
+    if let Some(r) = departed(&deals, &id, &who) {
+        return r;
+    }
     match deals.note_hidden(&id, &hash, &who) {
         Ok(false) => {}
         Ok(true) => return refuse(StatusCode::FORBIDDEN, "not_yours", "notes are read by the two parties and the adjudicator"),
@@ -878,7 +984,8 @@ async fn content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((id, 
 }
 
 /// Content can be removed by whoever put it there, or the person they act
-/// for. The entry that names its hash stays.
+/// for, once the deal is over: until then an adjudicator may have to see it.
+/// The entry that names its hash stays.
 async fn delete_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((id, hash)): Path<(String, String)>) -> Response {
     let who = match deals.reader(&headers, &id).await {
         Ok(w) => w,
@@ -887,7 +994,15 @@ async fn delete_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Pat
     if !who.may(WRITE) {
         return refuse(StatusCode::FORBIDDEN, "no_scope", format!("the grant does not carry {WRITE}"));
     }
-    match deals.store().delete_content(&id, &hash, &[&who.actor, &who.person]) {
+    match deals.stands(&id) {
+        Ok(None) => return refuse(StatusCode::NOT_FOUND, "no_deal", "there is no such deal"),
+        Ok(Some(state)) if state.status(now_ms()).under_way() => {
+            return refuse(StatusCode::CONFLICT, "under_way", "a deal's content stays until the deal is over: an adjudicator may have to see it");
+        }
+        Ok(Some(_)) => {}
+        Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
+    match deals.store().delete_content(&id, &hash, &who.actor) {
         Ok(true) => Json(json!({ "deleted": hash })).into_response(),
         Ok(false) => refuse(StatusCode::NOT_FOUND, "no_content", "the store holds no such content of yours"),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),

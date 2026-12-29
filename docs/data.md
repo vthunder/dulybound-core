@@ -118,13 +118,17 @@ Held in the store as it comes: whoever runs the store can read it.
 | Data | Who reads | Proposed | Personal data |
 |---|---|---|---|
 | Terms (money part, and the rest) | parties; the paymaster needs only the money part | no change | Free text: may hold anything |
-| Deliveries | parties | no change | May hold anything, and other people's data |
+| Deliveries | parties and the adjudicator | no change | May hold anything, and other people's data |
 | Handoff content and manifests | parties | no change | Same |
 | Notes (changes, dispute, response) | the two parties and the adjudicator; as built, the paymaster too | fix as built | Free text |
 | A ruling's reasoning | parties | no change | May quote any of the above |
 | The deal key | parties, the store | no change | No |
 
 None of this is public, in any version.
+
+Whoever put content in the store can take it back once the deal is over, not
+before. If both sides put the same bytes there, they go with the last of the
+two.
 
 ## Outside the record
 

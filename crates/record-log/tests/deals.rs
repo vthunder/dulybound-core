@@ -126,7 +126,7 @@ impl World {
         log.only_grows().unwrap();
         let sequencer = Sequencer::start(log, Options { gather, witnesses, ..Options::default() });
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
-        let deals = Arc::new(more(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_admin("admin-token".into())));
+        let deals = Arc::new(more(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_retiring("retire-token".into())));
         deals.repair().unwrap();
         let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -212,7 +212,7 @@ fn proposal_with(salt: &str, review_secs: u64) -> Draft {
                 "adjudicator": JUDGE, "paymaster": PAY,
             },
             "private": {
-                "mode": "commitment", "commitment": format!("sha256:{salt}"), "payment": "on_completion",
+                "mode": "commitment", "commitment": record_core::signed::content_hash(salt.as_bytes()), "payment": "on_completion",
                 "price": { "amount": "5.00", "currency": "USD" },
                 "contribution": { "recipient": null, "fn": "max", "amount": "0.01", "percentage": 0.01 },
                 "schedule": { "deliver_secs": 3600, "review_secs": review_secs, "max_revisions": 1 },
@@ -248,7 +248,7 @@ async fn a_deal_is_written_entry_by_entry_and_read_back_with_receipts() {
     let steps: [(&Agent, Kind, Value, &str); 5] = [
         (&seller, Kind::Acceptance, json!({}), "accepted"),
         (&pay, Kind::Approved, json!(null), "awaiting"),
-        (&seller, Kind::Delivery, json!({ "commitment": "sha256:dd" }), "review"),
+        (&seller, Kind::Delivery, json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }), "review"),
         (&buyer, Kind::Acknowledgement, json!({}), "acknowledged"),
         (&pay, Kind::Paid, paid(), "paid"),
     ];
@@ -430,7 +430,7 @@ async fn an_agent_under_a_strangers_grant_is_not_in_its_owners_deals() {
 
     // The same agent and access key; a stranger's grant.
     let other = Agent { access: seller.access.clone(), person: "stranger@evil.test".into(), ..Agent::new(SELLER, &["record:write"]) };
-    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }));
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }));
     // Also after the record started again on files from before it kept this.
     let mut w = w;
     for again in [false, true] {
@@ -461,7 +461,7 @@ async fn content_is_kept_under_its_hash_for_the_deals_members() {
     let at = |h: &str| format!("{}/v1/deals/{id}/content/{h}", w.url);
 
     let put = |h: String, who: String| w.http.put(at(&h)).header("authorization", who).body(body.clone()).send();
-    assert_eq!(put("sha256:00".into(), auth(&seller)).await.unwrap().status(), 400);
+    assert_eq!(put("sha256:0000000000000000000000000000000000000000000000000000000000000000".into(), auth(&seller)).await.unwrap().status(), 400);
     assert_eq!(put(hash.clone(), auth(&seller)).await.unwrap().status(), 200);
     let got = w.http.get(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap();
     assert_eq!((got.status().as_u16(), got.bytes().await.unwrap().to_vec()), (200, body.clone()));
@@ -469,6 +469,13 @@ async fn content_is_kept_under_its_hash_for_the_deals_members() {
     let stranger = Agent::new("someone@elsewhere.test", &["record:write"]);
     assert_eq!(w.http.get(at(&hash)).header("authorization", auth(&stranger)).send().await.unwrap().status(), 404);
     assert_eq!(w.http.get(at(&hash)).send().await.unwrap().status(), 401);
+    // Two put it there: each takes back its own, and it goes with the last.
+    assert_eq!(put(hash.clone(), auth(&buyer)).await.unwrap().status(), 200);
+    // While the deal is under way it stays: it may be evidence.
+    assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&seller)).send().await.unwrap().status(), 409);
+    assert_eq!(w.write(&buyer, &entry(Kind::Withdrawal, BUYER, Some(&id), json!({})), None).await.0, 200);
+    assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap().status(), 200);
+    assert_eq!(w.http.get(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap().status(), 200);
     // Only whoever put it there removes it.
     assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&buyer)).send().await.unwrap().status(), 404);
     assert_eq!(w.http.delete(at(&hash)).header("authorization", auth(&seller)).send().await.unwrap().status(), 200);
@@ -485,12 +492,12 @@ async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() 
     let id = opened["deal"].as_str().unwrap().to_owned();
     w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await;
     w.write(&pay, &w.approval(&pay, &id).await, None).await;
-    let (_, delivered) = w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await;
+    let (_, delivered) = w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" })), None).await;
     let delivered_ms = delivered["time_ms"].as_u64().unwrap();
 
     // The buyer's dispute never reaches the log in time, but a gate stamped
     // a line for it half a second after the delivery.
-    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }));
     let stamp = json!({
         "tag": hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), 0)),
         "hash": hex::encode(record_core::tags::stamp_commitment(&key, &dispute.entry.bytes())),
@@ -508,7 +515,7 @@ async fn a_dispute_the_log_would_not_take_counts_from_the_line_a_gate_stamped() 
     assert_eq!(deal["status"]["state"], "held", "{deal}");
     // Another late dispute is refused; the one the line stands for is taken,
     // and counts from the stamp.
-    let other = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ff" }));
+    let other = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" }));
     assert_eq!(w.write(&buyer, &other, None).await.1["error"], "too_late");
     let (status, taken) = w.write(&buyer, &dispute, None).await;
     assert_eq!((status, taken["status"]["state"].as_str()), (200, Some("disputed")), "{taken}");
@@ -530,7 +537,7 @@ async fn a_service_writes_and_reads_through_the_client_and_checks_what_it_reads(
     let id = opened.deal.clone();
     send(&seller, entry(Kind::Acceptance, SELLER, Some(&id), json!({}))).await.unwrap();
     // A refusal carries its rule.
-    let early = send(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))).await.unwrap_err();
+    let early = send(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }))).await.unwrap_err();
     assert_eq!(early.rule(), Some("wrong_state"));
     send(&pay, w.approval(&pay, &id).await).await.unwrap();
 
@@ -587,7 +594,10 @@ async fn anyone_reads_the_public_entries_and_checks_them_back_to_the_parties() {
     assert_eq!(w.write(&judge, &opened, None).await.1["error"], "bad_carries");
     opened.entry.carries = w.signed(&judge, &id, &["dispute"]).await;
     assert_eq!(w.write(&judge, &opened, None).await.0, 200);
-    let ruling = json!({ "public": { "outcome": "split" }, "private": { "split": { "payee": "0.50", "payer": "4.50" }, "fee": "payer", "reasoning": "sha256:rr", "considered": [] } });
+    let ruling = json!({ "public": { "outcome": "split" }, "private": { "split": { "payee": "0.50", "payer": "4.50" }, "fee": "payer", "reasoning": "sha256:abababababababababababababababababababababababababababababababab", "considered": [] } });
+    // Not before the other side had its say.
+    assert_eq!(w.write(&judge, &entry(Kind::Ruling, JUDGE, Some(&id), ruling.clone()), None).await.1["error"], "too_early");
+    assert_eq!(w.write(&seller, &entry(Kind::Response, SELLER, Some(&id), json!({})), None).await.0, 200);
     assert_eq!(w.write(&judge, &entry(Kind::Ruling, JUDGE, Some(&id), ruling), None).await.0, 200);
     let pays = |band: &str| entry(Kind::Paid, PAY, Some(&id), json!({ "accepted": "ruled", "late": false, "value_band": band, "currency": "USD" }));
     assert_eq!(w.write(&pay, &pays("1-10"), None).await.1["error"], "wrong_band");
@@ -674,10 +684,12 @@ async fn retiring_an_identity_withdraws_its_public_entries_all_at_once() {
 
     let retire = async |token: &'static str, who: &str| w.http.post(format!("{}/v1/retired", w.url)).bearer_auth(token).json(&json!({ "identity": who })).send().await.unwrap();
     assert_eq!(retire("guess", "person@buyer.test").await.status(), 401);
-    // A service is in both deals, but is a party to neither.
-    assert_eq!(retire("admin-token", PAY).await.json::<Value>().await.unwrap()["deals"], 0);
+    // A service is in both deals, but is a party to neither: every deal that
+    // names it would stand still, so that has to be said.
+    assert_eq!(retire("retire-token", PAY).await.json::<Value>().await.unwrap()["error"], "service");
+    assert_eq!(w.write(&pay, &entry(Kind::Declined, PAY, Some(&id), json!({ "reason": "x" })), None).await.1["error"], "wrong_state");
     // A person goes with the deals of every agent acting for them.
-    assert_eq!(retire("admin-token", "person@buyer.test").await.json::<Value>().await.unwrap()["deals"], 2);
+    assert_eq!(retire("retire-token", "person@buyer.test").await.json::<Value>().await.unwrap()["deals"], 2);
 
     assert_eq!(w.public("").await["entries"], json!([]));
     assert_eq!(w.public(&format!("/{index}")).await["error"], "withdrawn");
@@ -687,6 +699,15 @@ async fn retiring_an_identity_withdraws_its_public_entries_all_at_once() {
     assert_eq!(w.get(&seller, &format!("/v1/deals/{id}")).await.0, 200);
     // Nothing more is taken from the retired identity.
     assert_eq!(w.write(&buyer, &proposal("x3"), Some(&[2; 32])).await.1["error"], "retired");
+
+    // It can be taken back; what the other side's retirement hides stays so.
+    let undo = async |who: &str| w.http.post(format!("{}/v1/retired", w.url)).bearer_auth("retire-token").json(&json!({ "identity": who, "undo": true })).send().await.unwrap().status();
+    assert_eq!(retire("retire-token", SELLER).await.status(), 200);
+    assert_eq!(undo("person@buyer.test").await, 200);
+    assert_eq!(w.public("").await["entries"], json!([]));
+    assert_eq!(undo(SELLER).await, 200);
+    assert_eq!(w.public("").await["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(w.write(&buyer, &proposal("x3"), Some(&[2; 32])).await.0, 200);
 }
 
 #[tokio::test]
@@ -777,7 +798,7 @@ async fn an_entry_in_flight_is_told_from_a_stamped_line_with_its_tag() {
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
     let key = w.key(&seller, &id).await;
     w.stamped(record_core::tags::entry_tag(&key, &deal_digest(&id).unwrap(), 3)).await;
-    let index = w.left_in_flight(&seller, &id, &key, 3, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))).await;
+    let index = w.left_in_flight(&seller, &id, &key, 3, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }))).await;
 
     let w = w.restart().await;
     let (_, deal) = w.get(&seller, &format!("/v1/deals/{id}")).await;
@@ -800,7 +821,7 @@ async fn an_entry_that_does_not_fit_is_set_aside_at_start_up() {
     approved(&w, &buyer, &seller, &pay, "s2").await;
     assert!(w.public("").await["entries"].as_array().unwrap().len() > before, "feeds stand still");
     // Its own deal takes nothing over it.
-    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await.0, 503);
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" })), None).await.0, 503);
 }
 
 /// AUDIT-2026-12: whatever numbers a stranger asks for, the log goes on.
@@ -888,7 +909,7 @@ async fn a_writer_who_hangs_up_leaves_nothing_half_done() {
         let signed = by.sign(&w.issuer, &e.entry);
         w.http.post(format!("{}/v1/entries", w.url)).json(&signed).timeout(Duration::from_millis(150)).send()
     };
-    assert!(hung_up(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }))).await.is_err());
+    assert!(hung_up(&seller, entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }))).await.is_err());
     tokio::time::sleep(Duration::from_millis(900)).await;
     let (_, deal) = w.get(&buyer, &format!("/v1/deals/{id}")).await;
     assert_eq!((deal["entries"].as_array().unwrap().len(), &deal["status"]["state"]), (4, &json!("review")), "{deal}");
@@ -962,8 +983,8 @@ async fn a_stranger_does_not_hold_up_a_deal() {
     let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
     let stranger = Agent::new("someone@elsewhere.test", &["record:write"]);
-    let junk = |n: usize| entry(Kind::Delivery, stranger.name, Some(&id), json!({ "commitment": format!("sha256:{n}") }));
-    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }));
+    let junk = |n: usize| entry(Kind::Delivery, stranger.name, Some(&id), json!({ "commitment": format!("sha256:{n:064x}") }));
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }));
     let (refused, took) = tokio::join!(futures(30, async |n| w.write(&stranger, &junk(n), None).await), async {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let started = std::time::Instant::now();
@@ -981,11 +1002,11 @@ async fn a_party_has_only_so_many_entries_waiting() {
     let w = World::gathering(Duration::from_millis(250)).await;
     let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
-    let handed = futures(12, async |n| w.write(&buyer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": format!("sha256:{n}") })), None).await).await;
+    let handed = futures(12, async |n| w.write(&buyer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": format!("sha256:{n:064x}") })), None).await).await;
     let count = |s: u16| handed.iter().filter(|(status, _)| *status == s).count();
     assert!(count(200) >= 4 && count(429) >= 1 && count(200) + count(429) == 12, "{handed:?}");
     // Its place is given back.
-    assert_eq!(w.write(&buyer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": "sha256:ff" })), None).await.0, 200);
+    assert_eq!(w.write(&buyer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff" })), None).await.0, 200);
 }
 
 /// AUDIT-2026-12: reading a deal changes nothing in the store, so it cannot
@@ -1002,7 +1023,7 @@ async fn a_read_shows_a_stamped_line_and_writes_nothing() {
     assert_eq!((deal["deal"]["holds"].as_array().unwrap().len(), kept()), (1, 0));
     // The work is still due, whatever was stamped.
     assert_eq!(deal["status"]["state"], "awaiting", "{deal}");
-    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await.0, 200);
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" })), None).await.0, 200);
     assert_eq!(kept(), 1);
 }
 
@@ -1014,11 +1035,11 @@ async fn a_stamped_dispute_the_deal_has_overtaken_counts_from_when_it_comes() {
     let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
     let key = w.key(&seller, &id).await;
-    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }));
     let stamp = json!({ "tag": hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), 0)), "hash": hex::encode(record_core::tags::stamp_commitment(&key, &dispute.entry.bytes())), "time_ms": chrono::Utc::now().timestamp_millis() });
     assert!(w.http.post(format!("{}/v1/stamped", w.url)).bearer_auth("gate-token").json(&stamp).send().await.unwrap().status().is_success());
     tokio::time::sleep(Duration::from_millis(20)).await;
-    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" })), None).await.0, 200);
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" })), None).await.0, 200);
     let (status, got) = w.write(&buyer, &dispute, None).await;
     assert_eq!((status, &got["status"]["state"]), (200, &json!("disputed")), "{got}");
     // It has its place after a restart too.
@@ -1055,7 +1076,7 @@ async fn a_missed_deadline_waits_for_what_the_gate_stamped() {
         assert_eq!((status, &no["error"]), (409, &json!("held")), "{until:?}: {no}");
     }
     // The buyer's stamp comes in with the gate's word.
-    let dispute = entry(Kind::Dispute, BUYER, Some(&stamped), json!({ "note": "sha256:ee" }));
+    let dispute = entry(Kind::Dispute, BUYER, Some(&stamped), json!({ "note": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }));
     let line = json!({ "tag": hex::encode(record_core::tags::stamp_tag(&[5; 32], &deal_digest(&stamped).unwrap(), 0)), "hash": hex::encode(record_core::tags::stamp_commitment(&[5; 32], &dispute.entry.bytes())), "time_ms": deadline - 700 });
     assert_eq!(hand(json!([line]), later + 1).await, 0);
     assert_eq!(end(&stamped).await.1["error"], "held");
@@ -1080,7 +1101,7 @@ async fn an_entry_under_other_papers_is_the_same_entry() {
     let w = World::start().await;
     let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
-    let first = buyer.sign(&w.issuer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": "sha256:h" })).entry);
+    let first = buyer.sign(&w.issuer, &entry(Kind::Handoff, BUYER, Some(&id), json!({ "commitment": "sha256:abababababababababababababababababababababababababababababababab" })).entry);
     // Papers made a second later are other papers.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let later = buyer.present(&w.issuer, AUDIENCE, 5);
@@ -1125,7 +1146,7 @@ async fn the_other_partys_stamp_does_not_take_a_disputes_place() {
     let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
     let id = approved(&w, &buyer, &seller, &pay, "s1").await;
     let key = w.key(&seller, &id).await;
-    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:ee" }));
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" }));
     let tag = |n| hex::encode(record_core::tags::stamp_tag(&key, &deal_digest(&id).unwrap(), n));
     let hash = hex::encode(record_core::tags::stamp_commitment(&key, &dispute.entry.bytes()));
     let at = chrono::Utc::now().timestamp_millis();
@@ -1166,7 +1187,7 @@ async fn a_pause_gives_a_late_delivery_its_time_back() {
     assert_eq!(w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.0, 200);
     let (_, a) = w.write(&pay, &w.approval(&pay, &id).await, None).await;
     let since = a["time_ms"].as_u64().unwrap();
-    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:d" }));
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" }));
     tokio::time::sleep(Duration::from_millis(2300)).await;
     assert_eq!(w.write(&seller, &delivery, None).await.1["error"], "too_late");
 
@@ -1183,4 +1204,62 @@ async fn a_pause_gives_a_late_delivery_its_time_back() {
     assert_eq!(w.write(&pay, &entry(Kind::Ended, PAY, Some(&id), json!({ "reason": "missed" })), None).await.1["error"], "too_early");
     assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.1["status"]["deliver_by_ms"], since + 2000 + (pause.end_ms - pause.start_ms));
     assert_eq!(w.write(&seller, &delivery, None).await.0, 200);
+}
+
+/// The deal's content, put or read by `who`; the status.
+async fn content(w: &World, method: reqwest::Method, who: &Agent, id: &str, bytes: &[u8]) -> u16 {
+    let at = format!("{}/v1/deals/{id}/content/{}", w.url, record_core::signed::content_hash(bytes));
+    w.http.request(method, at).header("authorization", format!("BrowserID {}", who.presentation(&w.issuer, AUDIENCE))).body(bytes.to_vec()).send().await.unwrap().status().as_u16()
+}
+
+#[tokio::test]
+async fn notes_are_read_by_the_two_sides_and_the_adjudicator_that_is_there_now() {
+    use reqwest::Method;
+    let w = World::start().await;
+    let write = |n: &'static str| Agent::new(n, &["record:write"]);
+    let (buyer, seller, pay, judge) = (write(BUYER), write(SELLER), write(PAY), write(JUDGE));
+    let id = approved(&w, &buyer, &seller, &pay, "n1").await;
+    let note = b"between us";
+    assert_eq!(content(&w, Method::PUT, &buyer, &id, note).await, 200);
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": record_core::signed::content_hash(note) }));
+    assert_eq!(w.write(&buyer, &dispute, None).await.0, 200);
+    // An agent the paymaster has read for it is no better than the paymaster.
+    let helper = Agent { person: PAY.into(), ..Agent::new("helper@pay.test", &["record:read"]) };
+    let own = Agent { person: "person@buyer.test".into(), ..Agent::new("other@buyer.test", &["record:read"]) };
+    let mut may = Vec::new();
+    for who in [&pay, &helper, &own, &judge] {
+        may.push(content(&w, Method::GET, who, &id, note).await);
+    }
+    assert_eq!(may, [403, 403, 200, 200]);
+
+    // Both parties take another adjudicator: the first reads up to there.
+    for by in [&buyer, &seller] {
+        assert_eq!(w.write(by, &entry(Kind::ReplaceAdjudicator, by.name, Some(&id), json!({ "adjudicator": "new@judge.test" })), None).await.0, 200);
+    }
+    assert_eq!(w.write(&pay, &entry(Kind::Adjudicator, PAY, Some(&id), json!({ "from": JUDGE, "to": "new@judge.test" })), None).await.0, 200);
+    let answer = b"written after the change";
+    assert_eq!(content(&w, Method::PUT, &seller, &id, answer).await, 200);
+    assert_eq!(w.write(&seller, &entry(Kind::Response, SELLER, Some(&id), json!({ "note": record_core::signed::content_hash(answer) })), None).await.0, 200);
+    assert_eq!((content(&w, Method::GET, &judge, &id, answer).await, content(&w, Method::GET, &judge, &id, note).await), (403, 403));
+    let kinds = |v: &Value| v["entries"].as_array().unwrap().len();
+    let old = w.get(&judge, &format!("/v1/deals/{id}")).await.1;
+    assert_eq!((kinds(&old), old["deal"]["entries"].clone(), old["deal"]["answered"].clone()), (7, json!(7), Value::Null));
+    assert_eq!(kinds(&w.get(&judge, "/v1/entries").await.1), 7);
+    let new = write("new@judge.test");
+    assert_eq!(kinds(&w.get(&new, &format!("/v1/deals/{id}")).await.1), 8);
+    assert_eq!(content(&w, Method::GET, &new, &id, answer).await, 200);
+}
+
+#[tokio::test]
+async fn nobody_judges_the_person_they_act_for() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "j1").await;
+    let dispute = entry(Kind::Dispute, BUYER, Some(&id), json!({}));
+    assert_eq!(w.write(&buyer, &dispute, None).await.0, 200);
+    let friend = Agent { person: "person@buyer.test".into(), ..Agent::new(JUDGE, &["record:write"]) };
+    let mut opened = entry(Kind::Opened, JUDGE, Some(&id), json!({ "public": {}, "private": { "window_secs": 600 } }));
+    opened.entry.carries = w.signed(&friend, &id, &["dispute"]).await;
+    assert_eq!(w.write(&friend, &opened, None).await.1["error"], "not_independent");
+    assert_eq!(w.write(&Agent::new(JUDGE, &["record:write"]), &opened, None).await.0, 200);
 }

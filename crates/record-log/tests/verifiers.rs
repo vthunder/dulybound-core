@@ -57,7 +57,7 @@ async fn a_whole_deal_is_read_as_one() {
 }
 
 fn dispute(deal: &str) -> Signed {
-    let entry = json!({ "v": 1, "kind": "dispute", "deal": deal, "by": "buyer-agent@buyer.test", "body": { "note": "sha256:ee" } });
+    let entry = json!({ "v": 1, "kind": "dispute", "deal": deal, "by": "buyer-agent@buyer.test", "body": { "note": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" } });
     Signed { entry: BASE64_URL_SAFE_NO_PAD.encode(record_core::deal::canonical(&entry)), presentation: "p".into(), signature: "s".into() }
 }
 

@@ -17,7 +17,7 @@ test("a deal from the store checks against the log, entry by entry", () => {
   assert.deepEqual(entries.map((e) => e.kind), ["proposal", "acceptance", "approved", "delivery", "acknowledgement", "paid"]);
   assert.deepEqual(entries.map((e) => e.n), [0, 1, 2, 3, 4, 5]);
   assert.equal(dealId(entries[0].entry), view.id);
-  assert.equal(entries[3].body.commitment, "sha256:dd");
+  assert.equal(entries[3].body.commitment, "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd");
   // The same lines, from the deal's key alone.
   const key = Buffer.from(view.key, "base64url");
   for (const e of entries) {
