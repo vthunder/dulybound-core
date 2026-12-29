@@ -29,5 +29,9 @@ tracing-subscriber.workspace = true
 [dev-dependencies]
 record-client.workspace = true
 browserid-core.workspace = true
+browserid-dnssec = { workspace = true, features = ["test-util"] }
+browserid-verifier = { workspace = true, features = ["test-util"] }
 chrono.workspace = true
+dulybound-identity.workspace = true
+dulybound-relay.workspace = true
 tempfile.workspace = true

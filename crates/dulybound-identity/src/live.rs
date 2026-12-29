@@ -9,7 +9,7 @@ use browserid_core::PublicKey;
 pub use browserid_core::StatusRef;
 use browserid_rp::{Verifier, KEEP_ISSUERS_MAX};
 use browserid_verifier::verify::fetch_foreign_status_list;
-use browserid_verifier::{Discoverer, FallbackFetcher, FallbackResult, VerifierError};
+use browserid_verifier::{Discoverer, FallbackResult, StatusLists, VerifierError};
 
 use crate::Signer;
 
@@ -38,20 +38,15 @@ pub enum NotTaken {
     Later(String),
 }
 
-impl NotTaken {
-    /// The verifier gives its reasons as text. What is not known here counts
-    /// as false: it is refused either way.
-    fn from_text(e: String) -> Self {
-        const LOOKUPS: [&str; 5] = ["discovery failed: ", "status unavailable (fail-closed): ", "did not resolve: ", "status issuer discovery '", "(cached failure)"];
-        if LOOKUPS.iter().any(|l| e.contains(l)) { Self::Later(e) } else { Self::False(e) }
+impl From<browserid_rp::ExchangeError> for NotTaken {
+    fn from(e: browserid_rp::ExchangeError) -> Self {
+        if e.may_pass_later() { Self::Later(e.to_string()) } else { Self::False(e.to_string()) }
     }
 }
 
 pub struct Verify {
     verifier: Verifier,
     dns: Option<browserid_dnssec::DnsFetcher>,
-    /// The first fallback accepted.
-    fallback: String,
     /// Development only.
     pinned: Vec<(String, PublicKey)>,
 }
@@ -94,7 +89,7 @@ impl Verify {
             ensure!(s.trust_issuers.is_empty(), "issuers are pinned only in development");
             Some(browserid_dnssec::DnsFetcher::new().map_err(|e| anyhow!(e))?)
         };
-        Ok(Self { verifier: v, dns, fallback: s.accepted_fallbacks.first().cloned().unwrap_or_default(), pinned })
+        Ok(Self { verifier: v, dns, pinned })
     }
 
     /// Checks a presentation.
@@ -116,8 +111,7 @@ impl Verify {
         let id = match &self.dns {
             Some(dns) => self.verifier.verify_dnssec(presentation, dns).await,
             None => self.verifier.verify(presentation),
-        }
-        .map_err(|e| NotTaken::from_text(e.to_string()))?;
+        }?;
         // The presentation checked, so its first object is a good access cert.
         let cert = AccessCert::parse(presentation.split('~').next().unwrap_or_default()).map_err(|e| NotTaken::False(e.to_string()))?;
         Ok((Signer { actor: id.grantee, person: id.email, scopes: id.scopes, access_key: cert.claims().access_key.clone() }, id.status_refs))
@@ -127,39 +121,16 @@ impl Verify {
     /// the list cannot be read. (In development, where nothing else checks
     /// lists either, that counts as not revoked.)
     pub async fn revoked(&self, refs: &[StatusRef]) -> Vec<Option<bool>> {
-        let lists = std::sync::RwLock::default();
+        if let Some(dns) = &self.dns {
+            return self.verifier.revoked_now(refs, dns).await;
+        }
+        let lists = StatusLists::new();
         let mut out = Vec::new();
         for r in refs {
-            let list = match &self.dns {
-                Some(dns) => fetch_foreign_status_list(&r.uri, &FallbackFetcher::with_dns_fetcher(dns.clone(), self.fallback.clone()), &lists, false).await,
-                None => {
-                    let host = r.uri.split('/').nth(2).unwrap_or_default().to_owned();
-                    fetch_foreign_status_list(&r.uri, &Pinned { keys: &self.pinned, host }, &lists, true).await
-                }
-            };
-            out.push(list.map(|l| l.is_revoked(r.idx)).ok().or(self.dns.is_none().then_some(false)));
+            let host = r.uri.split('/').nth(2).unwrap_or_default().to_owned();
+            let list = fetch_foreign_status_list(&r.uri, &Pinned { keys: &self.pinned, host }, &lists, true).await;
+            out.push(Some(list.is_ok_and(|l| l.is_revoked(r.idx))));
         }
         out
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_could_not_be_looked_up_is_told_from_what_is_false() {
-        for later in [
-            "assertion rejected: discovery failed: Discovery failed for a.test: no answer",
-            "assertion rejected: manager: discovery failed: x",
-            "assertion rejected: fallback discovery failed: x",
-            "assertion rejected: access cert status unavailable (fail-closed): fetch https://a.test/s: timed out",
-            "assertion rejected: registration: the registry at https://a.test/s did not resolve: x",
-        ] {
-            assert!(matches!(NotTaken::from_text(later.into()), NotTaken::Later(_)), "{later}");
-        }
-        for no in ["assertion rejected: access cert revoked", "assertion rejected: issuer 'a.test' is not an accepted fallback", "assertion rejected: Invalid signature", "assertion rejected: issuer has no key"] {
-            assert!(matches!(NotTaken::from_text(no.into()), NotTaken::False(_)), "{no}");
-        }
     }
 }
