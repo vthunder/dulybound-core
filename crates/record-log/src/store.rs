@@ -84,11 +84,49 @@ pub struct Caller<'a> {
 /// grant.
 const MAY_READ: &str = "(m.who = :person OR (m.who = :actor AND NOT EXISTS (SELECT 1 FROM acting a WHERE a.deal = m.deal AND a.actor = :actor AND a.person <> :person)))";
 
+/// What a person's proposals come to ([`Store::opened_by`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Opened {
+    pub since: u64,
+    pub stand: u64,
+    pub to: u64,
+}
+
+/// Content a person put somewhere: how many pieces, and their bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Weight {
+    pub pieces: u64,
+    pub bytes: u64,
+}
+
+/// The most of each sort of deal in one list ([`Store::deals_of`]).
+#[derive(Debug, Clone, Copy)]
+pub struct Most {
+    pub under_way: u64,
+    /// Offers others made, and apart from them deals that are over.
+    pub others: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct Listed {
     pub deal: String,
     pub state: Deal,
     pub updated_ms: u64,
+}
+
+/// The rows of one answer: up to `limit`, and none after the one that brings
+/// them to `bytes`. Says whether there may be more.
+fn page<T>(rows: impl Iterator<Item = Result<T>>, limit: u64, bytes: usize, weighs: impl Fn(&T) -> usize) -> Result<(Vec<T>, bool)> {
+    let (mut out, mut sum) = (Vec::new(), 0);
+    for row in rows {
+        let row = row?;
+        sum += weighs(&row);
+        out.push(row);
+        if sum >= bytes || out.len() as u64 >= limit {
+            return Ok((out, true));
+        }
+    }
+    Ok((out, false))
 }
 
 fn int(n: u64) -> i64 {
@@ -170,7 +208,9 @@ impl Store {
                 db.execute_batch(&format!("ALTER TABLE entries ADD COLUMN {column} {kind}"))?;
             }
         }
-        db.execute_batch("CREATE INDEX IF NOT EXISTS entries_idx ON entries (idx); CREATE INDEX IF NOT EXISTS entries_public ON entries (idx) WHERE public = 1;")?;
+        db.execute_batch("CREATE INDEX IF NOT EXISTS entries_idx ON entries (idx); CREATE INDEX IF NOT EXISTS entries_public ON entries (idx) WHERE public = 1;
+             CREATE INDEX IF NOT EXISTS entries_opened ON entries (person, time_ms) WHERE n = 0;
+             CREATE INDEX IF NOT EXISTS putters_person ON putters (person);")?;
         // Deals from before `acting`: from their entries, first to last.
         let unknown = {
             let mut st = db.prepare("SELECT deal, signed, person FROM entries e WHERE idx IS NOT NULL AND NOT EXISTS (SELECT 1 FROM acting a WHERE a.deal = e.deal) ORDER BY deal, n")?;
@@ -355,6 +395,39 @@ impl Store {
         Ok(false)
     }
 
+    /// How many entries of this kind the deal holds by `by`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn count_by(&self, deal: &str, by: &str, kind: record_core::deal::Kind) -> Result<usize> {
+        let mut st = self.db.prepare_cached("SELECT signed FROM entries WHERE deal = ?1")?;
+        let mut rows = st.query(params![deal])?;
+        let mut n = 0;
+        while let Some(r) = rows.next()? {
+            let held = serde_json::from_slice::<Signed>(&r.get::<_, Vec<u8>>(0)?).ok().and_then(|s| s.entry().ok());
+            n += usize::from(held.is_some_and(|e| e.by == by && e.kind == kind));
+        }
+        Ok(n)
+    }
+
+    /// What a person's proposals come to: how many since `since_ms`, how many
+    /// offers stand at `now_ms`, and how many of those are to `to`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn opened_by(&self, person: &str, to: &str, since_ms: u64, now_ms: u64) -> Result<Opened> {
+        let since = self.db.query_row("SELECT COUNT(*) FROM entries WHERE n = 0 AND person = ?1 AND (time_ms >= ?2 OR time_ms IS NULL)", params![person, int(since_ms)], |r| r.get::<_, i64>(0))?;
+        let (stand, to) = self.db.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(json_extract(d.state, '$.terms.acceptor') = ?2), 0) FROM entries e JOIN deals d ON d.id = e.deal
+             WHERE e.n = 0 AND e.person = ?1 AND (d.state IS NULL OR (json_extract(d.state, '$.phase.phase') = 'proposed' AND json_extract(d.state, '$.terms.expires_at') >= ?3))",
+            params![person, to, int(now_ms / 1000)],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+        )?;
+        Ok(Opened { since: since as u64, stand: stand as u64, to: to as u64 })
+    }
+
     /// Entries handed to the log whose lines the store has not heard of.
     ///
     /// # Errors
@@ -384,27 +457,30 @@ impl Store {
     }
 
     /// The public entries after `after` (from the first for `None`) with
-    /// places below `below`, in the log's order, at most `limit`.
+    /// places below `below`, in the log's order, at most `limit`, and no more
+    /// once they weigh `bytes`. Says whether it stopped short.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn public(&self, after: Option<u64>, below: u64, limit: u64) -> Result<Vec<PublicEntry>> {
+    pub fn public(&self, after: Option<u64>, below: u64, limit: u64, bytes: usize) -> Result<(Vec<PublicEntry>, bool)> {
         let mut st = self.db.prepare_cached(
             "SELECT idx, time_ms, signed FROM entries WHERE public = 1 AND idx >= ?1 AND idx < ?2 AND deal NOT IN (SELECT deal FROM withdrawn) ORDER BY idx LIMIT ?3",
         )?;
         let rows = st.query_map(params![int(after.map_or(0, |a| a.saturating_add(1))), int(below), int(limit)], |r| Ok(PublicEntry { index: r.get::<_, i64>(0)? as u64, time_ms: r.get::<_, i64>(1)? as u64, signed: r.get(2)? }))?;
-        rows.collect()
+        page(rows, limit, bytes, |e| e.signed.len())
     }
 
     /// Entries after `after` with places below `below`, in the log's order,
     /// of every deal `who` may read ([`MAY_READ`]), with the deal's key; at most
-    /// `limit`.
+    /// `limit`, and no more once they weigh `bytes`. Says whether it stopped
+    /// short.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn entries_for(&self, who: Caller<'_>, after: Option<u64>, below: u64, limit: u64) -> Result<Vec<(String, [u8; 32], Stored)>> {
+    #[allow(clippy::type_complexity)]
+    pub fn entries_for(&self, who: Caller<'_>, after: Option<u64>, below: u64, limit: u64, bytes: usize) -> Result<(Vec<(String, [u8; 32], Stored)>, bool)> {
         let mut st = self.db.prepare_cached(&format!(
             "SELECT e.deal, d.key, e.n, e.idx, e.time_ms, e.signed, e.person, e.private FROM entries e JOIN deals d ON d.id = e.deal
              WHERE e.idx >= :from AND e.idx < :below AND EXISTS (SELECT 1 FROM members m LEFT JOIN departed l ON l.deal = m.deal AND l.who = m.who WHERE m.deal = e.deal AND {MAY_READ} AND (l.n IS NULL OR e.n <= l.n)) ORDER BY e.idx LIMIT :limit",
@@ -414,7 +490,7 @@ impl Store {
             let stored = Stored { n: r.get::<_, i64>(2)? as u64, index: r.get::<_, Option<i64>>(3)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(4)?.map(|i| i as u64), signed: r.get(5)?, person: r.get(6)?, private: r.get(7)? };
             Ok((r.get::<_, String>(0)?, key.try_into().unwrap_or_default(), stored))
         })?;
-        rows.collect()
+        page(rows, limit, bytes, |(_, _, e)| e.signed.len() + e.private.as_ref().map_or(0, String::len))
     }
 
     /// # Errors
@@ -501,28 +577,40 @@ impl Store {
         self.db.query_row("SELECT person FROM acting WHERE deal = ?1 AND actor = ?2", params![deal, actor], |r| r.get(0)).optional()
     }
 
-    /// The deals `who` may read, latest first. Offers others made and
-    /// nobody accepted are counted apart, at most `limit` of each: anyone can
-    /// make any number, and they must not push out the deals a person has.
+    /// The deals `who` may read, latest first. Those under way, offers others
+    /// made and nobody accepted, and deals that are over are counted apart:
+    /// anyone can make any number of offers, and neither they nor old deals
+    /// may push out one that waits for something. Says whether any were left
+    /// out.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn deals_of(&self, who: Caller<'_>, limit: u64) -> Result<Vec<Listed>> {
+    pub fn deals_of(&self, who: Caller<'_>, most: Most, now_ms: u64) -> Result<(Vec<Listed>, bool)> {
         let mut out: Vec<Listed> = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        let mut more = false;
+        // An offer that ran out, and an acceptance nobody approved for days,
+        // say so in no entry.
         let mut st = self.db.prepare_cached(&format!(
-            "SELECT DISTINCT d.id, d.state, d.updated_ms FROM members m JOIN deals d ON d.id = m.deal
-             WHERE {MAY_READ} AND d.state IS NOT NULL
-               AND (json_extract(d.state, '$.phase.phase') = 'proposed'
-                    AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = d.id AND e.n = 0 AND (e.person IN (:actor, :person) OR json_extract(d.state, '$.terms.proposer') IN (:actor, :person)))) = :offers
-             ORDER BY d.updated_ms DESC LIMIT :limit",
+            "SELECT id, state, updated_ms FROM (
+               SELECT DISTINCT d.id, d.state, d.updated_ms, CASE
+                 WHEN json_extract(d.state, '$.phase.phase') IN ('withdrawn', 'declined', 'ended') OR json_extract(d.state, '$.paid') IS NOT NULL OR json_extract(d.state, '$.settled')
+                   OR (json_extract(d.state, '$.phase.phase') = 'proposed' AND json_extract(d.state, '$.terms.expires_at') < :now / 1000)
+                   OR (json_extract(d.state, '$.phase.phase') = 'accepted' AND d.updated_ms < :now - 7 * 86400000) THEN 'over'
+                 WHEN json_extract(d.state, '$.phase.phase') = 'proposed'
+                   AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = d.id AND e.n = 0 AND (e.person IN (:actor, :person) OR json_extract(d.state, '$.terms.proposer') IN (:actor, :person))) THEN 'offer'
+                 ELSE 'under_way' END AS sort
+               FROM members m JOIN deals d ON d.id = m.deal WHERE {MAY_READ} AND d.state IS NOT NULL)
+             WHERE sort = :sort ORDER BY updated_ms DESC LIMIT :limit",
         ))?;
-        for offers in [false, true] {
-            let rows = st.query_map(named_params! { ":offers": offers, ":limit": int(limit), ":actor": who.actor, ":person": who.person }, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
-            for row in rows {
+        for (sort, limit) in [("under_way", most.under_way), ("offer", most.others), ("over", most.others)] {
+            let rows = st.query_map(named_params! { ":sort": sort, ":now": int(now_ms), ":limit": int(limit.saturating_add(1)), ":actor": who.actor, ":person": who.person }, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
+            for (n, row) in rows.enumerate() {
                 let (deal, state, updated_ms) = row?;
-                if let (true, Ok(state)) = (seen.insert(deal.clone()), serde_json::from_str(&state)) {
+                if n as u64 >= limit {
+                    more = true;
+                } else if let (true, Ok(state)) = (seen.insert(deal.clone()), serde_json::from_str(&state)) {
                     out.push(Listed { deal, state, updated_ms });
                 }
             }
@@ -535,7 +623,31 @@ impl Store {
             }
         }
         out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms));
-        Ok(out)
+        Ok((out, more))
+    }
+
+    /// What `person`, itself or through agents, put in a deal, or in all of
+    /// them.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn weight(&self, person: &str, deal: Option<&str>) -> Result<Weight> {
+        self.db
+            .prepare_cached(
+                "SELECT COUNT(*), COALESCE(SUM(length(c.bytes)), 0) FROM (SELECT DISTINCT deal, hash FROM putters WHERE person = ?1 AND (?2 IS NULL OR deal = ?2)) p
+                 JOIN content c ON c.deal = p.deal AND c.hash = p.hash",
+            )?
+            .query_row(params![person, deal], |r| Ok(Weight { pieces: r.get::<_, i64>(0)? as u64, bytes: r.get::<_, i64>(1)? as u64 }))
+    }
+
+    /// Whether `person` has this piece there already.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn has_put(&self, deal: &str, hash: &str, person: &str) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM putters WHERE deal = ?1 AND hash = ?2 AND person = ?3)", params![deal, hash, person], |r| r.get(0))
     }
 
     /// Keeps content under its hash, and who put it there for whom. The same

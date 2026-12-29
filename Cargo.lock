@@ -574,12 +574,14 @@ dependencies = [
  "browserid-core",
  "chrono",
  "dulybound-identity",
+ "record-core",
  "relay-client",
  "relay-core",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
+ "serving",
  "tempfile",
  "tokio",
  "tracing",
@@ -2183,6 +2185,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "serving",
  "sha2 0.11.3",
  "signed_note",
  "tempfile",
@@ -2503,6 +2506,16 @@ dependencies = [
  "itoa",
  "ryu",
  "serde",
+]
+
+[[package]]
+name = "serving"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "rustix",
+ "tokio",
 ]
 
 [[package]]

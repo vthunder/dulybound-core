@@ -13,6 +13,9 @@ use sha2::Sha256;
 const INFO: &[u8] = b"dulybound-relay/v1/seal";
 const KEY_LEN: usize = 1184;
 const KCT_LEN: usize = 1088;
+/// How long `sealed` is as text: the encapsulation, and 32 bytes with their
+/// tag, base64url.
+pub const SEALED_LEN: usize = ((KCT_LEN + 32 + 16) * 4).div_ceil(3);
 /// A secret key's length: the FIPS 203 seed.
 pub const SEED_LEN: usize = 64;
 
@@ -130,6 +133,11 @@ impl SecretKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_sealed_is_always_as_long() {
+        assert_eq!(SecretKey::generate().public().wrap(&[1; 32], b"any").sealed.len(), SEALED_LEN);
+    }
 
     #[test]
     fn a_key_comes_back_from_its_seed_and_from_its_text() {

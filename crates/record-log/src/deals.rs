@@ -31,19 +31,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::prelude::*;
-use record_core::deal::{canonical, deal_digest, deal_id, Deal, Entry, Kind, Refusal};
+use record_core::deal::{canonical, deal_digest, deal_id, Deal, Entry, Kind, Phase, Refusal};
 use record_core::full::Full;
 use record_core::line::Pause;
 use record_core::public::line_hash;
 use record_core::tags::{commitment, entry_tag, stamp_commitment, stamp_tag};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use serving::{sent, Turns, Waits};
 use sha2::{Digest, Sha256};
 
 use crate::clock::now_ms;
 use crate::sequencer::{Rejected, Sequencer, Submission};
 use crate::signed::{mark, NotTaken, Signed, Verify, Who, READ, WRITE};
-use crate::store::{Caller, New, Place, Store};
+use crate::store::{Caller, Most, New, Place, Store};
 
 /// The most one piece of content may weigh.
 pub const CONTENT_MAX: usize = 1024 * 1024;
@@ -56,11 +57,61 @@ const PAGE: u64 = 50;
 /// The most entries one writer may have waiting for one deal's turn: a party
 /// that floods its deal must not push the other past a deadline.
 const WAITING_MAX: usize = 4;
-/// The most an entry another one must carry may weigh, signature and papers
-/// included: an `approved` carries two.
-const CARRIED_MAX: usize = 400_000;
+/// And how much they may weigh together, before their receipts: the one that
+/// goes past it is the last.
+const PAGE_BYTES: usize = 1024 * 1024;
+/// The most a presentation may weigh. (Hosted agents' are 28 KB.)
+const PRESENTATION_MAX: usize = 64 * 1024;
+/// The most an entry may say, apart from what it carries. Texts are content.
+const BODY_MAX: usize = 16 * 1024;
+/// The most a private half may weigh. A proposal's may hold its terms.
+const PRIVATE_MAX: usize = 64 * 1024;
+/// The most entries of one kind a party has in a deal, of those that no step
+/// of the deal bounds.
+const OF_A_KIND: usize = 20;
+/// Answers one caller has in the making, or not yet taken, at once.
+const ANSWERS: usize = 4;
+/// The same for all who read without a sign-in together.
+const OPEN_ANSWERS_ALL: usize = 8;
+const DAY_MS: u64 = 24 * 3600 * 1000;
 /// How many deals' locks are kept before those nobody holds are let go.
 const LOCKS_KEPT: usize = 256;
+
+/// What one person may use up, all agents that act for it together. None of
+/// it holds up a step a deal waits for.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Offers made in a day.
+    pub offers_per_day: u64,
+    /// Offers that stand, and those of them to one identity.
+    pub offers_standing: u64,
+    pub offers_to_one: u64,
+    /// Content in one deal; until the deal is accepted, only its terms.
+    pub deal_pieces: u64,
+    pub deal_bytes: u64,
+    /// Content in all deals.
+    pub person_bytes: u64,
+    /// With less than this free on the disk no new offer is taken and no
+    /// content for one; with less than half of it, no content. What is left
+    /// is for entries.
+    pub free_bytes: u64,
+    /// Reads that wait at once.
+    pub waits: usize,
+    /// The same for each address without a sign-in, and for them all.
+    pub open_waits: usize,
+    pub open_waits_all: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        const MIB: u64 = 1024 * 1024;
+        Self { offers_per_day: 500, offers_standing: 100, offers_to_one: 20, deal_pieces: 100, deal_bytes: 32 * MIB, person_bytes: 1024 * MIB, free_bytes: 2048 * MIB, waits: 300, open_waits: 20, open_waits_all: 200 }
+    }
+}
+
+/// Content of a deal nobody accepted yet: the terms, in three pieces.
+const OFFER_PIECES: u64 = 6;
+const OFFER_BYTES: u64 = 3 * 1024 * 1024;
 
 pub struct Deals {
     sequencer: Sequencer,
@@ -82,6 +133,13 @@ pub struct Deals {
     unwritten: AtomicUsize,
     /// Lets an operator retire an identity. Empty: off.
     retire_token: String,
+    limits: Limits,
+    /// Where the store is, to see how much room is left.
+    disk: Option<std::path::PathBuf>,
+    turns: Turns<String>,
+    open_turns: Turns<()>,
+    waits: Arc<Waits>,
+    open_waits: Arc<Waits>,
 }
 
 fn refusal(rule: &'static str, detail: impl Into<String>) -> Refusal {
@@ -156,7 +214,64 @@ fn replaced(full: &Full) -> Option<&str> {
 impl Deals {
     #[must_use]
     pub fn new(sequencer: Sequencer, store: Store, verify: Verify) -> Self {
-        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), retire_token: String::new() }
+        Self { sequencer, store: Mutex::new(store), verify, locks: Mutex::default(), waiting: Mutex::default(), gated: false, changed: tokio::sync::Notify::new(), set_aside: Mutex::default(), unwritten: AtomicUsize::new(0), retire_token: String::new(), limits: Limits::default(), disk: None, turns: Turns::new(ANSWERS), open_turns: Turns::new(OPEN_ANSWERS_ALL), waits: Waits::new(Limits::default().waits, usize::MAX), open_waits: Waits::new(Limits::default().open_waits, Limits::default().open_waits_all) }
+    }
+
+    /// Other limits than the usual, for a store that is on the disk of `at`.
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits, at: &std::path::Path) -> Self {
+        self.waits = Waits::new(limits.waits, usize::MAX);
+        self.open_waits = Waits::new(limits.open_waits, limits.open_waits_all);
+        self.limits = limits;
+        self.disk = Some(at.to_owned());
+        self
+    }
+
+    /// Whether at least `bytes` are free on the store's disk.
+    fn has_room(&self, bytes: u64) -> bool {
+        self.disk.as_deref().and_then(serving::free_bytes).is_none_or(|free| free >= bytes)
+    }
+
+    /// Whether this person may make one more offer, to `to`.
+    fn may_offer(&self, store: &Store, person: &str, to: &str) -> Result<(), Refusal> {
+        let (l, now) = (&self.limits, now_ms());
+        let had = store.opened_by(person, to, now.saturating_sub(DAY_MS), now).map_err(|e| refusal("unavailable", e.to_string()))?;
+        if had.to >= l.offers_to_one {
+            return Err(refusal("too_many_offers", format!("{person} has {} offers standing with {to}, which is the most; withdraw one, or let one run out", had.to)));
+        }
+        if had.stand >= l.offers_standing {
+            return Err(refusal("too_many_offers", format!("{person} has {} offers standing, which is the most; withdraw one, or let one run out", had.stand)));
+        }
+        if had.since >= l.offers_per_day {
+            return Err(refusal("too_many_offers", format!("{person} made {} offers within a day, which is the most", had.since)));
+        }
+        Ok(())
+    }
+
+    /// Whether this person may put `bytes` more in the deal, and why not.
+    fn may_put(&self, id: &str, hash: &str, person: &str, bytes: u64) -> Result<(), (StatusCode, &'static str, String)> {
+        let down = |e: rusqlite::Error| (StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string());
+        let store = self.store();
+        if store.has_put(id, hash, person).map_err(down)? {
+            return Ok(());
+        }
+        let l = &self.limits;
+        let offer = store.deal(id).map_err(down)?.is_some_and(|(_, s)| s.is_none_or(|s| s.phase == Phase::Proposed));
+        let (pieces, most) = if offer { (OFFER_PIECES.min(l.deal_pieces), OFFER_BYTES.min(l.deal_bytes)) } else { (l.deal_pieces, l.deal_bytes) };
+        let here = store.weight(person, Some(id)).map_err(down)?;
+        if here.pieces >= pieces || here.bytes + bytes > most {
+            let when = if offer { " until it is accepted" } else { "" };
+            return Err((StatusCode::CONFLICT, "too_much", format!("{person} may keep {pieces} pieces and {most} bytes in this deal{when}, and has {} and {}", here.pieces, here.bytes)));
+        }
+        if store.weight(person, None).map_err(down)?.bytes + bytes > l.person_bytes {
+            return Err((StatusCode::CONFLICT, "too_much", format!("{person} may keep {} bytes in all deals together; delete what is in deals that are over", l.person_bytes)));
+        }
+        drop(store);
+        if !self.has_room(if offer { l.free_bytes } else { l.free_bytes / 2 }) {
+            tracing::error!("the disk is nearly full: content is refused");
+            return Err((StatusCode::INSUFFICIENT_STORAGE, "full", "the record has no room for content just now".into()));
+        }
+        Ok(())
     }
 
     /// Lets whoever has `token` retire an identity.
@@ -283,14 +398,17 @@ impl Deals {
     /// A refusal names the rule; `unavailable` means the log or the store
     /// failed and the entry may be sent again.
     pub async fn submit(self: &Arc<Self>, signed: &Signed, private: Option<Value>, key: Option<[u8; 32]>) -> Result<Taken, Refusal> {
-        let weighs = signed.bytes().len();
+        // Before anything is looked up.
+        if signed.presentation.len() > PRESENTATION_MAX || signed.signature.len() > BODY_MAX {
+            return Err(refusal("bad_entry", format!("a presentation is at most {PRESENTATION_MAX} bytes")));
+        }
         let down = |e: &dyn std::fmt::Display| refusal("unavailable", e.to_string());
         let (entry, who) = self.verify.signed(signed).await?;
         if private.as_ref().is_some_and(|p| !reads_back(p)) {
             return Err(refusal("bad_entry", "the private half is nested too deep, or has a number that is not the same when read back"));
         }
-        if matches!(entry.kind, Kind::Proposal | Kind::Acceptance | Kind::Dispute) && weighs > CARRIED_MAX {
-            return Err(refusal("bad_entry", format!("this entry is carried by another one, so with its signature it is at most {CARRIED_MAX} bytes")));
+        if canonical(&entry.body).len() > BODY_MAX || private.as_ref().is_some_and(|p| canonical(p).len() > PRIVATE_MAX) {
+            return Err(refusal("bad_entry", format!("an entry says at most {BODY_MAX} bytes, and its private half {PRIVATE_MAX}; longer texts are content, and the entry names their hash")));
         }
         let full = Full::open(signed, private)?;
         let named = |path: &str| full.plain(path).and_then(Value::as_str).unwrap_or_default().to_owned();
@@ -343,6 +461,9 @@ impl Deals {
             }
             if self.store().repeats(&id, signed).map_err(|e| down(&e))? {
                 return Err(refusal("repeated", "the deal already holds this signed entry"));
+            }
+            if matches!(entry.kind, Kind::Handoff | Kind::Receipt | Kind::Response | Kind::ReplaceAdjudicator) && self.store().count_by(&id, &entry.by, entry.kind).map_err(|e| down(&e))? >= OF_A_KIND {
+                return Err(refusal("no_more", format!("a party writes at most {OF_A_KIND} entries of this kind in a deal")));
             }
         }
         if let Some(state) = &mut state {
@@ -400,7 +521,18 @@ impl Deals {
         let (entry, bytes) = (&full.entry, signed.bytes());
         let half = full.private.as_ref().map(canonical);
         let new = New { signed: &bytes, person: &person, private: half.as_deref(), public: entry.kind.is_public(), mark: mark(&signed.presentation) };
-        self.store().keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| refusal("unavailable", e.to_string()))?;
+        {
+            // Counted and kept in one go: of many at once none slips past.
+            let mut store = self.store();
+            if state.is_none() {
+                self.may_offer(&store, &person, full.plain("/parties/acceptor").and_then(Value::as_str).unwrap_or_default())?;
+                if !self.has_room(self.limits.free_bytes) {
+                    tracing::error!("the disk is nearly full: new offers are refused");
+                    return Err(refusal("full", "the record has no room for new deals just now; deals under way go on"));
+                }
+            }
+            store.keep(&id, n, &new, state.is_none().then_some(&key)).map_err(|e| refusal("unavailable", e.to_string()))?;
+        }
         let check = {
             let (full, state, deadline) = (full.clone(), state.clone(), self.waits_for_gate(state.as_ref(), entry.kind));
             Box::new(move |t: u64| fits(state.as_ref(), &full, stamp.as_ref(), deadline, stamps_until, t))
@@ -563,9 +695,9 @@ impl Deals {
     fn page_for(&self, who: &Who, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
         let store = self.store();
         let below = self.settled(&store)?;
-        let found = store.entries_for(asks(who), after, below, PAGE)?;
+        let (found, more) = store.entries_for(asks(who), after, below, PAGE, PAGE_BYTES)?;
         drop(store);
-        let next = if found.len() as u64 == PAGE { found.last().and_then(|(_, _, e)| e.index) } else { below.checked_sub(1).max(after) };
+        let next = if more { found.last().and_then(|(_, _, e)| e.index) } else { below.checked_sub(1).max(after) };
         let entries = found
             .iter()
             .map(|(deal, key, e)| {
@@ -600,9 +732,9 @@ impl Deals {
     fn public_page(&self, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
         let store = self.store();
         let below = self.settled(&store)?;
-        let found = store.public(after, below, PAGE)?;
+        let (found, more) = store.public(after, below, PAGE, PAGE_BYTES)?;
         drop(store);
-        let next = if found.len() as u64 == PAGE { found.last().map(|e| e.index) } else { below.checked_sub(1).max(after) };
+        let next = if more { found.last().map(|e| e.index) } else { below.checked_sub(1).max(after) };
         let entries = found.into_iter().map(|e| self.public_item(&e)).collect::<anyhow::Result<Vec<_>>>()?;
         Ok((entries, next))
     }
@@ -645,7 +777,7 @@ impl Deals {
     /// The deals an identity was a party to, itself or through an agent.
     fn party_to(store: &Store, identity: &str) -> anyhow::Result<Vec<String>> {
         let mut deals = Vec::new();
-        for l in store.deals_of(Caller { actor: identity, person: identity }, u64::MAX >> 1)? {
+        for l in store.deals_of(Caller { actor: identity, person: identity }, Most { under_way: u64::MAX >> 1, others: u64::MAX >> 1 }, now_ms())?.0 {
             let t = &l.state.terms;
             let mut party = [&t.proposer, &t.acceptor].contains(&&identity.to_owned());
             if !party {
@@ -729,6 +861,7 @@ fn refused(r: &Refusal) -> Response {
         "no_scope" | "retired" => StatusCode::FORBIDDEN,
         "no_deal" => StatusCode::NOT_FOUND,
         "too_many" => StatusCode::TOO_MANY_REQUESTS,
+        "full" => StatusCode::INSUFFICIENT_STORAGE,
         "unavailable" => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::CONFLICT,
     };
@@ -786,43 +919,82 @@ async fn write(State(deals): State<Arc<Deals>>, Json(b): Json<Write>) -> Respons
     }
 }
 
+/// The most deals one list holds.
+const LISTED: Most = Most { under_way: 1000, others: 200 };
+
 async fn list(State(deals): State<Arc<Deals>>, headers: HeaderMap) -> Response {
     let who = match deals.caller(&headers, READ).await {
         Ok(w) => w,
         Err(r) => return r,
     };
     let (now, pauses) = (now_ms(), deals.pauses());
-    match deals.store().deals_of(asks(&who), 200) {
-        Ok(mut found) => {
+    let turn = deals.turns.turn(who.person.clone()).await;
+    let found = deals.store().deals_of(asks(&who), LISTED, now);
+    let answer = match found {
+        Ok((mut found, more)) => {
             for l in &mut found {
                 l.state.pauses.clone_from(&pauses);
             }
-            Json(json!({ "deals": found.iter().map(|l| json!({ "id": l.deal, "status": l.state.status(now), "entries": l.state.entries, "updated_ms": l.updated_ms, "terms": l.state.terms })).collect::<Vec<_>>() })).into_response()
+            Json(json!({ "deals": found.iter().map(|l| json!({ "id": l.deal, "status": l.state.status(now), "entries": l.state.entries, "updated_ms": l.updated_ms, "terms": l.state.terms })).collect::<Vec<_>>(), "more": more })).into_response()
         }
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
-    }
+    };
+    sent(answer, turn).await
+}
+
+/// Who reads a feed: whoever `headers` let in, or anyone, by address.
+enum Reads<'a> {
+    Person(String, &'a HeaderMap),
+    Anyone(String),
 }
 
 /// Waits until `page` has entries or `wait` seconds are up, and answers
 /// `{entries, next, time_ms}`.
-/// After a wait, a caller let in by `headers` is checked again: what let it in
+/// After a wait, a caller let in by its headers is checked again: what let it in
 /// may have been withdrawn meanwhile.
-async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(Vec<Value>, Option<u64>)>, headers: Option<&HeaderMap>) -> Response {
+async fn feed(deals: &Arc<Deals>, q: &ReadQuery, page: impl Fn(&Deals) -> anyhow::Result<(Vec<Value>, Option<u64>)> + Clone + Send + 'static, who: Reads<'_>) -> Response {
     let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
+    let listens = match &who {
+        Reads::Person(person, _) => deals.waits.listen(person),
+        Reads::Anyone(address) => deals.open_waits.listen(address),
+    };
     loop {
         let changed = deals.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        match page() {
+        // Built off the threads that serve, and no more than a few at once.
+        let turn = match &who {
+            Reads::Person(person, _) => deals.turns.turn(person.clone()).await,
+            Reads::Anyone(address) => deals.turns.turn(format!("address {address}")).await,
+        };
+        let among = match &who {
+            Reads::Person(..) => None,
+            Reads::Anyone(_) => deals.open_turns.turn(()).await,
+        };
+        let built = {
+            let (deals, page) = (deals.clone(), page.clone());
+            tokio::task::spawn_blocking(move || page(&deals)).await
+        };
+        drop(among);
+        match built.map_err(anyhow::Error::from).flatten() {
             Ok((entries, next)) => {
-                if let (true, false, Some(headers)) = (waited, entries.is_empty(), headers) {
+                if let (true, false, Reads::Person(_, headers)) = (waited, entries.is_empty(), &who) {
                     if let Err(no) = deals.caller(headers, READ).await {
                         return no;
                     }
                 }
-                if !entries.is_empty() || tokio::time::timeout_at(until, changed).await.is_err() {
-                    return Json(json!({ "entries": entries, "next": next, "time_ms": now_ms() })).into_response();
+                let over = !entries.is_empty() || tokio::time::Instant::now() >= until;
+                let answer = move || Json(json!({ "entries": entries, "next": next, "time_ms": now_ms() })).into_response();
+                if over {
+                    return sent(answer(), turn).await;
+                }
+                drop(turn);
+                // One read too many hears nothing until its time is up.
+                if listens.is_some() {
+                    let _ = tokio::time::timeout_at(until, changed).await;
+                } else {
+                    tokio::time::sleep_until(until).await;
                 }
             }
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
@@ -833,13 +1005,23 @@ async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(V
 
 async fn entries(State(deals): State<Arc<Deals>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Response {
     match deals.caller(&headers, READ).await {
-        Ok(who) => feed(&deals, &q, || deals.page_for(&who, q.after), Some(&headers)).await,
+        Ok(who) => {
+            let (person, after) = (who.person.clone(), q.after);
+            feed(&deals, &q, move |d| d.page_for(&who, after), Reads::Person(person, &headers)).await
+        }
         Err(r) => r,
     }
 }
 
-async fn public(State(deals): State<Arc<Deals>>, Query(q): Query<ReadQuery>) -> Response {
-    feed(&deals, &q, || deals.public_page(q.after), None).await
+async fn public(State(deals): State<Arc<Deals>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Response {
+    let (after, from) = (q.after, address(&headers));
+    feed(&deals, &q, move |d| d.public_page(after), Reads::Anyone(from)).await
+}
+
+/// The caller's address, from the proxy in front: its last word, as anything
+/// before that is the caller's own.
+fn address(headers: &HeaderMap) -> String {
+    headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map_or_else(|| "direct".into(), |a| a.trim().to_owned())
 }
 
 async fn public_at(State(deals): State<Arc<Deals>>, Path(place): Path<u64>) -> Response {
@@ -903,13 +1085,21 @@ async fn read(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path(id): Pat
     };
     let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
+    let listens = deals.waits.listen(&who.person);
+    let who = Arc::new(who);
     loop {
         let changed = deals.changed.notified();
         tokio::pin!(changed);
         changed.as_mut().enable();
-        let view = match deals.view(&id, q.after, &who) {
-            Ok(Some(v)) => v,
-            Ok(None) => return refuse(StatusCode::NOT_FOUND, "no_deal", "there is no such deal"),
+        let turn = deals.turns.turn(who.person.clone()).await;
+        let built = {
+            let (deals, id, who) = (deals.clone(), id.clone(), who.clone());
+            tokio::task::spawn_blocking(move || deals.view(&id, q.after, &who)).await
+        };
+        let view = match built {
+            Ok(Ok(Some(v))) => v,
+            Ok(Ok(None)) => return refuse(StatusCode::NOT_FOUND, "no_deal", "there is no such deal"),
+            Ok(Err(e)) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         };
         let fresh = view["entries"].as_array().is_some_and(|e| !e.is_empty());
@@ -919,8 +1109,14 @@ async fn read(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path(id): Pat
                 return r;
             }
         }
-        if fresh || q.after.is_none() || tokio::time::timeout_at(until, changed).await.is_err() {
-            return Json(view).into_response();
+        if fresh || q.after.is_none() || tokio::time::Instant::now() >= until {
+            return sent(Json(view).into_response(), turn).await;
+        }
+        drop(turn);
+        if listens.is_some() {
+            let _ = tokio::time::timeout_at(until, changed).await;
+        } else {
+            tokio::time::sleep_until(until).await;
         }
         waited = true;
     }
@@ -947,7 +1143,11 @@ async fn put_content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((
     if content_hash(&body) != hash {
         return refuse(StatusCode::BAD_REQUEST, "wrong_hash", "the content does not have that hash");
     }
-    match deals.store().put_content(&id, &hash, &body, asks(&who)) {
+    if let Err((status, rule, detail)) = deals.may_put(&id, &hash, &who.person, body.len() as u64) {
+        return refuse(status, rule, detail);
+    }
+    let put = deals.store().put_content(&id, &hash, &body, asks(&who));
+    match put {
         Ok(()) => Json(json!({ "hash": hash, "bytes": body.len() })).into_response(),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
@@ -976,8 +1176,10 @@ async fn content(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path((id, 
         Ok(true) => return refuse(StatusCode::FORBIDDEN, "not_yours", "notes are read by the two parties and the adjudicator"),
         Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }
-    match deals.store().content(&id, &hash) {
-        Ok(Some(bytes)) => ([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(),
+    let turn = deals.turns.turn(who.person.clone()).await;
+    let found = deals.store().content(&id, &hash);
+    match found {
+        Ok(Some(bytes)) => sent(([(header::CONTENT_TYPE, "application/octet-stream")], bytes).into_response(), turn).await,
         Ok(None) => refuse(StatusCode::NOT_FOUND, "no_content", "the store does not hold that content"),
         Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
     }

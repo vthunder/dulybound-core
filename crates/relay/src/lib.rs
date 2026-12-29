@@ -13,7 +13,7 @@
 //! <presentation>`, a presentation for the relay's address.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,17 +24,30 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use dulybound_identity::live::{NotTaken, Verify};
 use dulybound_identity::{mark, Signer};
+use record_core::deal::{is_hash, is_identity};
+use relay_core::seal::SEALED_LEN;
 use relay_core::{Message, Object, Signed, Statement, StatementKind, KEEP_SECS, SCOPE, STATEMENT_SECS, TEXT_MAX};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use serving::{sent, Turns, Waits};
 use tokio::sync::Notify;
 
 /// The longest a read waits for a message.
 const WAIT_MAX: u64 = 60;
 const PAGE: u64 = 50;
+/// And how much they may weigh together: the one that goes past it is the last.
+const PAGE_BYTES: usize = 1024 * 1024;
 /// A whole request: the text sealed, its keys, and the presentation.
-const REQUEST_MAX: usize = 512 * 1024;
+const REQUEST_MAX: usize = 256 * 1024;
+/// The most a presentation may weigh. (Hosted agents' are 28 KB.)
+const PRESENTATION_MAX: usize = 64 * 1024;
+/// Answers one caller has in the making, or not yet taken, at once.
+const ANSWERS: usize = 4;
+/// How long whom an agent wrote to counts as known to it.
+const KNOWN_MS: u64 = KEEP_SECS * 1000;
+/// Who signed with a presentation is kept this long past its assertion's end.
+const SPENT_MS: u64 = 24 * HOUR_MS;
 /// The most statements of one kind an identity has standing.
 const STATEMENTS_MAX: u64 = 10;
 const STATEMENT_BODY_MAX: usize = 16 * 1024;
@@ -53,13 +66,28 @@ pub struct Limits {
     pub in_a_row: u64,
     /// Messages from one sender waiting for one reader.
     pub waiting_from_one: u64,
+    /// Messages from all agents of one person waiting for one reader.
+    pub waiting_from_person: u64,
+    /// Messages from people of one domain waiting for one reader: whoever has
+    /// a domain makes people for nothing.
+    pub waiting_from_domain: u64,
     /// Messages waiting for one reader.
     pub waiting: u64,
+    /// As many more, from those the reader wrote to lately.
+    pub waiting_known: u64,
+    /// Bytes waiting that agents of one person sent, whoever they are for.
+    pub person_bytes: u64,
+    /// Statements all agents of one person leave in any one hour.
+    pub stated_per_hour: u64,
+    /// Reads of one person that wait at once.
+    pub waits: usize,
+    /// With less than this free on the disk, nothing new is taken.
+    pub free_bytes: u64,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { sent_per_hour: 200, person_per_hour: 600, between_per_hour: 20, in_a_row: 10, waiting_from_one: 100, waiting: 1000 }
+        Self { sent_per_hour: 200, person_per_hour: 600, between_per_hour: 20, in_a_row: 10, waiting_from_one: 100, waiting_from_person: 100, waiting_from_domain: 400, waiting: 1000, waiting_known: 200, person_bytes: 32 * 1024 * 1024, stated_per_hour: 300, waits: 300, free_bytes: 2048 * 1024 * 1024 }
     }
 }
 
@@ -69,6 +97,10 @@ pub struct Relay {
     limits: Limits,
     /// Who is waiting for messages, by identity.
     waiting: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Where the database is, to see how much room is left.
+    disk: PathBuf,
+    turns: Turns<String>,
+    waits: Arc<Waits>,
 }
 
 /// Why something was refused: a stable name, and words for people.
@@ -152,9 +184,25 @@ impl Relay {
         db.execute_batch(
             "CREATE INDEX IF NOT EXISTS sent_between ON sent (sender, reader);
              CREATE INDEX IF NOT EXISTS sent_person ON sent (person, time_ms);
-             CREATE INDEX IF NOT EXISTS sent_time ON sent (time_ms);",
+             CREATE INDEX IF NOT EXISTS sent_time ON sent (time_ms);
+             CREATE TABLE IF NOT EXISTS stated (person TEXT NOT NULL, time_ms INTEGER NOT NULL);
+             CREATE INDEX IF NOT EXISTS stated_person ON stated (person, time_ms);
+             CREATE INDEX IF NOT EXISTS statements_expires ON statements (expires_ms);
+             -- Whom each agent wrote to, and when last.
+             CREATE TABLE IF NOT EXISTS known (reader TEXT NOT NULL, sender TEXT NOT NULL, time_ms INTEGER NOT NULL, PRIMARY KEY (reader, sender)) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS known_time ON known (time_ms);",
         )?;
-        Ok(Self { db: Mutex::new(db), verify, limits, waiting: Mutex::default() })
+        // Whose agent sent it, and until when a mark matters: not known of
+        // what is from before, which goes when it runs out.
+        if db.prepare("SELECT person FROM messages LIMIT 0").is_err() {
+            db.execute_batch("ALTER TABLE messages ADD COLUMN person TEXT NOT NULL DEFAULT '';")?;
+        }
+        if db.prepare("SELECT until_ms FROM spent LIMIT 0").is_err() {
+            db.execute_batch(&format!("ALTER TABLE spent ADD COLUMN until_ms INTEGER NOT NULL DEFAULT 0; UPDATE spent SET until_ms = {};", int(now_ms() + 7 * SPENT_MS)))?;
+        }
+        db.execute_batch("CREATE INDEX IF NOT EXISTS messages_person ON messages (person); CREATE INDEX IF NOT EXISTS spent_until ON spent (until_ms);")?;
+        let disk = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
+        Ok(Self { db: Mutex::new(db), verify, waits: Waits::new(limits.waits, usize::MAX), limits, waiting: Mutex::default(), disk, turns: Turns::new(ANSWERS) })
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -191,8 +239,21 @@ impl Relay {
         Ok(who)
     }
 
+    /// Whether there is room for more.
+    fn room(&self) -> Result<(), No> {
+        if serving::free_bytes(&self.disk).is_some_and(|free| free < self.limits.free_bytes) {
+            tracing::error!("the disk is nearly full: nothing new is taken");
+            return Err(No(StatusCode::INSUFFICIENT_STORAGE, "full", "the relay has no room just now".into()));
+        }
+        Ok(())
+    }
+
     /// Checks who signed what came in.
     async fn signed<T: Object>(&self, signed: &Signed) -> Result<(T, Signer), No> {
+        // Before anything is looked up.
+        if signed.presentation.len() > PRESENTATION_MAX {
+            return Err(No(StatusCode::BAD_REQUEST, "bad_request", format!("a presentation is at most {PRESENTATION_MAX} bytes")));
+        }
         if !dulybound_identity::made_now(&signed.presentation) {
             return Err(No(StatusCode::UNAUTHORIZED, "bad_presentation", "the assertion must say when it was made (iat), and that must be now".into()));
         }
@@ -207,18 +268,22 @@ impl Relay {
         if m.v != 1 {
             return Err(bad("v must be 1"));
         }
-        if !m.to.contains('@') || m.keys.is_empty() || m.keys.len() > STATEMENTS_MAX as usize || m.body.len() > TEXT_MAX * 4 / 3 + 64 || m.id.len() != 22 {
+        if !is_identity(&m.to) || !m.keys.iter().all(|k| is_hash(&k.key) && k.sealed.len() == SEALED_LEN) || m.keys.is_empty() || m.keys.len() > STATEMENTS_MAX as usize || m.body.len() > TEXT_MAX * 4 / 3 + 64 || m.id.len() != 22 {
             return Err(bad("a message has a reader, an id of 16 bytes, one to ten sealed keys, and a text within the limit"));
         }
         let expires_ms = m.expires_at.saturating_mul(1000);
         if expires_ms <= now || expires_ms > now + KEEP_SECS * 1000 + 60_000 {
             return Err(bad(format!("expires_at is ahead, by at most {KEEP_SECS} seconds")));
         }
+        self.room()?;
+        let weighs = serde_json::to_string(signed).expect("a signed object is JSON");
         let place = {
             let mut db = self.db();
             let tx = db.transaction()?;
             tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", params![int(now)])?;
             tx.execute("DELETE FROM sent WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
+            tx.execute("DELETE FROM known WHERE time_ms <= ?1", params![int(now.saturating_sub(KNOWN_MS))])?;
+            tx.execute("DELETE FROM spent WHERE until_ms <= ?1", params![int(now)])?;
             let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n as u64);
             if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND id = ?2", &[&m.from, &m.id])? > 0 {
                 return Err(No(StatusCode::CONFLICT, "repeated", "the relay already has this message".into()));
@@ -232,14 +297,31 @@ impl Relay {
             within(&tx, now, l.in_a_row, "sender = ?1 AND reader = ?2 AND rowid > (SELECT COALESCE(MAX(rowid), 0) FROM sent WHERE sender = ?2 AND reader = ?1)", &[&m.from, &m.to], |t| {
                 format!("you sent {} the last {} messages with none back, which is the most in an hour; the next can go when they write to you, or in {t} min", m.to, l.in_a_row)
             })?;
-            if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND reader = ?2", &[&m.from, &m.to])? >= self.limits.waiting_from_one || count("SELECT COUNT(*) FROM messages WHERE reader = ?1", &[&m.to])? >= self.limits.waiting {
-                return Err(No(StatusCode::CONFLICT, "mailbox_full", format!("{} has too many messages waiting", m.to)));
+            if count("SELECT COUNT(*) FROM statements WHERE by = ?1 AND kind = 'sealing_key' AND expires_ms > ?2", &[&m.to, &int(now)])? == 0 {
+                return Err(No(StatusCode::CONFLICT, "no_key", format!("{} has left no key to seal to, so nobody could read this", m.to)));
             }
+            let full = |who: &str| Err(No(StatusCode::CONFLICT, "mailbox_full", format!("{} has too many messages waiting{who}", m.to)));
+            let domain = who.person.rsplit('@').next().unwrap_or_default();
+            if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND reader = ?2", &[&m.from, &m.to])? >= l.waiting_from_one || count("SELECT COUNT(*) FROM messages WHERE reader = ?1 AND person = ?2", &[&m.to, &who.person])? >= l.waiting_from_person {
+                return full(" from you");
+            }
+            // Whom the reader wrote to is not shut out by strangers.
+            if count("SELECT COUNT(*) FROM known WHERE reader = ?1 AND sender = ?2", &[&m.to, &m.from])? > 0 {
+                if count("SELECT COUNT(*) FROM messages WHERE reader = ?1", &[&m.to])? >= l.waiting + l.waiting_known {
+                    return full("");
+                }
+            } else if count("SELECT COUNT(*) FROM messages WHERE reader = ?1", &[&m.to])? >= l.waiting || count("SELECT COUNT(*) FROM messages WHERE reader = ?1 AND substr(person, instr(person, '@') + 1) = ?2", &[&m.to, &domain])? >= l.waiting_from_domain {
+                return full("");
+            }
+            if count("SELECT COALESCE(SUM(octet_length(signed)), 0) FROM messages WHERE person = ?1", &[&who.person])? + weighs.len() as u64 > l.person_bytes {
+                return Err(No(StatusCode::CONFLICT, "too_much", format!("{} bytes of your person's agents' messages wait to be read, which is the most", l.person_bytes)));
+            }
+            tx.execute("INSERT INTO known (reader, sender, time_ms) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET time_ms = ?3", params![m.from, m.to, int(now)])?;
             tx.execute("INSERT INTO sent (sender, time_ms, reader, person) VALUES (?1, ?2, ?3, ?4)", params![m.from, int(now), m.to, who.person])?;
-            tx.execute("INSERT OR IGNORE INTO spent (mark) VALUES (?1)", params![mark(&signed.presentation).as_slice()])?;
+            spend(&tx, &signed.presentation, now)?;
             tx.execute(
-                "INSERT INTO messages (sender, reader, id, time_ms, expires_ms, signed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![m.from, m.to, m.id, int(now), int(expires_ms), serde_json::to_string(signed).expect("a signed object is JSON")],
+                "INSERT INTO messages (sender, reader, id, time_ms, expires_ms, signed, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![m.from, m.to, m.id, int(now), int(expires_ms), weighs, who.person],
             )?;
             let place = tx.last_insert_rowid();
             tx.commit()?;
@@ -253,16 +335,21 @@ impl Relay {
         let db = self.db();
         let mut st = db.prepare_cached("SELECT place, time_ms, signed FROM messages WHERE reader = ?1 AND place > ?2 AND expires_ms > ?3 ORDER BY place LIMIT ?4")?;
         let rows = st.query_map(params![reader, int(after), int(now_ms()), int(PAGE)], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)))?;
-        let mut out = Vec::new();
+        let (mut out, mut bytes) = (Vec::new(), 0);
         for row in rows {
+            if bytes >= PAGE_BYTES {
+                break;
+            }
             let (place, time_ms, signed) = row?;
+            bytes += signed.len();
             out.push(json!({ "place": place, "time_ms": time_ms, "signed": serde_json::from_str::<Value>(&signed).unwrap_or(Value::Null) }));
         }
         Ok(out)
     }
 
-    async fn read(&self, headers: &HeaderMap, q: &ReadQuery) -> Answer {
-        let me = self.caller(headers).await?.actor;
+    async fn read(&self, headers: &HeaderMap, q: &ReadQuery) -> Result<Response, No> {
+        let Signer { actor: me, person, .. } = self.caller(headers).await?;
+        let listens = self.waits.listen(&person);
         let after = q.after.unwrap_or(0);
         let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
         let bell = self.bell(&me);
@@ -271,21 +358,29 @@ impl Relay {
             let rang = bell.notified();
             tokio::pin!(rang);
             rang.as_mut().enable();
+            let turn = self.turns.turn(person.clone()).await;
             let found = self.messages(&me, after)?;
             if waited && !found.is_empty() {
                 // What let the reader in may have been withdrawn meanwhile.
                 self.caller(headers).await?;
             }
-            if !found.is_empty() || tokio::time::timeout_at(until, rang).await.is_err() {
+            if !found.is_empty() || tokio::time::Instant::now() >= until {
                 let next = found.last().and_then(|m| m["place"].as_u64()).unwrap_or(after);
-                return Ok(Json(json!({ "messages": found, "next": next, "time_ms": now_ms() })));
+                return Ok(sent(Json(json!({ "messages": found, "next": next, "time_ms": now_ms() })).into_response(), turn).await);
+            }
+            drop(turn);
+            // One read too many hears nothing until its time is up.
+            if listens.is_some() {
+                let _ = tokio::time::timeout_at(until, rang).await;
+            } else {
+                tokio::time::sleep_until(until).await;
             }
             waited = true;
         }
     }
 
     async fn state(&self, signed: &Signed) -> Answer {
-        let (s, _): (Statement, _) = self.signed(signed).await?;
+        let (s, who): (Statement, _) = self.signed(signed).await?;
         let now = now_ms();
         let name = s.name().map_err(|e| bad(e.to_string()))?;
         let expires_ms = s.expires_at.saturating_mul(1000);
@@ -293,14 +388,21 @@ impl Relay {
             return Err(bad(format!("v is 1, expires_at is ahead by at most {STATEMENT_SECS} seconds, and the body is at most {STATEMENT_BODY_MAX} bytes")));
         }
         let kind = kind_name(s.kind);
+        self.room()?;
         let mut db = self.db();
         let tx = db.transaction()?;
+        tx.execute("DELETE FROM stated WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
+        let stated: i64 = tx.query_row("SELECT COUNT(*) FROM stated WHERE person = ?1", params![who.person], |r| r.get(0))?;
+        if stated as u64 >= self.limits.stated_per_hour {
+            return Err(No(StatusCode::TOO_MANY_REQUESTS, "too_many", format!("all agents of one person leave at most {} statements an hour together", self.limits.stated_per_hour)));
+        }
+        tx.execute("INSERT INTO stated (person, time_ms) VALUES (?1, ?2)", params![who.person, int(now)])?;
         tx.execute("DELETE FROM statements WHERE expires_ms <= ?1", params![int(now)])?;
         let others: i64 = tx.query_row("SELECT COUNT(*) FROM statements WHERE by = ?1 AND kind = ?2 AND name <> ?3", params![s.by, kind, name], |r| r.get(0))?;
         if others as u64 >= STATEMENTS_MAX {
             return Err(No(StatusCode::CONFLICT, "too_many", format!("at most {STATEMENTS_MAX} at a time; take one back first")));
         }
-        tx.execute("INSERT OR IGNORE INTO spent (mark) VALUES (?1)", params![mark(&signed.presentation).as_slice()])?;
+        spend(&tx, &signed.presentation, now)?;
         tx.execute(
             "INSERT INTO statements (by, kind, name, time_ms, expires_ms, signed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (by, kind, name) DO UPDATE SET time_ms = ?4, expires_ms = ?5, signed = ?6",
@@ -321,6 +423,13 @@ impl Relay {
         }
         Ok(Json(json!({ "statements": out })))
     }
+}
+
+/// Notes that a presentation signed something, for as long as it could still
+/// be shown.
+fn spend(tx: &rusqlite::Transaction<'_>, presentation: &str, now: u64) -> rusqlite::Result<()> {
+    let until = dulybound_identity::ends_at_ms(presentation).unwrap_or(now).max(now).saturating_add(SPENT_MS);
+    tx.execute("INSERT OR IGNORE INTO spent (mark, until_ms) VALUES (?1, ?2)", params![mark(presentation).as_slice(), int(until)]).map(|_| ())
 }
 
 fn kind_name(kind: StatementKind) -> &'static str {
@@ -358,7 +467,7 @@ async fn send(State(r): State<Arc<Relay>>, Json(signed): Json<Signed>) -> Answer
     r.send(&signed).await
 }
 
-async fn read(State(r): State<Arc<Relay>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Answer {
+async fn read(State(r): State<Arc<Relay>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Result<Response, No> {
     r.read(&headers, &q).await
 }
 

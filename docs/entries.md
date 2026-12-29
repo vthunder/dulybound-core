@@ -219,9 +219,8 @@ with `amount` at least 0.01, as text, and `percentage` from 0.01 to 100.
 
 Identities are at most 254 characters, `name@host`. Where a hash belongs
 (`commitment`, `note`, `reasoning`) only `sha256:` and 64 hex digits are
-taken. A `proposal`, an `acceptance` and a `dispute` are at most 400,000 bytes
-each as signed, so that the entry that carries them fits. Else `bad_entry` or
-`bad_proposal`.
+taken. Else `bad_entry` or `bad_proposal`. How large and how many entries may
+be: "Limits", below.
 
 ## The clock
 
@@ -293,6 +292,12 @@ client works both out, or checks them, from the entries (design.md, "A party
 reads its deal"). An entry whose `v` is not 1 is refused, by the log and by
 readers.
 
+Lists come in pages. A page of entries ends at about 1 MiB, or at its number
+of entries; go on from its `next` until one comes empty. The list of deals has
+those under way first in its count: offers of others, and deals that are over,
+have a number of their own, so they cannot push one under way out. `more` says
+that it was cut.
+
 The gate, at its own address:
 
 - `POST /v1/stamp`: stamps a line for a refused dispute (design.md, "A
@@ -306,6 +311,28 @@ The gate, at its own address:
   that is not in a state it signed yet. The signature is by the gate's key
   over `dulybound-gate/v1/found`, a newline and `answer`. No sign-in.
 
+## Limits
+
+They are here so that nobody's use costs the others theirs. A step that a deal
+needs is never refused for what somebody else did. Those marked * are settings
+(`crates/record-log/src/main.rs`).
+
+| What | Most | Refused as |
+|---|---|---|
+| A presentation | 64 KiB | `bad_entry` |
+| An entry's body; its private half | 16 KiB; 64 KiB | `bad_entry` |
+| Handoffs, receipts, responses, requests for another adjudicator: each kind, by one party in one deal | 20 | `no_more` |
+| Offers one person makes in a day * | 500 | `too_many_offers` |
+| Offers of one person that stand unanswered *; with one other identity * | 100; 20 | `too_many_offers` |
+| Content one person puts in an offer nobody accepted yet | 6 pieces, 3 MiB | `too_much` |
+| Content one person puts in one deal | 100 pieces, 32 MiB * | `too_much` |
+| Content one person puts in all deals * | 1 GiB | `too_much` |
+| Reads that wait at once: of one person; of one address, without sign-in | 300; 20 | answered when their time is up |
+
+With less than 2 GiB * free on its disk the log takes no new offer and no
+content (`full`), except that content of deals under way is taken down to half
+of that. Entries of deals under way are always taken.
+
 ## Open questions
 
 1. **The scope's name.** `record:write` is new, and people approve grants
@@ -317,7 +344,7 @@ The gate, at its own address:
    entry years later the DNSSEC proof would have to be kept with it.
 4. **Attestations** (settled, debt, ruled) lived on SBO beside deals. Public
    entries replace them: anyone works reputation out from those. Decided.
-5. **Rate limits** on opening deals, per person.
+5. **Rate limits** on opening deals, per person. Decided: "Limits".
 
 ## Chosen while building
 

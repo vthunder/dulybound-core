@@ -231,6 +231,12 @@ pub fn made_at_ms(presentation: &str) -> Option<u64> {
     claims(presentation.split('~').nth(1)?)?.get("iat")?.as_u64()?.checked_mul(1000)
 }
 
+/// When a presentation's assertion ends, by its own word.
+#[must_use]
+pub fn ends_at_ms(presentation: &str) -> Option<u64> {
+    claims(presentation.split('~').nth(1)?)?.get("exp")?.as_u64()?.checked_mul(1000)
+}
+
 /// How far from now a signature may say it was made.
 pub const MADE_WITHIN_MS: u64 = 10 * 60 * 1000;
 
@@ -264,6 +270,6 @@ mod tests {
         let adas = format!("{}~{a}~w~c", cert("ada@x.test", &ada));
         assert_ne!(mark(&adas), mark(&format!("{}~{b}~w~c", cert("bob@x.test", &bob))));
         assert_eq!(mark(&adas), mark(&format!("{}~{a}~other~grant", cert("ada@x.test", &ada))));
-        assert!(made_at_ms(&adas).is_some());
+        assert_eq!(ends_at_ms(&adas).unwrap() - made_at_ms(&adas).unwrap(), 5 * 60_000);
     }
 }

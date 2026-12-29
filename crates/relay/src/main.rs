@@ -10,6 +10,9 @@
 //! - `RELAY_AGENT_PER_HOUR` (200), `RELAY_PERSON_PER_HOUR` (600),
 //!   `RELAY_BETWEEN_PER_HOUR` (20, two agents, both ways together),
 //!   `RELAY_IN_A_ROW` (10, with none back within the hour): how many messages.
+//! - `RELAY_STATED_PER_HOUR` (300): statements of one person's agents.
+//!   `RELAY_PERSON_MB` (32): what waits of theirs. `RELAY_FREE_MB` (2048):
+//!   with less than this free on the disk nothing new is taken.
 //! - `RELAY_DEV=1` with `RELAY_TRUST_ISSUER=domain=key,...`: development
 //!   only; issuers trusted by a pinned key, no revocation checks.
 
@@ -45,6 +48,9 @@ async fn main() -> anyhow::Result<()> {
         person_per_hour: most("RELAY_PERSON_PER_HOUR", d.person_per_hour)?,
         between_per_hour: most("RELAY_BETWEEN_PER_HOUR", d.between_per_hour)?,
         in_a_row: most("RELAY_IN_A_ROW", d.in_a_row)?,
+        stated_per_hour: most("RELAY_STATED_PER_HOUR", d.stated_per_hour)?,
+        person_bytes: most("RELAY_PERSON_MB", d.person_bytes >> 20)?.saturating_mul(1 << 20),
+        free_bytes: most("RELAY_FREE_MB", d.free_bytes >> 20)?.saturating_mul(1 << 20),
         ..d
     };
     tracing::info!(?limits, "what one may send");

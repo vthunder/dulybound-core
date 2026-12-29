@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/record-core", "crates/record-log", "crates/record-gate", "crates/record-client", "crates/record-dev", "crates/dulybound-identity", "crates/relay-core", "crates/relay", "crates/relay-client"]
+members = ["crates/record-core", "crates/record-log", "crates/record-gate", "crates/record-client", "crates/record-dev", "crates/dulybound-identity", "crates/relay-core", "crates/relay", "crates/relay-client", "crates/serving"]
 
 [workspace.package]
 version = "0.1.0"
@@ -24,6 +24,7 @@ record-client = { path = "crates/record-client" }
 relay-core = { path = "crates/relay-core" }
 relay-client = { path = "crates/relay-client" }
 dulybound-relay = { path = "crates/relay" }
+serving = { path = "crates/serving" }
 # BrowserID: who signed an entry, and who is asking to read a deal.
 browserid-core = { git = "https://github.com/vthunder/browserid-ng", rev = "25d4768a36cb14b2b261e3159a8d170829a2def7" }
 browserid-rp = { git = "https://github.com/vthunder/browserid-ng", rev = "25d4768a36cb14b2b261e3159a8d170829a2def7" }

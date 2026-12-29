@@ -20,6 +20,12 @@
 //!   entries and serves no deals.
 //! - `RECORD_ACCEPTED_FALLBACKS`: fallback issuers accepted, separated by
 //!   commas (default `browserid.me`).
+//! - What one person may use up (see `Limits`; the usual in brackets):
+//!   `RECORD_OFFERS_PER_DAY` (500), `RECORD_OFFERS_STANDING` (100),
+//!   `RECORD_OFFERS_TO_ONE` (20), `RECORD_DEAL_MB` (32, content in one deal),
+//!   `RECORD_PERSON_MB` (1024, content in all). `RECORD_FREE_MB` (2048): with
+//!   less than this free on the disk, no new offers, and content only for
+//!   deals under way.
 //! - `RECORD_DEV=1` with `RECORD_TRUST_ISSUER=domain=key,...`: development
 //!   only; issuers trusted by a pinned key, no revocation checks.
 //!
@@ -33,7 +39,7 @@ use anyhow::{bail, Context};
 use rand::RngExt;
 use record_core::keys::key;
 use record_log::alone::alone;
-use record_log::deals::Deals;
+use record_log::deals::{Deals, Limits};
 use record_log::http::{router, App};
 use record_log::signed::{Settings, Verify};
 use record_log::store::Store;
@@ -104,6 +110,19 @@ async fn main() -> anyhow::Result<()> {
                 tracing::warn!("RECORD_DEV is on: pinned issuers, no revocation checks");
             }
             let deals = Deals::new(sequencer.clone(), Store::open(&data.join("store.sqlite"))?, Verify::new(&settings)?).with_retiring(env("RECORD_RETIRE_TOKEN").unwrap_or_default());
+            let most = |k: &str, d: u64| env(k).map_or(Ok(d), |v| v.trim().parse().ok().filter(|n| *n > 0).with_context(|| format!("{k} is not a number above zero")));
+            let (d, mib) = (Limits::default(), 1024 * 1024);
+            let limits = Limits {
+                offers_per_day: most("RECORD_OFFERS_PER_DAY", d.offers_per_day)?,
+                offers_standing: most("RECORD_OFFERS_STANDING", d.offers_standing)?,
+                offers_to_one: most("RECORD_OFFERS_TO_ONE", d.offers_to_one)?,
+                deal_bytes: most("RECORD_DEAL_MB", d.deal_bytes / mib)?.saturating_mul(mib),
+                person_bytes: most("RECORD_PERSON_MB", d.person_bytes / mib)?.saturating_mul(mib),
+                free_bytes: most("RECORD_FREE_MB", d.free_bytes / mib)?.saturating_mul(mib),
+                ..d
+            };
+            tracing::info!(?limits, free = serving::free_bytes(&data), "what one person may use up");
+            let deals = deals.with_limits(limits, &data);
             let deals = if env("RECORD_GATE_TOKEN").is_some() { deals.with_gate() } else { deals };
             deals.repair()?;
             tracing::info!(audience, "taking entries");

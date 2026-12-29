@@ -12,12 +12,12 @@ use record_core::keys::key;
 use record_core::full::halves;
 use record_core::tags::{commitment, entry_tag};
 use record_core::{Receipt, Trust};
-use record_log::deals::Deals;
+use record_log::deals::{Deals, Limits};
 use record_log::http::{router, App};
 use record_log::log::Log;
 use record_log::sequencer::{Options, Sequencer, Submission};
 use record_log::signed::{Settings, Signed, Verify};
-use record_log::store::{Caller, New, Store};
+use record_log::store::{Caller, Most, New, Store};
 use record_log::witness::Witness;
 use serde_json::{json, Value};
 
@@ -120,7 +120,19 @@ impl World {
         Self::built(dir, issuer, gather, witnesses, |d| d).await
     }
 
-    async fn built(dir: tempfile::TempDir, issuer: KeyPair, gather: Duration, witnesses: Vec<Witness>, more: fn(Deals) -> Deals) -> Self {
+    async fn limited(limits: Limits) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().to_owned();
+        Self::built(dir, KeyPair::generate(), Duration::from_millis(10), Vec::new(), move |d| d.with_limits(limits, &at)).await
+    }
+
+    async fn put(&self, by: &Agent, id: &str, bytes: &[u8]) -> (u16, Value) {
+        let url = format!("{}/v1/deals/{id}/content/{}", self.url, record_core::signed::content_hash(bytes));
+        let r = self.http.put(url).header("authorization", format!("BrowserID {}", by.presentation(&self.issuer, AUDIENCE))).body(bytes.to_vec()).send().await.unwrap();
+        (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn built(dir: tempfile::TempDir, issuer: KeyPair, gather: Duration, witnesses: Vec<Witness>, more: impl FnOnce(Deals) -> Deals) -> Self {
         let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
         let trust = Trust::new(log.verifier_key(), &[]).unwrap();
         log.only_grows().unwrap();
@@ -1132,7 +1144,7 @@ fn offers_do_not_push_out_a_persons_deals() {
     for n in 0..5 {
         put(&mut store, &format!("offer{n}"), &proposal("b"), false, 10 + n);
     }
-    let ids = |who: &str| store.deals_of(Caller { actor: who, person: who }, 3).unwrap().into_iter().map(|l| l.deal).collect::<Vec<_>>();
+    let ids = |who: &str| store.deals_of(Caller { actor: who, person: who }, Most { under_way: 3, others: 3 }, 0).unwrap().0.into_iter().map(|l| l.deal).collect::<Vec<_>>();
     assert_eq!(ids(SELLER), ["offer4", "offer3", "offer2", "mine"]);
     // To the one who made them they are deals of their own.
     assert_eq!(ids(BUYER), ["offer4", "offer3", "offer2"]);
@@ -1262,4 +1274,192 @@ async fn nobody_judges_the_person_they_act_for() {
     opened.entry.carries = w.signed(&friend, &id, &["dispute"]).await;
     assert_eq!(w.write(&friend, &opened, None).await.1["error"], "not_independent");
     assert_eq!(w.write(&Agent::new(JUDGE, &["record:write"]), &opened, None).await.0, 200);
+}
+
+fn hash_of(n: u8) -> String {
+    record_core::signed::content_hash(&[n])
+}
+
+/// What one person puts there has bounds: before the deal is accepted room
+/// for its terms, after it more, and one in all.
+#[tokio::test]
+async fn content_has_its_bounds() {
+    let mib = 1024 * 1024;
+    let w = World::limited(Limits { deal_pieces: 8, deal_bytes: 5 * mib, person_bytes: 7 * mib, ..Limits::default() }).await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let (_, opened) = w.write(&buyer, &proposal("offer"), Some(&[1; 32])).await;
+    let offer = opened["deal"].as_str().unwrap().to_owned();
+    let piece = |n: u8| vec![n; mib as usize];
+    for n in 0..3 {
+        assert_eq!(w.put(&buyer, &offer, &piece(n)).await.0, 200);
+    }
+    let (status, no) = w.put(&buyer, &offer, &piece(3)).await;
+    assert_eq!((status, no["error"].as_str()), (409, Some("too_much")), "{no}");
+    // What is there already may be put again; the other side has its own room.
+    assert_eq!(w.put(&buyer, &offer, &piece(1)).await.0, 200);
+    assert_eq!(w.put(&seller, &offer, &piece(4)).await.0, 200);
+
+    let deal = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let mut taken = 0;
+    for n in 10..16 {
+        taken += u32::from(w.put(&buyer, &deal, &piece(n)).await.0 == 200);
+    }
+    assert_eq!(taken, 4, "seven in all, three of them in the offer");
+    for n in 0..8u8 {
+        assert_eq!(w.put(&seller, &deal, &[n]).await.0, 200);
+    }
+    assert_eq!(w.put(&seller, &deal, &[8]).await.0, 409, "eight pieces");
+}
+
+#[tokio::test]
+async fn an_entry_and_a_deal_have_their_bounds() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let hand = |by: &Agent, n: u8, more: usize| entry(Kind::Handoff, by.name, Some(&id), json!({ "commitment": hash_of(n), "manifest": "x".repeat(more) }));
+    assert_eq!(w.write(&buyer, &hand(&buyer, 0, 20_000), None).await.1["error"], "bad_entry");
+    let (_, no) = w.write(&buyer, &proposal_in("long", |half| half["more"] = json!("x".repeat(70_000))), Some(&[2; 32])).await;
+    assert_eq!(no["error"], "bad_entry", "{no}");
+    let mut papers = serde_json::to_value(buyer.sign(&w.issuer, &hand(&buyer, 0, 0).entry)).unwrap();
+    papers["presentation"] = json!("x".repeat(70_000));
+    let r = w.http.post(format!("{}/v1/entries", w.url)).json(&papers).send().await.unwrap();
+    assert_eq!(r.json::<Value>().await.unwrap()["error"], "bad_entry");
+
+    for n in 0..20 {
+        assert_eq!(w.write(&seller, &hand(&seller, n, 0), None).await.0, 200);
+    }
+    assert_eq!(w.write(&seller, &hand(&seller, 20, 0), None).await.1["error"], "no_more");
+    // Neither the other side nor any step of the deal is held up by it.
+    assert_eq!(w.write(&buyer, &hand(&buyer, 0, 0), None).await.0, 200);
+    let (status, got) = w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": hash_of(1) })), None).await;
+    assert_eq!((status, &got["status"]["state"]), (200, &json!("review")), "{got}");
+    assert_eq!(w.write(&buyer, &entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": hash_of(2) })), None).await.0, 200);
+    assert_eq!(w.write(&seller, &entry(Kind::Response, SELLER, Some(&id), json!({ "note": hash_of(3) })), None).await.0, 200);
+}
+
+#[tokio::test]
+async fn one_person_makes_so_many_offers() {
+    let w = World::limited(Limits { offers_per_day: 5, offers_standing: 3, offers_to_one: 2, ..Limits::default() }).await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    let to = |salt: &str, who: &str| {
+        let mut p = proposal(salt);
+        p.entry.body["public"]["parties"]["acceptor"] = json!(who);
+        p.entry.body["public"]["roles"]["payee"] = json!(who);
+        p
+    };
+    let mut made = Vec::new();
+    let other = "other-agent@other.test";
+    for (salt, who, rule) in [("a", SELLER, None), ("b", SELLER, None), ("c", SELLER, Some("with seller-agent")), ("d", other, None), ("e", other, Some("offers standing, "))] {
+        let (status, got) = w.write(&buyer, &to(salt, who), Some(&[1; 32])).await;
+        match rule {
+            None => made.push(got["deal"].as_str().unwrap().to_owned()),
+            Some(why) => assert!(status == 409 && got["error"] == "too_many_offers" && got["detail"].as_str().unwrap().contains(why), "{got}"),
+        }
+    }
+    // One taken back makes room, until the day's are used up.
+    for (n, id) in made.iter().take(3).enumerate() {
+        assert_eq!(w.write(&buyer, &entry(Kind::Withdrawal, BUYER, Some(id), json!({})), None).await.0, 200);
+        let (status, got) = w.write(&buyer, &to(&format!("again{n}"), &format!("third{n}@other.test")), Some(&[1; 32])).await;
+        assert_eq!(status == 200, n < 2, "{got}");
+        if n == 2 {
+            assert!(got["detail"].as_str().unwrap().contains("within a day"), "{got}");
+        }
+    }
+}
+
+/// With the disk nearly full nothing new begins, and what is under way goes on.
+#[tokio::test]
+async fn a_full_disk_leaves_room_for_deals_under_way() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let id = approved(&w, &buyer, &seller, &pay, "s1").await;
+    let World { dir, issuer, .. } = w;
+    let at = dir.path().to_owned();
+    let w = World::built(dir, issuer, Duration::from_millis(10), Vec::new(), move |d| d.with_limits(Limits { free_bytes: u64::MAX, ..Limits::default() }, &at)).await;
+    let (status, no) = w.write(&buyer, &proposal("new"), Some(&[1; 32])).await;
+    assert_eq!((status, no["error"].as_str()), (507, Some("full")), "{no}");
+    assert_eq!(w.put(&seller, &id, b"work").await.0, 507);
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": hash_of(1) })), None).await.0, 200);
+}
+
+/// A deal that waits for something is on its parties' list, however many
+/// have ended since; and a list that was cut says so.
+#[test]
+fn old_deals_do_not_push_out_one_under_way() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(&dir.path().join("store.sqlite")).unwrap();
+    let of = |d: &Draft| record_core::full::Full::open(&Signed { entry: BASE64_URL_SAFE_NO_PAD.encode(d.entry.bytes()), presentation: "p".into(), signature: "s".into() }, d.private.clone()).unwrap();
+    for (n, over) in [false, true, true, true].into_iter().enumerate() {
+        let id = format!("deal{n}");
+        let mut deal = record_core::deal::Deal::open(&of(&proposal(&id)), 1).unwrap();
+        let next = if over { entry(Kind::Withdrawal, BUYER, Some(&id), json!({})) } else { entry(Kind::Acceptance, SELLER, Some(&id), json!({})) };
+        deal.apply(&of(&next), 1).unwrap();
+        store.keep(&id, 0, &New { signed: b"{}", person: "someone", private: None, public: false, mark: [0; 32] }, Some(&[1; 32])).unwrap();
+        store.placed(&id, 0, n as u64, n as u64, &deal, &[BUYER, SELLER], (BUYER, "person@buyer.test")).unwrap();
+    }
+    let ids = |others| {
+        let (found, more) = store.deals_of(Caller { actor: SELLER, person: SELLER }, Most { under_way: 1, others }, 1).unwrap();
+        (found.into_iter().map(|l| l.deal).collect::<Vec<_>>(), more)
+    };
+    assert_eq!(ids(2), (vec!["deal3".into(), "deal2".into(), "deal0".into()], true));
+    assert!(!ids(3).1);
+}
+
+/// Feeds come in pages of bounded weight, and nothing is lost between them;
+/// strangers who read and wait hold up neither each other nor a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn strangers_who_read_hold_nobody_up() {
+    let w = Arc::new(World::limited(Limits { open_waits: 3, offers_to_one: 1000, ..Limits::default() }).await);
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    for n in 0..40 {
+        approved(&w, &buyer, &seller, &pay, &format!("p{n}")).await;
+    }
+    let mut pages = Vec::new();
+    let mut after = String::new();
+    loop {
+        let r = w.http.get(format!("{}/v1/public{after}", w.url)).send().await.unwrap().bytes().await.unwrap();
+        let page: Value = serde_json::from_slice(&r).unwrap();
+        let n = page["entries"].as_array().unwrap().len();
+        if n == 0 {
+            break;
+        }
+        assert!(r.len() < 1_600_000, "{} bytes", r.len());
+        pages.push(n);
+        after = format!("?after={}", page["next"]);
+    }
+    assert!(pages.iter().sum::<usize>() == 40 && pages.len() > 1, "{pages:?}");
+
+    let time = async |salt: String| {
+        let started = std::time::Instant::now();
+        assert_eq!(w.write(&buyer, &proposal(&salt), Some(&[1; 32])).await.0, 200);
+        started.elapsed()
+    };
+    let quiet = time("quiet".into()).await.max(time("quiet2".into()).await);
+    let mut strangers = tokio::task::JoinSet::new();
+    for n in 0..64 {
+        let w = w.clone();
+        strangers.spawn(async move {
+            loop {
+                let _ = w.http.get(format!("{}/v1/public", w.url)).header("x-forwarded-for", format!("10.0.0.{}", n % 16)).send().await.unwrap().bytes().await;
+            }
+        });
+    }
+    // Of ten that wait, three listen; the others are answered when their time is up.
+    let started = std::time::Instant::now();
+    let mut waiting = tokio::task::JoinSet::new();
+    for _ in 0..10 {
+        let (w, after) = (w.clone(), after.clone());
+        waiting.spawn(async move { w.public(&format!("{after}&wait=3")).await["entries"].as_array().unwrap().len() });
+    }
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let mut busy = Vec::new();
+    for n in 0..5 {
+        busy.push(time(format!("busy{n}")).await);
+    }
+    busy.sort();
+    strangers.abort_all();
+    println!("a write took {quiet:?} alone, {busy:?} among 64 readers");
+    assert!(busy[2] < quiet * 10 + Duration::from_millis(300), "{quiet:?} alone, {busy:?} among readers");
+    assert_eq!(waiting.join_all().await.into_iter().sum::<usize>(), 0);
+    assert!(started.elapsed() < Duration::from_secs(12));
 }

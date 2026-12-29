@@ -1,0 +1,13 @@
+[package]
+name = "serving"
+description = "What one caller may take of a service: answers at once, waits at once, and the disk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+axum.workspace = true
+futures-util = { version = "0.3", default-features = false }
+rustix = { version = "1", features = ["fs"] }
+tokio.workspace = true

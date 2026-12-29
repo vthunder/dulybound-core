@@ -20,7 +20,7 @@ const ADA: &str = "ada-agent@ada.test";
 const BOB: &str = "bob-agent@bob.test";
 
 struct Agent {
-    name: &'static str,
+    name: String,
     access: KeyPair,
     owner: KeyPair,
     scope: &'static str,
@@ -28,8 +28,8 @@ struct Agent {
 }
 
 impl Agent {
-    fn new(name: &'static str) -> Self {
-        Self { name, access: KeyPair::generate(), owner: KeyPair::generate(), scope: "message", seal: SecretKey::generate() }
+    fn new(name: &str) -> Self {
+        Self { name: name.into(), access: KeyPair::generate(), owner: KeyPair::generate(), scope: "message", seal: SecretKey::generate() }
     }
 
     /// `minutes` sets apart presentations made in the same second.
@@ -38,11 +38,11 @@ impl Agent {
         let person = format!("person@{}", self.name.split('@').nth(1).unwrap());
         let status = StatusRef { uri: "https://idp.test/status".into(), idx: 1 };
         let matcher = HolderMatcher::new("ag.k1").unwrap();
-        let warrant = Warrant::create_v2(&person, self.name, Binding::Holder { matcher }, RELAY, vec![ScopeEntry::Bare(self.scope.into())], hour, &self.owner, status).unwrap();
+        let warrant = Warrant::create_v2(&person, &self.name, Binding::Holder { matcher }, RELAY, vec![ScopeEntry::Bare(self.scope.into())], hour, &self.owner, status).unwrap();
         let config = DeviceCert::create(ISSUER, &self.owner.public_key(), Purpose::Authorization, Holder::new("br.main").unwrap(), vec![person], hour, issuer, None).unwrap();
         format!(
             "{}~{}~{}~{}",
-            AccessCert::create(ISSUER, self.name, Holder::new("ag.k1").unwrap(), &self.access.public_key(), hour, issuer, None).unwrap().encoded(),
+            AccessCert::create(ISSUER, &self.name, Holder::new("ag.k1").unwrap(), &self.access.public_key(), hour, issuer, None).unwrap().encoded(),
             Assertion::create(RELAY, chrono::Duration::minutes(minutes), &self.access).unwrap().encoded(),
             warrant.encoded(),
             config.encoded(),
@@ -75,7 +75,7 @@ fn soon() -> u64 {
 
 impl World {
     async fn leave_key(&self, a: &Agent) {
-        self.client.state(&self.sign(a, &Statement::sealing_key(a.name, &a.seal.public(), soon()))).await.unwrap();
+        self.client.state(&self.sign(a, &Statement::sealing_key(&a.name, &a.seal.public(), soon()))).await.unwrap();
     }
 
     fn sign<T: relay_core::Object>(&self, a: &Agent, object: &T) -> Signed {
@@ -85,7 +85,7 @@ impl World {
     async fn say(&self, from: &Agent, to: &str, words: &str) -> Result<String, Error> {
         let keys = self.client.keys(to).await?;
         let text = Text { kind: "text".into(), re: None, body: json!({ "text": words }) };
-        let m = Message::seal(from.name, to, &keys, &text, soon())?;
+        let m = Message::seal(&from.name, to, &keys, &text, soon())?;
         self.client.send(&self.sign(from, &m)).await.map(|()| m.id)
     }
 }
@@ -149,6 +149,21 @@ async fn the_relay_refuses_what_its_signer_may_not_send() {
     let old = Message::seal(ADA, BOB, &keys, &text, soon() - 7200).unwrap();
     assert_eq!(rule(w.client.send(&w.sign(&ada, &old)).await), "bad_request");
 
+    // Nothing in it weighs more than it must.
+    let long = |f: &dyn Fn(&mut Message)| {
+        let mut m = good.clone();
+        f(&mut m);
+        m
+    };
+    for m in [long(&|m| m.keys[0].sealed = "A".repeat(100_000)), long(&|m| m.keys[0].key = "k".repeat(1000)), long(&|m| m.to = format!("{}@b.test", "b".repeat(300)))] {
+        assert_eq!(rule(w.client.send(&w.sign(&ada, &m)).await), "bad_request");
+    }
+    let mut papers = w.sign(&ada, &good);
+    papers.presentation.push_str(&"x".repeat(70_000));
+    assert_eq!(rule(w.client.send(&papers).await), "bad_request");
+    // Nobody could read what goes to one who left no key.
+    assert_eq!(rule(w.client.send(&w.sign(&ada, &Message::seal(ADA, "nobody@x.test", &keys, &text, soon()).unwrap())).await), "no_key");
+
     // Once each; so many waiting from one sender, and in all; so many an hour.
     w.client.send(&w.sign(&ada, &good)).await.unwrap();
     assert_eq!(rule(w.client.send(&w.sign(&ada, &good)).await), "repeated");
@@ -198,16 +213,16 @@ async fn what_came_with_a_message_opens_no_mailbox() {
 async fn anyone_reads_a_statement_and_the_relay_cannot_make_one_up() {
     let w = start(Limits::default()).await;
     let pay = Agent::new("paymaster@pay.test");
-    let card = |fee: &str| Statement { v: 1, by: pay.name.into(), kind: StatementKind::Card, body: json!({ "fee": fee }), expires_at: soon() };
+    let card = |fee: &str| Statement { v: 1, by: pay.name.clone(), kind: StatementKind::Card, body: json!({ "fee": fee }), expires_at: soon() };
     w.client.state(&w.sign(&pay, &card("1.00"))).await.unwrap();
     // A new card takes the old one's place. Keys stand side by side.
     w.client.state(&w.sign(&pay, &card("0.50"))).await.unwrap();
-    let cards = w.client.statements(pay.name, StatementKind::Card).await.unwrap();
+    let cards = w.client.statements(&pay.name, StatementKind::Card).await.unwrap();
     assert_eq!((cards.len(), &cards[0].0.body), (1, &json!({ "fee": "0.50" })));
     w.leave_key(&pay).await;
     let second = SecretKey::generate();
-    w.client.state(&w.sign(&pay, &Statement::sealing_key(pay.name, &second.public(), soon()))).await.unwrap();
-    let mut ids: Vec<String> = w.client.keys(pay.name).await.unwrap().iter().map(|k| k.id()).collect();
+    w.client.state(&w.sign(&pay, &Statement::sealing_key(&pay.name, &second.public(), soon()))).await.unwrap();
+    let mut ids: Vec<String> = w.client.keys(&pay.name).await.unwrap().iter().map(|k| k.id()).collect();
     ids.sort();
     let mut want = vec![pay.seal.id(), second.id()];
     want.sort();
@@ -215,7 +230,7 @@ async fn anyone_reads_a_statement_and_the_relay_cannot_make_one_up() {
 
     // A reader who trusts another issuer believes none of it.
     let wary = Client::new(&w.url, RELAY, Issuers::pinned([(ISSUER.to_owned(), KeyPair::generate().public_key())]));
-    assert!(wary.keys(pay.name).await.unwrap().is_empty());
+    assert!(wary.keys(&pay.name).await.unwrap().is_empty());
     // Nobody speaks for someone else.
     let ada = Agent::new(ADA);
     assert_eq!(w.client.state(&w.sign(&ada, &card("0.00"))).await.unwrap_err().rule(), Some("bad_object"));
@@ -276,4 +291,100 @@ async fn a_database_from_before_goes_on() {
     for _ in 0..2 {
         assert_eq!(Relay::open(&path, Verify::new(&settings).unwrap(), Limits::default()).unwrap().waiting().unwrap(), 0);
     }
+}
+
+/// Two people with many agents each write to one reader, within every limit
+/// by the hour. Others still reach it, and those it wrote to more than others.
+#[tokio::test]
+async fn a_mailbox_is_not_closed_to_everyone_by_a_few() {
+    let limits = Limits { waiting_from_person: 6, waiting_from_domain: 8, waiting: 12, waiting_known: 2, ..Limits::default() };
+    let w = start(limits).await;
+    let (ada, bob, carol) = (Agent::new(ADA), Agent::new(BOB), Agent::new("carol-agent@carol.test"));
+    for a in [&ada, &bob, &carol] {
+        w.leave_key(a).await;
+    }
+    w.say(&bob, "carol-agent@carol.test", "are you there?").await.unwrap();
+    let mut taken = Vec::new();
+    for person in 0..4 {
+        let mut n = 0;
+        for agent in 0..4 {
+            let a = Agent::new(&format!("agent{agent}@flood{person}.test"));
+            for _ in 0..3 {
+                n += usize::from(w.say(&a, BOB, "x").await.is_ok());
+            }
+        }
+        taken.push(n);
+        if person == 0 {
+            w.say(&ada, BOB, "a real one").await.unwrap();
+        }
+    }
+    // Six of the first, five more of the second: then it is full.
+    assert_eq!(taken, [6, 5, 0, 0]);
+    assert_eq!(w.say(&ada, BOB, "another").await.unwrap_err().rule(), Some("mailbox_full"));
+    w.say(&carol, BOB, "yes").await.unwrap();
+    w.say(&carol, BOB, "go on").await.unwrap();
+    assert_eq!(w.say(&carol, BOB, "and on").await.unwrap_err().rule(), Some("mailbox_full"));
+}
+
+#[tokio::test]
+async fn one_person_takes_so_much_room_and_no_more() {
+    let w = start(Limits { person_bytes: 300_000, stated_per_hour: 3, ..Limits::default() }).await;
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    w.leave_key(&ada).await;
+    w.leave_key(&bob).await;
+    let long = "x".repeat(60_000);
+    w.say(&ada, BOB, &long).await.unwrap();
+    w.say(&ada, BOB, &long).await.unwrap();
+    assert_eq!(w.say(&ada, BOB, &long).await.unwrap_err().rule(), Some("too_much"));
+    w.say(&bob, ADA, &long).await.unwrap();
+    w.leave_key(&ada).await;
+    w.leave_key(&ada).await;
+    let again = w.client.state(&w.sign(&ada, &Statement::sealing_key(ADA, &ada.seal.public(), soon()))).await;
+    assert_eq!(again.unwrap_err().rule(), Some("too_many"));
+    // A disk that is nearly full takes nothing new.
+    let w = start(Limits { free_bytes: u64::MAX, ..Limits::default() }).await;
+    let r = w.client.state(&w.sign(&ada, &Statement::sealing_key(ADA, &ada.seal.public(), soon()))).await;
+    assert_eq!(r.unwrap_err().rule(), Some("full"));
+}
+
+/// A page ends by its weight too, and the next goes on from there.
+#[tokio::test]
+async fn long_messages_come_in_several_pages() {
+    let w = start(Limits { waiting_from_person: 1000, ..Limits::default() }).await;
+    let bob = Agent::new(BOB);
+    w.leave_key(&bob).await;
+    let long = "x".repeat(60_000);
+    for n in 0..3 {
+        let a = Agent::new(&format!("agent{n}@ada.test"));
+        for _ in 0..8 {
+            w.say(&a, BOB, &long).await.unwrap();
+        }
+    }
+    let me = bob.present(&w.issuer, 4);
+    let (mut after, mut sizes) = (0, Vec::new());
+    loop {
+        let page = w.client.read(&me, after, 0).await.unwrap();
+        if page.messages.is_empty() {
+            break;
+        }
+        assert!(serde_json::to_string(&page.messages.iter().map(|m| &m.signed).collect::<Vec<_>>()).unwrap().len() < 1_300_000);
+        (after, _) = (page.next, sizes.push(page.messages.len()));
+    }
+    assert!(sizes.len() > 1 && sizes.iter().sum::<usize>() == 24, "{sizes:?}");
+}
+
+/// What signed something is remembered while it could still be shown, and no
+/// longer.
+#[tokio::test]
+async fn marks_go_when_they_mean_nothing_any_more() {
+    let w = start(Limits::default()).await;
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    w.leave_key(&bob).await;
+    let db = rusqlite::Connection::open(w._dir.path().join("relay.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute("INSERT INTO spent (mark, until_ms) VALUES (x'00', 1)", []).unwrap();
+    w.say(&ada, BOB, "hello").await.unwrap();
+    let (marks, least): (i64, i64) = db.query_row("SELECT COUNT(*), MIN(until_ms) FROM spent", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert_eq!(marks, 2);
+    assert!(least as u64 > soon() * 1000 + 20 * 3_600_000);
 }

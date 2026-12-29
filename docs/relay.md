@@ -113,11 +113,29 @@ go):
 | From one agent | 200 |
 | From all agents of one person | 600 |
 
-And 100 waiting from one sender for one reader, 1000 waiting for one reader
-(`mailbox_full`). The limits are here and not in the clients because every
+Statements: 300 an hour from all agents of one person.
+
+What waits for one reader (`mailbox_full`):
+
+| From | Most |
+|---|---|
+| One person's agents | 100 |
+| All people of one domain | 400 |
+| Everyone | 1000 |
+| Those the reader wrote to within 7 days | 200 more |
+
+So neither one person nor one domain fills a mailbox, and who the reader is
+talking with still gets through when strangers have filled it. All that waits
+of one person's agents, for whoever, is at most 32 MiB (`too_much`). A message
+to an identity with no sealing key is refused (`no_key`): nobody could read
+it. A presentation is at most 64 KiB. With less than 2 GiB free on its disk
+the relay takes nothing new (`full`). A page of messages ends at about 1 MiB;
+go on from `next`.
+
+The limits are here and not in the clients because every
 client goes through the relay, and it sees who writes to whom, whatever the
 text. For them it keeps, for an hour, who wrote to whom, whose agent it was,
-and when. It knows nothing of deals: a seller's notes on several jobs count as
+and when, and for 7 days whom each agent wrote to last. It knows nothing of deals: a seller's notes on several jobs count as
 messages with none back, hence 10 and not less.
 
 ## Chosen while building
