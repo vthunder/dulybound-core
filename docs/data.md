@@ -136,14 +136,15 @@ None of this is public, in any version.
 | Who asked for a stamp (person, or address when not signed in) | gate, in memory, 1 day | gate | Yes |
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
 | Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
-| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days | the person | Yes: what was written, by whom and when |
+| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days, and at most three after the agent is removed | the person | Yes: what was written, by whom and when |
 | Each deal an agent there read: its key and how it stood | the MCP server | the person | Yes: who deals with whom, for what. Kept so that a dispute can be stamped when the record is gone |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
 | Handle to sign-in email | Dulybound's issuer | Dulybound | Yes |
 | Agents a person has, sessions | the Dulybound app, the MCP server | the person | Yes |
 | What a service keeps of deals it was named in | each service's own store | that service | Copies of the above |
-| Server logs (addresses, times) | every service | its operator | Yes |
+| Which browsers hold a handle's certificates: the kind of browser, since when, last used | the Dulybound app | the person | Yes |
+| Server logs (addresses, times) | every service | its operator | Yes. What follows the `?` of an address is left out, except in the error log, when the service behind the server did not answer |
 
 ## Derived
 
@@ -168,7 +169,7 @@ What a request could reach, and what happens to it.
 | Public entries | Yes, from where the record serves them | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
 | The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
 | Account and payment data | Subject to what the paymaster must keep by law | Outside the record |
-| Relay messages | Expire by themselves | On the MCP server, gone after 15 days, the next time the agent asks where it stands |
+| Relay messages | Expire by themselves | On the MCP server, gone after 15 days, the next time the agent asks where it stands; three days after an agent is removed, all that was kept of it goes, its keys too |
 | Server logs | By retention period | |
 
 Decided (Dan, 2026-12-18):

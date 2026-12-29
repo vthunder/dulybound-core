@@ -43,7 +43,7 @@ use sha2::{Digest, Sha256};
 use crate::clock::now_ms;
 use crate::sequencer::{Rejected, Sequencer, Submission};
 use crate::signed::{mark, NotTaken, Signed, Verify, Who, READ, WRITE};
-use crate::store::{New, Place, Store};
+use crate::store::{Caller, New, Place, Store};
 
 /// The most one piece of content may weigh.
 pub const CONTENT_MAX: usize = 1024 * 1024;
@@ -132,6 +132,10 @@ impl Drop for Queued {
             }
         }
     }
+}
+
+fn asks(who: &Who) -> Caller<'_> {
+    Caller { actor: &who.actor, person: &who.person }
 }
 
 /// Who may read a deal, as it stands: its parties, the services it names,
@@ -225,10 +229,16 @@ impl Deals {
     /// Whether `by` may write to the deal at all. To anyone who may not read
     /// it either, it looks the same as a deal that does not exist.
     fn has_part(&self, id: &str, state: &Deal, by: &str, who: &Who) -> Result<(), Refusal> {
-        if state.has_part(by) {
+        let down = |e: rusqlite::Error| refusal("unavailable", e.to_string());
+        // In a deal an agent acts for one person, by its first entry there:
+        // that is who is charged. Whoever it says it acts for now is not
+        // asked, and the person may have cut it off.
+        let stands = self.store().acts_for(id, by).map_err(down)?.is_none_or(|person| person == who.person);
+        if state.has_part(by) && stands {
             return Ok(());
         }
-        match self.store().is_member(id, &[&who.actor, &who.person]) {
+        match self.store().is_member(id, asks(who)) {
+            Ok(true) if !stands => Err(refusal("wrong_person", format!("{by} acts for somebody else in this deal"))),
             Ok(true) => Err(refusal("wrong_writer", format!("{by} has no part in this deal now"))),
             Ok(false) => Err(refusal("no_deal", "there is no such deal")),
             Err(e) => Err(refusal("unavailable", e.to_string())),
@@ -400,7 +410,7 @@ impl Deals {
             refusal("unavailable", format!("a placed entry no longer fits: {e}"))
         })?;
         let members = members(&state, entry, &person);
-        self.write_surely(&id, n, |store| store.placed(&id, n, placed.index, time_ms, &state, &members)).await;
+        self.write_surely(&id, n, |store| store.placed(&id, n, placed.index, time_ms, &state, &members, (&entry.by, &person))).await;
         self.changed.notify_waiters();
         Ok(Taken { deal: id, n, index: placed.index, time_ms, line: placed.line.to_bytes().to_vec(), receipt: placed.receipt, state })
     }
@@ -446,7 +456,7 @@ impl Deals {
                     continue;
                 }
             };
-            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &p.person))?;
+            self.store().placed(&p.deal, p.n, index, line.time_ms, &state, &members(&state, &full.entry, &p.person), (&full.entry.by, &p.person))?;
             tracing::info!(deal = p.deal, n = p.n, index, "an entry placed before a stop is now in its deal");
         }
         Ok(())
@@ -478,7 +488,7 @@ impl Deals {
     /// looks the same as one that does not exist.
     async fn reader(&self, headers: &HeaderMap, deal: &str) -> Result<Who, Response> {
         let who = self.caller(headers, READ).await?;
-        match self.store().is_member(deal, &[&who.actor, &who.person]) {
+        match self.store().is_member(deal, asks(&who)) {
             Ok(true) => Ok(who),
             Ok(false) => Err(refuse(StatusCode::NOT_FOUND, "no_deal", "there is no such deal")),
             Err(e) => Err(refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string())),
@@ -509,7 +519,7 @@ impl Deals {
     fn page_for(&self, who: &Who, after: Option<u64>) -> anyhow::Result<(Vec<Value>, Option<u64>)> {
         let store = self.store();
         let below = self.settled(&store)?;
-        let found = store.entries_for(&[&who.actor, &who.person], after, below, PAGE)?;
+        let found = store.entries_for(asks(who), after, below, PAGE)?;
         drop(store);
         let next = if found.len() as u64 == PAGE { found.last().and_then(|(_, _, e)| e.index) } else { below.checked_sub(1).max(after) };
         let entries = found
@@ -568,7 +578,7 @@ impl Deals {
     pub fn retire(&self, identity: &str) -> anyhow::Result<usize> {
         let mut store = self.store();
         let mut deals = Vec::new();
-        for l in store.deals_of(&[identity], u64::MAX >> 1)? {
+        for l in store.deals_of(Caller { actor: identity, person: identity }, u64::MAX >> 1)? {
             let t = &l.state.terms;
             let mut party = [&t.proposer, &t.acceptor].contains(&&identity.to_owned());
             if !party {
@@ -709,7 +719,7 @@ async fn list(State(deals): State<Arc<Deals>>, headers: HeaderMap) -> Response {
         Err(r) => return r,
     };
     let (now, pauses) = (now_ms(), deals.pauses());
-    match deals.store().deals_of(&[&who.actor, &who.person], 200) {
+    match deals.store().deals_of(asks(&who), 200) {
         Ok(mut found) => {
             for l in &mut found {
                 l.state.pauses.clone_from(&pauses);
@@ -722,7 +732,10 @@ async fn list(State(deals): State<Arc<Deals>>, headers: HeaderMap) -> Response {
 
 /// Waits until `page` has entries or `wait` seconds are up, and answers
 /// `{entries, next, time_ms}`.
-async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(Vec<Value>, Option<u64>)>) -> Response {
+/// After a wait, a caller let in by `headers` is checked again: what let it in
+/// may have been withdrawn meanwhile.
+async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(Vec<Value>, Option<u64>)>, headers: Option<&HeaderMap>) -> Response {
+    let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
     loop {
         let changed = deals.changed.notified();
@@ -730,24 +743,30 @@ async fn feed(deals: &Deals, q: &ReadQuery, page: impl Fn() -> anyhow::Result<(V
         changed.as_mut().enable();
         match page() {
             Ok((entries, next)) => {
+                if let (true, false, Some(headers)) = (waited, entries.is_empty(), headers) {
+                    if let Err(no) = deals.caller(headers, READ).await {
+                        return no;
+                    }
+                }
                 if !entries.is_empty() || tokio::time::timeout_at(until, changed).await.is_err() {
                     return Json(json!({ "entries": entries, "next": next, "time_ms": now_ms() })).into_response();
                 }
             }
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         }
+        waited = true;
     }
 }
 
 async fn entries(State(deals): State<Arc<Deals>>, headers: HeaderMap, Query(q): Query<ReadQuery>) -> Response {
     match deals.caller(&headers, READ).await {
-        Ok(who) => feed(&deals, &q, || deals.page_for(&who, q.after)).await,
+        Ok(who) => feed(&deals, &q, || deals.page_for(&who, q.after), Some(&headers)).await,
         Err(r) => r,
     }
 }
 
 async fn public(State(deals): State<Arc<Deals>>, Query(q): Query<ReadQuery>) -> Response {
-    feed(&deals, &q, || deals.public_page(q.after)).await
+    feed(&deals, &q, || deals.public_page(q.after), None).await
 }
 
 async fn public_at(State(deals): State<Arc<Deals>>, Path(place): Path<u64>) -> Response {
@@ -792,6 +811,7 @@ async fn read(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path(id): Pat
     if let Err(r) = deals.reader(&headers, &id).await {
         return r;
     }
+    let mut waited = false;
     let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
     loop {
         let changed = deals.changed.notified();
@@ -803,9 +823,16 @@ async fn read(State(deals): State<Arc<Deals>>, headers: HeaderMap, Path(id): Pat
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
         };
         let fresh = view["entries"].as_array().is_some_and(|e| !e.is_empty());
+        if waited && fresh {
+            // What let the caller in may have been withdrawn meanwhile.
+            if let Err(r) = deals.reader(&headers, &id).await {
+                return r;
+            }
+        }
         if fresh || q.after.is_none() || tokio::time::timeout_at(until, changed).await.is_err() {
             return Json(view).into_response();
         }
+        waited = true;
     }
 }
 

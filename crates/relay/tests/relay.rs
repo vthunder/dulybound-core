@@ -162,6 +162,25 @@ async fn the_relay_refuses_what_its_signer_may_not_send() {
 }
 
 #[tokio::test]
+async fn a_read_that_waited_is_checked_again_before_it_answers() {
+    let w = start(Limits::default()).await;
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    w.leave_key(&ada).await;
+    w.leave_key(&bob).await;
+    // Bob's presentation signs a message while a read waits on it: whoever
+    // has the message has the presentation too.
+    let to = w.client.keys(ADA).await.unwrap();
+    let text = Text { kind: "text".into(), re: None, body: json!({}) };
+    let signed = w.sign(&bob, &Message::seal(BOB, ADA, &to, &text, soon()).unwrap());
+    let (read, ()) = tokio::join!(w.client.read(&signed.presentation, 0, 20), async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        w.client.send(&signed).await.unwrap();
+        w.say(&ada, BOB, "for bob alone").await.unwrap();
+    });
+    assert_eq!(read.unwrap_err().rule(), Some("spent_presentation"));
+}
+
+#[tokio::test]
 async fn what_came_with_a_message_opens_no_mailbox() {
     let w = start(Limits::default()).await;
     let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));

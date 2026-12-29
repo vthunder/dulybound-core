@@ -17,7 +17,7 @@ use record_log::http::{router, App};
 use record_log::log::Log;
 use record_log::sequencer::{Options, Sequencer, Submission};
 use record_log::signed::{Settings, Signed, Verify};
-use record_log::store::{New, Store};
+use record_log::store::{Caller, New, Store};
 use record_log::witness::Witness;
 use serde_json::{json, Value};
 
@@ -387,6 +387,66 @@ async fn a_reader_waits_for_the_next_entry_instead_of_polling() {
     assert_eq!(woke["entries"][0]["n"], 1);
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(writer.await.unwrap().0, 200);
+}
+
+/// What let a read in is asked again after its wait. Here the presentation is
+/// spent meanwhile: it signs an entry, so others hold it.
+#[tokio::test]
+async fn a_read_that_waited_is_checked_again_before_it_answers() {
+    let w = Arc::new(World::start().await);
+    let (buyer, seller) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]));
+    let (_, opened) = w.write(&buyer, &proposal("c4"), Some(&[7; 32])).await;
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    let next = w.get(&seller, "/v1/entries").await.1["next"].clone();
+
+    let accept = entry(Kind::Acceptance, SELLER, Some(&id), json!({}));
+    let signed = seller.sign(&w.issuer, &accept.entry);
+    let waiting = [format!("/v1/deals/{id}?after=0&wait=20"), format!("/v1/entries?after={next}&wait=20")].map(|path| {
+        let ask = w.http.get(format!("{}{path}", w.url)).header("authorization", format!("BrowserID {}", signed.presentation));
+        tokio::spawn(async move {
+            let r = ask.send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap())
+        })
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let r = w.http.post(format!("{}/v1/entries", w.url)).json(&signed).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 200);
+    for read in waiting {
+        let (status, got) = read.await.unwrap();
+        assert_eq!((status, got["error"].as_str()), (401, Some("spent_presentation")), "{got}");
+    }
+}
+
+/// An agent whose person cut it off comes back with a grant from somebody
+/// else: it is in its first person's deals no more.
+#[tokio::test]
+async fn an_agent_under_a_strangers_grant_is_not_in_its_owners_deals() {
+    let w = World::start().await;
+    let (buyer, seller, pay) = (Agent::new(BUYER, &["record:write"]), Agent::new(SELLER, &["record:write"]), Agent::new(PAY, &["record:write"]));
+    let (_, opened) = w.write(&buyer, &proposal("i3"), Some(&[3; 32])).await;
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    assert_eq!(w.write(&seller, &entry(Kind::Acceptance, SELLER, Some(&id), json!({})), None).await.0, 200);
+    assert_eq!(w.write(&pay, &w.approval(&pay, &id).await, None).await.0, 200);
+
+    // The same agent and access key; a stranger's grant.
+    let other = Agent { access: seller.access.clone(), person: "stranger@evil.test".into(), ..Agent::new(SELLER, &["record:write"]) };
+    let delivery = entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": "sha256:dd" }));
+    // Also after the record started again on files from before it kept this.
+    let mut w = w;
+    for again in [false, true] {
+        if again {
+            rusqlite::Connection::open(w.dir.path().join("store.sqlite")).unwrap().execute_batch("DROP TABLE acting").unwrap();
+            w = w.restart().await;
+        }
+        assert_eq!(w.get(&other, &format!("/v1/deals/{id}")).await.0, 404);
+        assert_eq!(w.get(&other, "/v1/deals").await.1["deals"], json!([]));
+        assert_eq!(w.get(&other, "/v1/entries").await.1["entries"], json!([]));
+        let (status, got) = w.write(&other, &delivery, None).await;
+        assert_eq!((status, got["error"].as_str()), (404, Some("no_deal")), "{got}");
+        assert_eq!(w.get(&seller, &format!("/v1/deals/{id}")).await.0, 200);
+        assert_eq!(w.get(&seller, "/v1/entries").await.1["entries"].as_array().unwrap().len(), 3);
+    }
+    assert_eq!(w.write(&seller, &delivery, None).await.0, 200);
 }
 
 #[tokio::test]
@@ -1045,13 +1105,13 @@ fn offers_do_not_push_out_a_persons_deals() {
             deal.apply(&of(&entry(Kind::Acceptance, SELLER, Some(id), json!({}))), at).unwrap();
         }
         store.keep(id, 0, &New { signed: b"{}", person: "someone", private: None, public: false, mark: [0; 32] }, Some(&[1; 32])).unwrap();
-        store.placed(id, 0, at, at, &deal, &[BUYER, SELLER]).unwrap();
+        store.placed(id, 0, at, at, &deal, &[BUYER, SELLER], (BUYER, "person@buyer.test")).unwrap();
     };
     put(&mut store, "mine", &proposal("a"), true, 1);
     for n in 0..5 {
         put(&mut store, &format!("offer{n}"), &proposal("b"), false, 10 + n);
     }
-    let ids = |who: &str| store.deals_of(&[who], 3).unwrap().into_iter().map(|l| l.deal).collect::<Vec<_>>();
+    let ids = |who: &str| store.deals_of(Caller { actor: who, person: who }, 3).unwrap().into_iter().map(|l| l.deal).collect::<Vec<_>>();
     assert_eq!(ids(SELLER), ["offer4", "offer3", "offer2", "mine"]);
     // To the one who made them they are deals of their own.
     assert_eq!(ids(BUYER), ["offer4", "offer3", "offer2"]);

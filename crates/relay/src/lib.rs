@@ -266,15 +266,21 @@ impl Relay {
         let after = q.after.unwrap_or(0);
         let until = tokio::time::Instant::now() + Duration::from_secs(q.wait.unwrap_or(0).min(WAIT_MAX));
         let bell = self.bell(&me);
+        let mut waited = false;
         loop {
             let rang = bell.notified();
             tokio::pin!(rang);
             rang.as_mut().enable();
             let found = self.messages(&me, after)?;
+            if waited && !found.is_empty() {
+                // What let the reader in may have been withdrawn meanwhile.
+                self.caller(headers).await?;
+            }
             if !found.is_empty() || tokio::time::timeout_at(until, rang).await.is_err() {
                 let next = found.last().and_then(|m| m["place"].as_u64()).unwrap_or(after);
                 return Ok(Json(json!({ "messages": found, "next": next, "time_ms": now_ms() })));
             }
+            waited = true;
         }
     }
 

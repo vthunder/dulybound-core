@@ -366,11 +366,15 @@ The gate, at its own address:
   what it signed before does not check, until there are evidence lines.
 - **The feeds** answer `{entries, next, time_ms}`, at most 50 entries a time.
   `next` is the cursor for the next read, and moves on even when nothing in
-  between was the caller's. Each entry of `/v1/entries` also has its `deal`
+  between was the caller's. A read that waited checks its caller again before
+  it hands anything over: a grant withdrawn meanwhile ends it. Each entry of `/v1/entries` also has its `deal`
   and the deal's `key`. A feed stops short of an entry the store is still
   taking in, so a cursor never passes one it has not shown. Someone who is
   named in a deal later (a new adjudicator) reads its earlier entries from
   the deal itself.
+- **An agent is in a deal for one person**: the one it acted for in its first
+  entry there. With a grant from anyone else it reads nothing of that deal and
+  writes nothing in it (`wrong_person`, or `no_deal`).
 - **States as the record names them**: `proposed`, `expired` (not accepted in
   time), `withdrawn` (taken back before that), `accepted`, `lapsed` (not approved within the hour), `declined`,
   `awaiting`, `missed`, `ended`, `review`, `silent` (the review deadline has

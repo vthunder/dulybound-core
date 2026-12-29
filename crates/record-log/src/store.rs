@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use record_core::deal::Deal;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::signed::{mark, Signed};
 
@@ -70,6 +70,20 @@ pub struct New<'a> {
     pub mark: [u8; 32],
 }
 
+/// Who asks: the identity that acts, and the person it acts for.
+#[derive(Debug, Clone, Copy)]
+pub struct Caller<'a> {
+    pub actor: &'a str,
+    pub person: &'a str,
+}
+
+/// Whether the caller (`:actor` acting for `:person`) may read the deal of a row `m`
+/// of `members`: as the person, or as an agent named in it. An agent that has
+/// written in the deal is in it for the person it acted for then, and for
+/// nobody else: one whose person cut it off does not come back under another's
+/// grant.
+const MAY_READ: &str = "(m.who = :person OR (m.who = :actor AND NOT EXISTS (SELECT 1 FROM acting a WHERE a.deal = m.deal AND a.actor = :actor AND a.person <> :person)))";
+
 #[derive(Debug, Clone)]
 pub struct Listed {
     pub deal: String,
@@ -113,6 +127,13 @@ impl Store {
                PRIMARY KEY (deal, who)
              );
              CREATE INDEX IF NOT EXISTS members_who ON members (who);
+             -- Whom each writer acted for in a deal, by its first entry there.
+             CREATE TABLE IF NOT EXISTS acting (
+               deal TEXT NOT NULL,
+               actor TEXT NOT NULL,
+               person TEXT NOT NULL,
+               PRIMARY KEY (deal, actor)
+             );
              CREATE TABLE IF NOT EXISTS content (
                deal TEXT NOT NULL,
                hash TEXT NOT NULL,
@@ -132,6 +153,17 @@ impl Store {
             }
         }
         db.execute_batch("CREATE INDEX IF NOT EXISTS entries_idx ON entries (idx); CREATE INDEX IF NOT EXISTS entries_public ON entries (idx) WHERE public = 1;")?;
+        // Deals from before `acting`: from their entries, first to last.
+        let unknown = {
+            let mut st = db.prepare("SELECT deal, signed, person FROM entries e WHERE idx IS NOT NULL AND NOT EXISTS (SELECT 1 FROM acting a WHERE a.deal = e.deal) ORDER BY deal, n")?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?)))?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        for (deal, signed, person) in unknown {
+            if let Some(entry) = serde_json::from_slice::<record_core::signed::Signed>(&signed).ok().and_then(|s| s.entry().ok()) {
+                db.execute("INSERT OR IGNORE INTO acting (deal, actor, person) VALUES (?1, ?2, ?3)", params![deal, entry.by, person])?;
+            }
+        }
         // An entry that has its place in the log stays as it is, whatever
         // the code above does.
         db.execute_batch(
@@ -186,18 +218,19 @@ impl Store {
     }
 
     /// Records the place the log gave an entry, the deal's state after it,
-    /// and who may read the deal.
+    /// who may read the deal, and for whom the entry's writer acts in it.
     ///
     /// # Errors
     ///
     /// If the database cannot be written.
-    pub fn placed(&mut self, deal: &str, n: u64, index: u64, time_ms: u64, state: &Deal, members: &[&str]) -> Result<()> {
+    pub fn placed(&mut self, deal: &str, n: u64, index: u64, time_ms: u64, state: &Deal, members: &[&str], (actor, person): (&str, &str)) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("UPDATE entries SET idx = ?3, time_ms = ?4 WHERE deal = ?1 AND n = ?2", params![deal, int(n), int(index), int(time_ms)])?;
         tx.execute("UPDATE deals SET state = ?2, updated_ms = ?3 WHERE id = ?1", params![deal, serde_json::to_string(state).expect("a deal is JSON"), int(time_ms)])?;
         for who in members {
             tx.execute("INSERT OR IGNORE INTO members (deal, who) VALUES (?1, ?2)", params![deal, who])?;
         }
+        tx.execute("INSERT OR IGNORE INTO acting (deal, actor, person) VALUES (?1, ?2, ?3)", params![deal, actor, person])?;
         tx.commit()
     }
 
@@ -287,19 +320,18 @@ impl Store {
     }
 
     /// Entries after `after` with places below `below`, in the log's order,
-    /// of every deal any of `who` may read, with the deal's key; at most
+    /// of every deal `who` may read ([`MAY_READ`]), with the deal's key; at most
     /// `limit`.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn entries_for(&self, who: &[&str], after: Option<u64>, below: u64, limit: u64) -> Result<Vec<(String, [u8; 32], Stored)>> {
-        let (one, other) = (who.first().copied().unwrap_or_default(), who.get(1).copied().unwrap_or_default());
-        let mut st = self.db.prepare_cached(
+    pub fn entries_for(&self, who: Caller<'_>, after: Option<u64>, below: u64, limit: u64) -> Result<Vec<(String, [u8; 32], Stored)>> {
+        let mut st = self.db.prepare_cached(&format!(
             "SELECT e.deal, d.key, e.n, e.idx, e.time_ms, e.signed, e.person, e.private FROM entries e JOIN deals d ON d.id = e.deal
-             WHERE e.idx >= ?1 AND e.idx < ?2 AND EXISTS (SELECT 1 FROM members m WHERE m.deal = e.deal AND m.who IN (?3, ?4)) ORDER BY e.idx LIMIT ?5",
-        )?;
-        let rows = st.query_map(params![int(after.map_or(0, |a| a.saturating_add(1))), int(below), one, other, int(limit)], |r| {
+             WHERE e.idx >= :from AND e.idx < :below AND EXISTS (SELECT 1 FROM members m WHERE m.deal = e.deal AND {MAY_READ}) ORDER BY e.idx LIMIT :limit",
+        ))?;
+        let rows = st.query_map(named_params! { ":from": int(after.map_or(0, |a| a.saturating_add(1))), ":below": int(below), ":limit": int(limit), ":actor": who.actor, ":person": who.person }, |r| {
             let key: Vec<u8> = r.get(1)?;
             let stored = Stored { n: r.get::<_, i64>(2)? as u64, index: r.get::<_, Option<i64>>(3)?.map(|i| i as u64), time_ms: r.get::<_, Option<i64>>(4)?.map(|i| i as u64), signed: r.get(5)?, person: r.get(6)?, private: r.get(7)? };
             Ok((r.get::<_, String>(0)?, key.try_into().unwrap_or_default(), stored))
@@ -351,40 +383,44 @@ impl Store {
         Ok(false)
     }
 
-    /// Whether `who` (any of them) may read the deal.
+    /// Whether `who` may read the deal ([`MAY_READ`]).
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn is_member(&self, deal: &str, who: &[&str]) -> Result<bool> {
-        for w in who {
-            if self.db.query_row("SELECT EXISTS (SELECT 1 FROM members WHERE deal = ?1 AND who = ?2)", params![deal, w], |r| r.get::<_, bool>(0))? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
+    pub fn is_member(&self, deal: &str, who: Caller<'_>) -> Result<bool> {
+        let mut st = self.db.prepare_cached(&format!("SELECT EXISTS (SELECT 1 FROM members m WHERE m.deal = :deal AND {MAY_READ})"))?;
+        st.query_row(named_params! { ":deal": deal, ":actor": who.actor, ":person": who.person }, |r| r.get(0))
     }
 
-    /// The deals any of `who` may read, latest first. Offers others made and
+    /// Whom `actor` acts for in the deal, if it has written in it.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn acts_for(&self, deal: &str, actor: &str) -> Result<Option<String>> {
+        self.db.query_row("SELECT person FROM acting WHERE deal = ?1 AND actor = ?2", params![deal, actor], |r| r.get(0)).optional()
+    }
+
+    /// The deals `who` may read, latest first. Offers others made and
     /// nobody accepted are counted apart, at most `limit` of each: anyone can
     /// make any number, and they must not push out the deals a person has.
     ///
     /// # Errors
     ///
     /// If the database cannot be read.
-    pub fn deals_of(&self, who: &[&str], limit: u64) -> Result<Vec<Listed>> {
+    pub fn deals_of(&self, who: Caller<'_>, limit: u64) -> Result<Vec<Listed>> {
         let mut out: Vec<Listed> = Vec::new();
         let mut seen = std::collections::HashSet::new();
-        let (one, other) = (who.first().copied().unwrap_or_default(), who.get(1).copied().unwrap_or_default());
-        let mut st = self.db.prepare_cached(
+        let mut st = self.db.prepare_cached(&format!(
             "SELECT DISTINCT d.id, d.state, d.updated_ms FROM members m JOIN deals d ON d.id = m.deal
-             WHERE m.who IN (?1, ?2) AND d.state IS NOT NULL
+             WHERE {MAY_READ} AND d.state IS NOT NULL
                AND (json_extract(d.state, '$.phase.phase') = 'proposed'
-                    AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = d.id AND e.n = 0 AND (e.person IN (?1, ?2) OR json_extract(d.state, '$.terms.proposer') IN (?1, ?2)))) = ?3
-             ORDER BY d.updated_ms DESC LIMIT ?4",
-        )?;
+                    AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = d.id AND e.n = 0 AND (e.person IN (:actor, :person) OR json_extract(d.state, '$.terms.proposer') IN (:actor, :person)))) = :offers
+             ORDER BY d.updated_ms DESC LIMIT :limit",
+        ))?;
         for offers in [false, true] {
-            let rows = st.query_map(params![one, other, offers, int(limit)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
+            let rows = st.query_map(named_params! { ":offers": offers, ":limit": int(limit), ":actor": who.actor, ":person": who.person }, |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
             for row in rows {
                 let (deal, state, updated_ms) = row?;
                 if let (true, Ok(state)) = (seen.insert(deal.clone()), serde_json::from_str(&state)) {

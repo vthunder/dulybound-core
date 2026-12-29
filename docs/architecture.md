@@ -315,7 +315,8 @@ has its own, under this heading. The ones that touch this design:
   then on the service fetches and renews its own certificates and signs its
   own grants for the record and the relay. No account stands behind it, no
   one approves it at a broker, and nothing has to be renewed by hand.
-  Disabling the entry stops it. `DULYBOUND_PROVIDER` names the provider; a
+  Disabling the entry revokes its certificates, and the record and the relay
+  refuse them within five minutes. `DULYBOUND_PROVIDER` names the provider; a
   service without it still enrols as above. The app's own key now issues for
   people's handles only (`users.<site>`).
 - **The MCP server lives in `dulybound-services`**, not in the app's repo: it
