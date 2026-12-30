@@ -63,7 +63,7 @@ async fn start_beating(change: impl FnOnce(Settings) -> Settings, beat: Duration
     let log = Log::open(&dir.path().join("log.sqlite"), &dir.path().join("public"), key("record.test/log", &[9; 32]).unwrap()).unwrap();
     let log_vkey = log.verifier_key().to_owned();
     let trust = Trust::new(&log_vkey, &[&gate_vkey]).unwrap();
-    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: vec![Witness::new(&gate_url, &gate_vkey).unwrap()], beat, pause_over, gate_token: "gate-token".into() });
+    let sequencer = Sequencer::start(log, Options { gather: Duration::from_millis(10), witnesses: vec![Witness::new(&gate_url, &gate_vkey).unwrap()], beat, pause_over, gate_token: "gate-token".into(), ..Options::default() });
     let app = App { sequencer: sequencer.clone(), countersigners: vec![gate_vkey], admin_token: "admin".into(), gate_token: "gate-token".into() };
     let public = dir.path().join("public");
     tokio::spawn(async move { axum::serve(log_listener, router(app, None, public)).await.unwrap() });

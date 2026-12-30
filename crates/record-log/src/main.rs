@@ -73,6 +73,20 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&data)?;
     let bind = env("RECORD_BIND").or_else(|| env("PORT").map(|p| format!("0.0.0.0:{p}"))).unwrap_or_else(|| "127.0.0.1:7896".into());
 
+    // `record-log take-back <a gate's copy.sqlite>`: docs/restore.md.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if !args.is_empty() {
+        let [command, copy] = args.as_slice() else { bail!("record-log take-back <copy.sqlite>") };
+        anyhow::ensure!(command == "take-back", "the one command is take-back");
+        let _alone = alone(&data, Duration::from_secs(30))?;
+        // A new key would make another log of it.
+        anyhow::ensure!(data.join("log.key").exists(), "{} holds no log.key", data.display());
+        let key = key(&origin, &seed(&data.join("log.key"))?).map_err(|e| anyhow::anyhow!("RECORD_ORIGIN: {e}"))?;
+        let (had, has) = Log::open(&data.join("log.sqlite"), &data.join("public"), key)?.take_back(Path::new(copy))?;
+        println!("the log had {had} lines and has {has}");
+        return Ok(());
+    }
+
     let mut witnesses = Vec::new();
     for w in env("RECORD_WITNESSES").unwrap_or_default().split([';', '\n']).map(str::trim).filter(|w| !w.is_empty()) {
         let Some((url, vkey)) = w.split_once(char::is_whitespace) else { bail!("RECORD_WITNESSES: each is \"<url> <verifier key>\"") };

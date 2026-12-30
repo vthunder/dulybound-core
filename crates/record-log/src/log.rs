@@ -162,6 +162,11 @@ impl Log {
     ///
     /// If the database fails; then no line was added.
     pub fn append(&mut self, lines: &[Line]) -> Result<u64> {
+        self.append_placed(lines, None)
+    }
+
+    /// As [`Self::append`], for lines that got their places earlier.
+    fn append_placed(&mut self, lines: &[Line], placed: Option<&[(i64, Option<i64>)]>) -> Result<u64> {
         let first = self.size()?;
         let now = int(crate::clock::now_ms());
         let tx = self.db.transaction()?;
@@ -169,7 +174,7 @@ impl Log {
             let n = first + i as u64;
             let bytes = line.to_bytes();
             let hashes = stored_hashes(n, &bytes, &Hashes(&tx))?;
-            tx.execute("INSERT INTO lines (idx, line, placed_ms) VALUES (?1, ?2, ?3)", params![int(n), bytes.as_slice(), now])?;
+            tx.execute("INSERT INTO lines (idx, line, placed_ms) VALUES (?1, ?2, ?3)", params![int(n), bytes.as_slice(), placed.map_or(Some(now), |p| p[i].1)])?;
             let at = stored_hash_index(0, n);
             for (j, h) in hashes.iter().enumerate() {
                 tx.execute("INSERT INTO hashes (idx, hash) VALUES (?1, ?2)", params![int(at + j as u64), h.0.as_slice()])?;
@@ -434,6 +439,57 @@ impl Log {
         let tree = TreeWithTimestamp::from_hash_reader(last.size, &Hashes(&self.db), time_ms)?;
         let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
         Ok(State { size: last.size, time_ms, note })
+    }
+
+    /// The log as it stands, signed at `time_ms`, to ask a countersigner with.
+    /// It is not kept, and no reader sees it.
+    ///
+    /// # Errors
+    ///
+    /// If the database or the signing fails.
+    pub fn sign_to_ask(&self, time_ms: u64) -> Result<State> {
+        let size = self.size()?;
+        let tree = TreeWithTimestamp::from_hash_reader(size, &Hashes(&self.db), time_ms)?;
+        let note = tree.sign(&self.origin, &[], &[&self.key.signer], &mut rand::rng()).map_err(|e| LogError::Sign(e.to_string()))?;
+        Ok(State { size, time_ms, note })
+    }
+
+    /// Takes the lines that this log lost, restored from a backup, from a
+    /// gate's copy of it: the database at `copy`. Every line this log has
+    /// must be in the copy, at its place. Returns the sizes before and after.
+    ///
+    /// # Errors
+    ///
+    /// If the copy cannot be read, is shorter, or is of another log; then
+    /// nothing was taken.
+    pub fn take_back(&mut self, copy: &Path) -> Result<(u64, u64)> {
+        let copy = Connection::open_with_flags(copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let had = self.size()?;
+        let mut lines = Vec::new();
+        let mut placed = Vec::new();
+        let mut st = copy.prepare("SELECT idx, line, placed_ms FROM lines ORDER BY idx")?;
+        let mut rows = st.query([])?;
+        let mut next = 0u64;
+        while let Some(r) = rows.next()? {
+            let line = Line::from_bytes(&r.get::<_, Vec<u8>>(1)?).ok_or(LogError::State("the copy holds something that is not a line"))?;
+            if r.get::<_, i64>(0)? != int(next) {
+                return Err(LogError::State("the copy lacks a line"));
+            }
+            if next < had {
+                if self.line(next)? != Some(line) {
+                    return Err(LogError::State("the copy is not of this log: a line differs"));
+                }
+            } else {
+                lines.push(line);
+                placed.push((int(next), r.get::<_, Option<i64>>(2)?));
+            }
+            next += 1;
+        }
+        if next < had {
+            return Err(LogError::State("the copy is shorter than this log"));
+        }
+        self.append_placed(&lines, Some(&placed))?;
+        Ok((had, next))
     }
 
     /// The tiles and entry bundles for the lines from `old` to `new`.

@@ -31,7 +31,7 @@ use serde::Deserialize;
 use serde_json::json;
 use tower_http::services::ServeDir;
 
-use crate::sequencer::{Rejected, Sequencer, Submission};
+use crate::sequencer::{Rejected, Sequencer, Standing, Submission};
 
 #[derive(Clone)]
 pub struct App {
@@ -67,6 +67,9 @@ pub fn router(app: App, deals: Option<std::sync::Arc<crate::deals::Deals>>, publ
 fn healthz(app: &App, deals: Option<&crate::deals::Deals>) -> Response {
     if app.sequencer.is_stopped() {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "stopped", "the log takes no lines");
+    }
+    if let Standing::Behind(why) = app.sequencer.standing() {
+        return refuse(StatusCode::SERVICE_UNAVAILABLE, "lines_missing", why);
     }
     if deals.is_some_and(crate::deals::Deals::is_behind) {
         return refuse(StatusCode::SERVICE_UNAVAILABLE, "behind", "the store cannot be written");

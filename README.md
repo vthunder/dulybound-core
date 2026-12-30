@@ -7,6 +7,7 @@ holding a deal can check.
 
 - [docs/architecture.md](docs/architecture.md): core, services and the SDK.
 - [docs/data.md](docs/data.md): what a deal's data is, and who sees it.
+- [docs/restore.md](docs/restore.md): putting the record back from a backup.
 - [docs/design.md](docs/design.md): what it is, and what is built so far.
 - [docs/entries.md](docs/entries.md): what a deal is made of, and the rules
   the log holds every entry to.

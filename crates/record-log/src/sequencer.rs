@@ -11,6 +11,11 @@
 //! unpublished and is tried again; submitters learn their place, and receipts
 //! wait. No countersigner, however slow, holds up the next line's place: an
 //! entry's time is the time it was placed, and deadlines are read against it.
+//!
+//! But after a start no line gets a place until every countersigner has said
+//! how far it signed. If one signed more lines than are here, this log was
+//! put back from a backup: the places it would give out are taken. Then it
+//! takes nothing until somebody puts it right (docs/restore.md).
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,7 +25,7 @@ use std::time::Duration;
 use record_core::deal::Refusal;
 use record_core::line::{Pause, PAUSE_OVER_MS};
 use record_core::{Kind, Line, Receipt};
-use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::time::Instant;
 
 use crate::clock::now_ms;
@@ -65,6 +70,16 @@ type Reply = oneshot::Sender<Result<Placed, Rejected>>;
 /// that it is told the place alone.
 const RECEIPT_WITHIN: Duration = Duration::from_secs(5);
 
+/// Whether this log has every line its countersigners have seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Standing {
+    /// Not every countersigner has said yet; why not.
+    Unknown(String),
+    /// It has not: it was put back from a backup, and takes no lines.
+    Behind(String),
+    Whole,
+}
+
 /// A line with a place, and who waits for its receipt.
 struct Waiting {
     index: u64,
@@ -86,6 +101,7 @@ pub struct Sequencer {
     log: Arc<Mutex<Log>>,
     stamps_until: Arc<AtomicU64>,
     beat_soon: Arc<Notify>,
+    standing: watch::Receiver<Standing>,
 }
 
 /// The log, also after a panic while somebody held it: everything it changes
@@ -108,11 +124,14 @@ pub struct Options {
     pub pause_over: Duration,
     /// What the gate knows the log by. Empty: there is no gate, and no pause.
     pub gate_token: String,
+    /// How long after a start a submitter waits for the countersigners to say
+    /// how far they signed. After that it is told to come again.
+    pub known_within: Duration,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { gather: Duration::from_millis(250), witnesses: Vec::new(), beat: Duration::from_secs(60), pause_over: Duration::from_millis(PAUSE_OVER_MS), gate_token: String::new() }
+        Self { gather: Duration::from_millis(250), witnesses: Vec::new(), beat: Duration::from_secs(60), pause_over: Duration::from_millis(PAUSE_OVER_MS), gate_token: String::new(), known_within: Duration::from_secs(15) }
     }
 }
 
@@ -123,8 +142,9 @@ impl Sequencer {
         let (tx, rx) = mpsc::channel(1024);
         let log = Arc::new(Mutex::new(log));
         let beat_soon = Arc::new(Notify::new());
-        tokio::spawn(run(log.clone(), rx, options, beat_soon.clone()));
-        Self { tx, log, stamps_until: Arc::default(), beat_soon }
+        let (told, standing) = watch::channel(Standing::Unknown("the countersigners were not asked yet".into()));
+        tokio::spawn(run(log.clone(), rx, options, beat_soon.clone(), told));
+        Self { tx, log, stamps_until: Arc::default(), beat_soon, standing }
     }
 
     /// Submits a line and waits for its place and receipt.
@@ -138,6 +158,12 @@ impl Sequencer {
         let (reply, rx) = oneshot::channel();
         self.tx.send((s, reply)).await.map_err(|_| stopping())?;
         rx.await.map_err(|_| stopping())?
+    }
+
+    /// Whether the log has every line its countersigners have seen.
+    #[must_use]
+    pub fn standing(&self) -> Standing {
+        self.standing.borrow().clone()
     }
 
     /// The time up to which the gate has handed in every line it stamped, and
@@ -206,21 +232,79 @@ impl Sequencer {
     }
 }
 
-async fn run(log: Arc<Mutex<Log>>, rx: mpsc::Receiver<(Submission, Reply)>, options: Options, beat_soon: Arc<Notify>) {
+async fn run(log: Arc<Mutex<Log>>, rx: mpsc::Receiver<(Submission, Reply)>, options: Options, beat_soon: Arc<Notify>, told: watch::Sender<Standing>) {
     let (placed, to_publish) = mpsc::unbounded_channel();
+    let standing = told.subscribe();
     // In one task, so that if either fails both end, and the log is seen to
     // have stopped.
     tokio::select! {
-        () = place_all(&log, rx, options.gather, placed) => {}
-        () = publish_all(&log, to_publish, &options, &beat_soon) => {}
+        () = place_all(&log, rx, &options, placed, standing) => {}
+        // Nor is anything signed before, or a pause noted: that is a line too.
+        () = async {
+            find_standing(&log, &options.witnesses, &told).await;
+            publish_all(&log, to_publish, &options, &beat_soon).await;
+        } => {}
     }
 }
 
+/// Asks the countersigners how far they signed until each has said, and it is
+/// no further than this log goes.
+async fn find_standing(log: &Arc<Mutex<Log>>, witnesses: &[Witness], told: &watch::Sender<Standing>) {
+    let http = reqwest::Client::builder().timeout(Duration::from_secs(10)).build().expect("an HTTP client");
+    let mut tries = 0u32;
+    loop {
+        let now = ask_standing(log, &http, witnesses).await;
+        match &now {
+            Standing::Whole => {}
+            Standing::Behind(why) => tracing::error!("taking no lines: {why}"),
+            Standing::Unknown(why) => tracing::warn!("taking no lines yet: {why}"),
+        }
+        let whole = now == Standing::Whole;
+        told.send_replace(now);
+        if whole {
+            return;
+        }
+        // Soon at first, as after a start they often start too.
+        tokio::time::sleep(Duration::from_millis(250 << tries.min(3))).await;
+        tries += 1;
+    }
+}
+
+async fn ask_standing(log: &Arc<Mutex<Log>>, http: &reqwest::Client, witnesses: &[Witness]) -> Standing {
+    let mut unknown = None;
+    for w in witnesses {
+        let state = match lock(log).sign_to_ask(now_ms()) {
+            Ok(s) => s,
+            Err(e) => return Standing::Unknown(e.to_string()),
+        };
+        match w.last_size(http, &state.note, state.size == 0).await {
+            Ok(size) if size > state.size => {
+                return Standing::Behind(format!("{} signed a state of {size} lines, and only {} are here: this log was put back from a backup, and the places after that are taken (docs/restore.md)", w.name(), state.size));
+            }
+            Ok(_) => {}
+            Err(e) => unknown = Some(format!("{}: {e}", w.name())),
+        }
+    }
+    unknown.map_or(Standing::Whole, Standing::Unknown)
+}
+
 /// Gives lines their places as they come in.
-async fn place_all(log: &Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, gather: Duration, placed: mpsc::UnboundedSender<Waiting>) {
+async fn place_all(log: &Arc<Mutex<Log>>, mut rx: mpsc::Receiver<(Submission, Reply)>, options: &Options, placed: mpsc::UnboundedSender<Waiting>, mut standing: watch::Receiver<Standing>) {
+    let known_by = Instant::now() + options.known_within;
     while let Some(first) = rx.recv().await {
+        // Those who come while it is not known wait for it together.
+        let _ = tokio::time::timeout_at(known_by, standing.wait_for(|s| !matches!(s, Standing::Unknown(_)))).await;
+        let why = match &*standing.borrow() {
+            Standing::Whole => None,
+            Standing::Unknown(_) => Some("the log was just started and does not know yet that it is whole; try again in a moment"),
+            Standing::Behind(_) => Some("the log was put back from a backup and lacks lines; it takes none until that is put right"),
+        };
+        if let Some(why) = why {
+            let _ = first.1.send(Err(Rejected::Failed(why.into())));
+            continue;
+        }
         let mut batch = vec![first];
-        let until = Instant::now() + gather;
+        let until = Instant::now() + options.gather;
         while let Ok(Some(s)) = tokio::time::timeout_at(until, rx.recv()).await {
             batch.push(s);
         }

@@ -64,6 +64,24 @@ impl Witness {
         }
     }
 
+    /// How many lines the state had that this countersigner signed last: it
+    /// says so when it is asked to sign `note` as the first state it sees.
+    /// If `note` is that, or it takes no such state, it signed none before.
+    ///
+    /// # Errors
+    ///
+    /// If it does not say.
+    pub async fn last_size(&self, http: &reqwest::Client, note: &[u8], empty: bool) -> Result<u64, WitnessError> {
+        match self.countersign(http, 0, &[], note).await {
+            Ok(_) => Ok(0),
+            Err(WitnessError::Behind(size)) => Ok(size),
+            // One that signed something says its size before it looks at a
+            // state without lines, which it may well not sign.
+            Err(WitnessError::Refused(400 | 422, _)) if empty => Ok(0),
+            Err(e) => Err(e),
+        }
+    }
+
     /// Asks for this countersigner's signature on `note`, the state the log
     /// signed, given the proof that it extends the state of `old_size`.
     /// The signature returned has been checked.

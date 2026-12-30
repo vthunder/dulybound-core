@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use base64::prelude::*;
 use browserid_core::device::{AccessCert, Binding, DeviceCert, Holder, HolderMatcher, Purpose, ScopeEntry, Warrant};
 use browserid_core::{Assertion, KeyPair, StatusRef};
@@ -949,11 +950,24 @@ async fn a_state_that_could_not_be_written_is_written_when_it_can() {
 }
 
 /// AUDIT-2026-12: a countersigner that hangs costs receipts, not places: an
-/// entry's time stays the time it came.
+/// entry's time stays the time it came. (After a start it must say once how
+/// far it signed: record-gate/tests/restore.rs.)
 #[tokio::test]
 async fn a_countersigner_that_hangs_does_not_hold_up_places() {
     let hangs = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", hangs.local_addr().unwrap());
+    // It says that it signed nothing yet, and nothing more after that.
+    let asked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let answers = Router::new().fallback(move || {
+        let first = !asked.swap(true, std::sync::atomic::Ordering::SeqCst);
+        async move {
+            if !first {
+                std::future::pending::<()>().await;
+            }
+            (axum::http::StatusCode::CONFLICT, "0\n")
+        }
+    });
+    tokio::spawn(async move { axum::serve(hangs, answers).await.unwrap() });
     let witness = Witness::new(&url, &key("witness.test/w", &[2; 32]).unwrap().verifier_key).unwrap();
     let w = World::with(tempfile::tempdir().unwrap(), KeyPair::generate(), Duration::from_millis(10), vec![witness]).await;
     let buyer = Agent::new(BUYER, &["record:write"]);

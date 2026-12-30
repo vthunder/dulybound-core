@@ -33,6 +33,13 @@ async fn a_stock_witness_countersigns_our_states() {
     let http = reqwest::Client::new();
     let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64;
 
+    // It says how far it signed, also to a log that has lost everything.
+    let last = async |log: &Log| {
+        let state = log.sign_to_ask(now()).unwrap();
+        witness.last_size(&http, &state.note, state.size == 0).await.unwrap()
+    };
+    assert_eq!(last(&log).await, 0);
+
     let mut signed = 0u64; // the size the witness last signed
     let mut n = 0u64;
     for batch in [3u64, 300, 1] {
@@ -52,5 +59,11 @@ async fn a_stock_witness_countersigns_our_states() {
         log.publish(state.size, &[sig]).unwrap();
         let v = trust.verify(&log.receipt(n - 1).unwrap()).unwrap();
         println!("size {n}: receipt for line {} checked; signed at {:?}", v.index, v.signed_at);
+        assert_eq!(last(&log).await, n);
+        let lost = tempfile::tempdir().unwrap();
+        let mut lost = Log::open(&lost.path().join("log.sqlite"), &lost.path().join("public"), log_key()).unwrap();
+        assert_eq!(last(&lost).await, n, "asked by an empty log");
+        lost.append(&[Line { kind: Kind::Entry, time_ms: now(), tag: [1; 32], hash: [7; 32] }]).unwrap();
+        assert_eq!(last(&lost).await, n, "asked by a log put back");
     }
 }
