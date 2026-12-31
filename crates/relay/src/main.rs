@@ -56,6 +56,7 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!(?limits, "what one may send");
     let relay = Arc::new(Relay::open(&data.join("relay.sqlite"), Verify::new(&settings)?, limits)?);
     tracing::info!(audience, waiting = relay.waiting()?, "the relay is open");
+    tokio::spawn(relay.clone().keep_tidy(std::time::Duration::from_secs(60)));
     let listener = tokio::net::TcpListener::bind(&bind).await.with_context(|| format!("listening on {bind}"))?;
     tracing::info!("listening on {bind}");
     axum::serve(listener, router(relay)).with_graceful_shutdown(async { let _ = tokio::signal::ctrl_c().await; }).await?;

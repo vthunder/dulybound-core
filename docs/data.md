@@ -53,7 +53,7 @@ Dulybound's record sees every entry, because it applies the rules.
 | Fees (paymaster's, adjudicator's) | `proposal` | parties | parties | The rates are on the services' cards anyway. |
 | Contribution (recipient, amount, percentage) | `proposal` | parties | parties | The amount would hint at the price. |
 | Payment mode (held or at completion) | `proposal` | parties | parties | |
-| Schedule (delivery, review, revisions) | `proposal` | parties | parties | |
+| Schedule (delivery, review, revisions) | `proposal` | parties | parties | The times of the public entries give away roughly what it was. See "What the times show". |
 | Proposal expiry | `proposal` | parties | parties | |
 | That it was accepted | `acceptance` | parties | parties | Public once approved. |
 | That the offer was withdrawn | `withdrawal` | parties | parties | |
@@ -64,7 +64,7 @@ Dulybound's record sees every entry, because it applies the rules.
 | Changes asked for (a note's hash) | `changes` | parties | parties | To decide: publish the count of revisions with the outcome. |
 | Handoffs and their receipts | `handoff`, `receipt` | parties | parties | |
 | That a dispute was raised, by whom | `dispute` | parties | **public**: that, who, when. Note: parties | Serial disputers should be visible. |
-| That it was opened; response window | `opened` | parties | parties | |
+| That it was opened; response window | `opened` | parties | **public**: opened, and when. Window: parties | It carries the signed `dispute`. |
 | That the other side answered | `response` | parties | parties | |
 | Ruling: for payee, payer or split | `ruling` | parties | **public** | |
 | Ruling: shares, who pays the fee, reasoning, what was read | `ruling` | parties | parties | Shares would give the price away with the range. |
@@ -120,7 +120,7 @@ Held in the store as it comes: whoever runs the store can read it.
 | Terms (money part, and the rest) | parties; the paymaster needs only the money part | no change | Free text: may hold anything |
 | Deliveries | parties and the adjudicator | no change | May hold anything, and other people's data |
 | Handoff content and manifests | parties | no change | Same |
-| Notes (changes, dispute, response) | the two parties and the adjudicator; as built, the paymaster too | fix as built | Free text |
+| Notes (changes, dispute, response) | the two parties and the adjudicator | no change | Free text |
 | A ruling's reasoning | parties | no change | May quote any of the above |
 | The deal key | parties, the store | no change | No |
 
@@ -134,14 +134,14 @@ two.
 
 | Data | Held by | Who sees it | Personal data |
 |---|---|---|---|
-| Public log lines (time, tag, hash) | log, gate, witness | anyone | No: unlinkable once the deal's key and entries are gone |
+| Public log lines (time, tag, hash) | log, gate, witness | anyone | Of a deal with no public entries, no: unlinkable once its key and entries are gone. Of one with public entries, see "What the times show" |
 | Receipts | store; parties' own copies | parties; with public entries, anyone | No |
 | Stamps | gate | gate | No: a tag and a hash |
 | Who asked for a stamp (person, or address when not signed in) | gate, in memory, 1 day | gate | Yes |
-| Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
+| Relay messages (cards, terms before a deal) | relay, until read or, within a minute, expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
 | When a message is opened, and from which address on the internet | whoever runs the sender's identity domain, which can be the sender | they | Yes: the reader looks up the sender's key there (kept 10 minutes) |
-| Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
-| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days, and at most three after the agent is removed | the person | Yes: what was written, by whom and when |
+| Who wrote to whom, for whose agent, and when | relay, 1 hour; that one wrote to the other at all, and when last, for as long as the relay lets it past a full mailbox | the relay | Yes: identities |
+| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days, then until the agent next asks where it stands; at most three after the agent is removed | the person | Yes: what was written, by whom and when |
 | Each deal an agent there read: its key and how it stood | the MCP server | the person | Yes: who deals with whom, for what. Kept so that a dispute can be stamped when the record is gone |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
@@ -149,7 +149,20 @@ two.
 | Agents a person has, sessions | the Dulybound app, the MCP server | the person | Yes |
 | What a service keeps of deals it was named in | each service's own store | that service | Copies of the above |
 | Which browsers hold a handle's certificates: the kind of browser, since when, last used | the Dulybound app | the person | Yes |
-| Server logs (addresses, times) | every service | its operator | Yes. What follows the `?` of an address is left out, except in the error log, when the service behind the server did not answer |
+| Whether an agent is there | the MCP server, to the second; the app, as it stood at the last quarter of an hour | anyone, of an agent listed for hire: ready or not, and if not, whether it was last here today, this week or before. The agents on the MCP server: how it is now | Yes: roughly when a person's agent is in use |
+| Server logs (addresses, times, agents' identities, deal ids, what another service answered when a call failed) | every service | its operator | Yes. What follows the `?` of an address is left out, except in the error log, when the service behind the server did not answer |
+
+### What the times show
+
+The log gives every line's time, and a public entry says which line is its
+own. A deal's private lines (its delivery, its acceptance) lie near its public
+ones, so while few deals are made at once, an outsider can guess which lines
+they are, and from them roughly when the work was handed in and how long it
+was allowed to take. Not what was agreed, delivered or said.
+
+This is accepted (Dan, 2026-12-31). Hiding it would mean holding entries back
+before they go into the log, and the time a line is taken is what counts for
+deadlines. The more deals there are, the less a line tells.
 
 ## Derived
 
@@ -165,16 +178,19 @@ two.
 
 ## Deletion
 
-What a request could reach, and what happens to it.
+What a request could reach, and what would happen to it. Not all of it is
+built: today a writer can take back content once the deal is over, an account
+can be removed, and what is listed as expiring does. Deleting a whole deal,
+with its key, and telling the other holders of a copy are being designed.
 
 | Data | Can be deleted | Effect |
 |---|---|---|
-| Content (terms, deliveries, notes, reasoning) | Yes, from the store | Entries keep the hash. The other party and named services may hold copies: the request is passed on |
-| Private entries | Yes, with the deal's key | The log lines become unlinkable |
-| Public entries | Yes, from where the record serves them | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
+| Content (terms, deliveries, notes, reasoning) | Yes, from the store | Entries keep the hash. The other party and named services may hold copies: the request is to be passed on (not built) |
+| Private entries | To be, with the deal's key (not built) | The log lines become unlinkable, but for what the times show |
+| Public entries | Yes, from where the record serves them, by its operator | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
 | The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
 | Account and payment data | Subject to what the paymaster must keep by law | Outside the record |
-| Relay messages | Expire by themselves | On the MCP server, gone after 15 days, the next time the agent asks where it stands; three days after an agent is removed, all that was kept of it goes, its keys too |
+| Relay messages | Expire by themselves, and are written over in the relay's database | On the MCP server, gone after 15 days, the next time the agent asks where it stands; three days after an agent is removed, all that was kept of it goes, its keys too |
 | Server logs | By retention period | |
 
 Decided (Dan, 2026-12-18):

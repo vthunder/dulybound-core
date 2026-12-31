@@ -108,6 +108,8 @@ pub struct Relay {
 struct No(StatusCode, &'static str, String);
 
 const HOUR_MS: u64 = 3_600_000;
+/// How long a write waits for somebody else who has the database.
+const BUSY: Duration = Duration::from_secs(5);
 
 /// Refused if as many messages as `most` are among those of the last hour
 /// that `which` picks; says when one of them is an hour old.
@@ -141,6 +143,21 @@ fn int(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
+/// Deletes what has run out by `now`.
+fn let_go(db: &Connection, now: u64) -> rusqlite::Result<()> {
+    for (which, before) in [
+        ("messages WHERE expires_ms", now),
+        ("statements WHERE expires_ms", now),
+        ("spent WHERE until_ms", now),
+        ("sent WHERE time_ms", now.saturating_sub(HOUR_MS)),
+        ("stated WHERE time_ms", now.saturating_sub(HOUR_MS)),
+        ("known WHERE time_ms", now.saturating_sub(KNOWN_MS)),
+    ] {
+        db.prepare_cached(&format!("DELETE FROM {which} <= ?1"))?.execute(params![int(before)])?;
+    }
+    Ok(())
+}
+
 fn bad(detail: impl Into<String>) -> No {
     No(StatusCode::BAD_REQUEST, "bad_request", detail.into())
 }
@@ -152,6 +169,8 @@ impl Relay {
     pub fn open(path: &Path, verify: Verify, limits: Limits) -> anyhow::Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
+        // What is deleted is written over, not only let go.
+        db.pragma_update(None, "secure_delete", "ON")?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS messages (
                place INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -204,6 +223,35 @@ impl Relay {
         db.execute_batch("CREATE INDEX IF NOT EXISTS messages_person ON messages (person); CREATE INDEX IF NOT EXISTS spent_until ON spent (until_ms);")?;
         let disk = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
         Ok(Self { db: Mutex::new(db), verify, waits: Waits::new(limits.waits, usize::MAX), limits, waiting: Mutex::default(), disk, turns: Turns::new(ANSWERS) })
+    }
+
+    /// Lets go of all that has run out, so that a quiet relay keeps it no
+    /// longer than a busy one, and cuts the write-ahead log, which holds what
+    /// was deleted until then.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn tidy(&self) -> rusqlite::Result<()> {
+        let db = self.db();
+        let_go(&db, now_ms())?;
+        // While somebody else reads the file (a backup), the next round does it.
+        db.busy_timeout(Duration::ZERO)?;
+        let cut = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        db.busy_timeout(BUSY)?;
+        cut
+    }
+
+    /// Tidies for as long as the relay runs.
+    pub async fn keep_tidy(self: Arc<Self>, every: Duration) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            if let Err(e) = self.tidy() {
+                tracing::error!("what has run out was not let go: {e}");
+            }
+        }
     }
 
     fn db(&self) -> MutexGuard<'_, Connection> {
@@ -281,10 +329,7 @@ impl Relay {
         let place = {
             let mut db = self.db();
             let tx = db.transaction()?;
-            tx.execute("DELETE FROM messages WHERE expires_ms <= ?1", params![int(now)])?;
-            tx.execute("DELETE FROM sent WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
-            tx.execute("DELETE FROM known WHERE time_ms <= ?1", params![int(now.saturating_sub(KNOWN_MS))])?;
-            tx.execute("DELETE FROM spent WHERE until_ms <= ?1", params![int(now)])?;
+            let_go(&tx, now)?;
             spend(&tx, signed, now)?;
             let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n as u64);
             if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND id = ?2", &[&m.from, &m.id])? > 0 {
@@ -392,13 +437,12 @@ impl Relay {
         self.room()?;
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM stated WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
+        let_go(&tx, now)?;
         let stated: i64 = tx.query_row("SELECT COUNT(*) FROM stated WHERE person = ?1", params![who.person], |r| r.get(0))?;
         if stated as u64 >= self.limits.stated_per_hour {
             return Err(No(StatusCode::TOO_MANY_REQUESTS, "too_many", format!("all agents of one person leave at most {} statements an hour together", self.limits.stated_per_hour)));
         }
         tx.execute("INSERT INTO stated (person, time_ms) VALUES (?1, ?2)", params![who.person, int(now)])?;
-        tx.execute("DELETE FROM statements WHERE expires_ms <= ?1", params![int(now)])?;
         if let Err(no) = spend(&tx, signed, now) {
             // What stands is this very statement: it was left twice at once.
             let stands: Option<(i64, String)> = tx.query_row("SELECT time_ms, signed FROM statements WHERE by = ?1 AND kind = ?2 AND name = ?3", params![s.by, kind, name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;

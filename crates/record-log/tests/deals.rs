@@ -1488,3 +1488,64 @@ async fn a_grant_to_read_does_not_write_even_for_the_person_themself() {
     let got = w.write(&me, &proposal("i4"), Some(&[4; 32])).await;
     assert_eq!((got.0, got.1["error"].as_str()), (403, Some("no_scope")), "{got:?}");
 }
+
+/// Of a deal nobody published, whoever has its id is not told who is in it.
+#[tokio::test]
+async fn refusals_do_not_name_the_parties_of_a_private_deal() {
+    let w = World::start().await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    let me = "someone@elsewhere.test";
+    let stranger = Agent::new(me, &["record:write"]);
+    let (_, opened) = w.write(&buyer, &proposal("a"), Some(&[1; 32])).await;
+    let id = opened["deal"].as_str().unwrap().to_owned();
+    assert_eq!(w.get(&stranger, &format!("/v1/deals/{id}")).await.0, 404);
+    assert_eq!(w.public("").await["entries"], json!([]));
+
+    let mut told = Vec::new();
+    let mut ask = async |kind, body| {
+        let (status, got) = w.write(&stranger, &entry(kind, me, Some(&id), body), None).await;
+        told.push(got.to_string());
+    };
+    ask(Kind::Acceptance, json!({})).await;
+    ask(Kind::Withdrawal, json!({})).await;
+    ask(Kind::Declined, json!({ "reason": "x" })).await;
+    ask(Kind::Dispute, json!({ "note": format!("sha256:{}", "00".repeat(32)) })).await;
+    let missing = w.write(&stranger, &entry(Kind::Acceptance, me, Some("agr_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), json!({})), None).await;
+    assert_eq!(missing.0, 404);
+    let named: Vec<&str> = [BUYER, SELLER, PAY, JUDGE].into_iter().filter(|who| told.iter().any(|t| t.contains(who))).collect();
+    assert!(named.is_empty(), "a stranger was told of {named:?}");
+}
+
+/// Of a public deal, a stranger is not told of the steps that are private:
+/// delivered or not, disputed or not and by whom.
+#[tokio::test]
+async fn refusals_do_not_tell_a_stranger_the_private_state() {
+    let w = World::start().await;
+    let of = |name| Agent::new(name, &["record:write"]);
+    let (buyer, seller, pay) = (of(BUYER), of(SELLER), of(PAY));
+    let me = "someone@elsewhere.test";
+    let stranger = Agent::new(me, &["record:write"]);
+    let id = approved(&w, &buyer, &seller, &pay, "a").await;
+    let ask = async || {
+        let mut out = Vec::new();
+        for (kind, body) in [
+            (Kind::Response, json!({ "note": format!("sha256:{}", "00".repeat(32)) })),
+            (Kind::Acknowledgement, json!({})),
+            (Kind::Delivery, json!({ "commitment": format!("sha256:{}", "00".repeat(32)) })),
+            (Kind::Silence, json!({})),
+            (Kind::Ended, json!({ "reason": "missed" })),
+            (Kind::Proposal, json!({ "public": {}, "private": {} })),
+        ] {
+            let (status, got) = w.write(&stranger, &entry(kind, me, Some(&id), body), None).await;
+            out.push(format!("{kind:?}: {status} {got}"));
+        }
+        out
+    };
+    let mut seen = vec![ask().await];
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&id), json!({ "commitment": format!("sha256:{}", "dd".repeat(32)) })), None).await.0, 200);
+    seen.push(ask().await);
+    assert_eq!(w.write(&buyer, &entry(Kind::Dispute, BUYER, Some(&id), json!({ "note": format!("sha256:{}", "ee".repeat(32)) })), None).await.0, 200);
+    seen.push(ask().await);
+    assert_eq!(w.public("").await["entries"].as_array().unwrap().len(), 1, "only the approval is public");
+    assert!(seen[0] == seen[1] && seen[1] == seen[2], "the refusals differ with the private state: {seen:#?}");
+}

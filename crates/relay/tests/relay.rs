@@ -54,6 +54,7 @@ struct World {
     url: String,
     issuer: KeyPair,
     client: Client,
+    relay: Arc<Relay>,
     _dir: tempfile::TempDir,
 }
 
@@ -62,11 +63,12 @@ async fn start(limits: Limits) -> World {
     let issuer = KeyPair::generate();
     let verify = Verify::new(&Settings { audience: RELAY.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
     let relay = Arc::new(Relay::open(&dir.path().join("relay.sqlite"), verify, limits).unwrap());
+    let served = relay.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, router(relay)).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, router(served)).await.unwrap() });
     let client = Client::new(&url, RELAY, issuers(&issuer));
-    World { url, issuer, client, _dir: dir }
+    World { url, issuer, client, relay, _dir: dir }
 }
 
 fn issuers(issuer: &KeyPair) -> Issuers {
@@ -497,4 +499,36 @@ async fn a_grant_with_a_limit_is_refused() {
         let later = issuers(&w.issuer).signer_at(&p, RELAY, now).await;
         assert_eq!(later.is_ok(), good, "{later:?}");
     }
+}
+
+/// What the relay's files hold, read as bytes.
+fn on_disk(w: &World, needle: &[u8]) -> bool {
+    ["relay.sqlite", "relay.sqlite-wal"].iter().any(|f| std::fs::read(w._dir.path().join(f)).is_ok_and(|b| b.windows(needle.len()).any(|x| x == needle)))
+}
+
+#[tokio::test]
+async fn what_has_run_out_goes_without_another_message() {
+    let w = start(Limits::default()).await;
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    w.leave_key(&bob).await;
+    let keys = w.client.keys(BOB).await.unwrap();
+    let text = Text { kind: "text".into(), re: None, body: json!({ "text": "hello" }) };
+    let m = Message::seal(&ada.name, BOB, &keys, &text, chrono::Utc::now().timestamp() as u64 + 2).unwrap();
+    w.client.send(&w.sign(&ada, &m)).await.unwrap();
+    let read = w.say(&ada, BOB, "read at once").await.unwrap();
+    let kept = w.say(&ada, BOB, "not read yet").await.unwrap();
+    let page = w.client.read(&bob.present(&w.issuer, 4), 0, 0).await.unwrap();
+    w.client.done(&bob.present(&w.issuer, 4), page.messages[1].place).await.unwrap();
+    assert!(on_disk(&w, read.as_bytes()) && on_disk(&w, m.id.as_bytes()), "the test looks in the right place");
+
+    // The hour for which it is known who wrote to whom is made to pass.
+    let db = rusqlite::Connection::open(w._dir.path().join("relay.sqlite")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db.execute("UPDATE sent SET time_ms = time_ms - 3600001", []).unwrap();
+    tokio::spawn(w.relay.clone().keep_tidy(Duration::from_millis(200)));
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+    assert_eq!((count("SELECT COUNT(*) FROM messages"), count("SELECT COUNT(*) FROM sent"), count("SELECT COUNT(*) FROM statements")), (1, 0, 1));
+    assert!(!on_disk(&w, read.as_bytes()) && !on_disk(&w, m.id.as_bytes()), "what is gone is gone from the file");
+    assert!(on_disk(&w, kept.as_bytes()));
 }
