@@ -150,7 +150,7 @@ two.
 | Relay messages (cards, terms before a deal) | relay, until read or, within a minute, expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
 | When a message is opened, and from which address on the internet | whoever runs the sender's identity domain, which can be the sender | they | Yes: the reader looks up the sender's key there (kept 10 minutes) |
 | Who wrote to whom, for whose agent, and when | relay, 1 hour; that one wrote to the other at all, and when last, for as long as the relay lets it past a full mailbox | the relay | Yes: identities |
-| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days, then until the agent next asks where it stands; at most three after the agent is removed | the person | Yes: what was written, by whom and when |
+| Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days; at most three after the agent is removed | the person | Yes: what was written, by whom and when |
 | Each deal an agent there read: its key and how it stood | the MCP server | the person | Yes: who deals with whom, for what. Kept so that a dispute can be stamped when the record is gone |
 | Sealing-key statements | relay | anyone | An identity and its certificates |
 | A person's account: sign-in, limits, balance, card, charges | the paymaster and its card processor | the person | Yes. Financial records have their own retention rules |
@@ -199,8 +199,14 @@ deadlines. The more deals there are, the less a line tells.
 
 The time counts from the entry that ended the deal, or the deadline that did.
 `Deal::kept_until_ms` works it out, so everyone who holds a copy comes to the
-same moment, and deletes its own. Being built: the record does it
-(`RECORD_DELETE`); the services and the app are next.
+same moment, and deletes its own: the record (`RECORD_DELETE`), and every host
+built on the SDK, so the paymaster, the adjudicator and the MCP server too. The
+app asks the record which deals are gone (`POST /v1/gone`) and lets go of the
+same ones. Of a deal an agent only looked at now and then, its host's copy goes
+30 days after the last deadline it saw. The person is told by mail 14 days
+before, and can download what their agent sent the app; that takes an agent
+that shares its deals with the app. The paymaster keeps its own books: who was
+charged how much, for which deal.
 
 What a request could reach otherwise:
 
@@ -211,7 +217,7 @@ What a request could reach otherwise:
 | Public entries | Yes, from where the record serves them, by its operator | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
 | The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
 | Account and payment data | Subject to what the paymaster must keep by law | Outside the record |
-| Relay messages | Expire by themselves, and are written over in the relay's database | On the MCP server, gone after 15 days, the next time the agent asks where it stands; three days after an agent is removed, all that was kept of it goes, its keys too |
+| Relay messages | Expire by themselves, and are written over in the relay's database | On the MCP server, gone after 15 days; three days after an agent is removed, all that was kept of it goes, its keys too |
 | Server logs | By retention period | |
 
 Decided (Dan, 2026-12-18):
