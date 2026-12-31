@@ -34,6 +34,15 @@ pub const UNPAID_AFTER_MS: u64 = 7 * 24 * 3600 * 1000;
 /// How long a dispute may go without a ruling, from the dispute or from the
 /// last change of adjudicator. After that the deal can be ended unpaid.
 pub const UNRULED_AFTER_MS: u64 = 30 * 24 * 3600 * 1000;
+/// How long a deal's private data is kept once it is over, with nothing
+/// charged for it.
+pub const KEPT_UNCHARGED_MS: u64 = 30 * DAY_MS;
+/// … and once it was charged: card holders have 120 days to take a payment
+/// back, and it takes some more to hear of it.
+pub const KEPT_CHARGED_MS: u64 = 130 * DAY_MS;
+/// … and of a debt nobody paid, or a deal whose services went silent.
+pub const KEPT_OPEN_MS: u64 = 3 * 365 * DAY_MS;
+const DAY_MS: u64 = 24 * 3600 * 1000;
 
 /// The longest a deal may give for a delivery, or for a review: a year.
 pub const MAX_WINDOW_SECS: u64 = 365 * 24 * 3600;
@@ -292,6 +301,10 @@ pub struct Deal {
     /// The other party has answered the dispute.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answered: bool,
+    /// When the latest entry that ended the deal, or left it a debt, was
+    /// placed. Not known of deals from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<u64>,
 }
 
 /// A deal as it stands at a moment, for whoever acts next.
@@ -425,6 +438,7 @@ impl Deal {
             judge_since_ms: None,
             hearing: None,
             answered: false,
+            ended_ms: None,
         })
     }
 
@@ -452,6 +466,26 @@ impl Deal {
             Phase::Awaiting { since_ms } => Some(self.over_ms(since_ms, self.terms.deliver_secs.saturating_mul(1000))),
             Phase::Review { delivered_ms } => Some(self.over_ms(delivered_ms, self.terms.review_secs.saturating_mul(1000))),
             _ => None,
+        }
+    }
+
+    /// Until when the deal's private data is kept, as it stands now: whoever
+    /// holds a copy deletes it then. `last_ms` is the time of its last entry.
+    #[must_use]
+    pub fn kept_until_ms(&self, last_ms: u64) -> u64 {
+        let ended = self.ended_ms.unwrap_or(last_ms);
+        if self.paid.is_some() || self.settled || self.refunded {
+            return ended.saturating_add(KEPT_CHARGED_MS);
+        }
+        if self.unpaid {
+            return ended.saturating_add(KEPT_OPEN_MS);
+        }
+        match self.phase {
+            Phase::Withdrawn | Phase::Declined | Phase::Ended => ended.saturating_add(KEPT_UNCHARGED_MS),
+            // Over by itself when nobody goes on with it in time.
+            Phase::Proposed | Phase::Accepted { .. } => self.deadline_ms().unwrap_or(last_ms).max(last_ms).saturating_add(KEPT_UNCHARGED_MS),
+            // Somebody has a next step to take, and should.
+            _ => self.deadline_ms().unwrap_or(last_ms).max(last_ms).saturating_add(KEPT_OPEN_MS),
         }
     }
 
@@ -835,6 +869,9 @@ impl Deal {
             Kind::Refunded => self.refunded = true,
             Kind::Response => self.answered = true,
             Kind::Proposal | Kind::Receipt => {}
+        }
+        if matches!(e.kind, Kind::Withdrawal | Kind::Declined | Kind::Ended | Kind::Paid | Kind::Unpaid | Kind::Settled | Kind::Refunded) {
+            self.ended_ms = Some(now_ms);
         }
         Ok(())
     }
@@ -1537,5 +1574,30 @@ mod tests {
         let expires = d.deadline_ms();
         d.pauses.clear();
         assert_eq!(d.deadline_ms(), expires);
+    }
+
+    #[test]
+    fn how_long_a_deals_private_data_is_kept() {
+        let until = |change: &dyn Fn(&mut Deal)| {
+            let mut d = approved();
+            change(&mut d);
+            (d.kept_until_ms(T) - T) / DAY_MS
+        };
+        let ended = |d: &mut Deal| d.ended_ms = Some(T);
+        assert_eq!(until(&|d| { ended(d); d.phase = Phase::Withdrawn }), 30);
+        assert_eq!(until(&|d| { ended(d); d.phase = Phase::Declined }), 30);
+        assert_eq!(until(&|d| { ended(d); d.phase = Phase::Ended }), 30);
+        assert_eq!(until(&|d| { ended(d); d.paid = Some(Accepted::Silence) }), 130);
+        // A debt; and one that was settled, or paid and then given back.
+        assert_eq!(until(&|d| { ended(d); d.unpaid = true }), 1095);
+        assert_eq!(until(&|d| { ended(d); d.unpaid = true; d.settled = true }), 130);
+        assert_eq!(until(&|d| { d.ended_ms = Some(T + 5 * DAY_MS); d.paid = Some(Accepted::Ruled); d.refunded = true }), 135);
+        // An offer that runs out, from when it does.
+        assert_eq!(until(&|d| { d.phase = Phase::Proposed; d.terms.expires_at = (T + 2 * DAY_MS) / 1000 }), 32);
+        // Somebody still has a step to take.
+        assert!(until(&|_| ()) >= 1095);
+        assert_eq!(until(&|d| d.phase = Phase::Acknowledged), 1095);
+        // From before the end was written down: from the last entry.
+        assert_eq!(until(&|d| d.paid = Some(Accepted::Silence)), 130);
     }
 }

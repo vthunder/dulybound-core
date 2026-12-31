@@ -35,8 +35,17 @@ read by an outsider, so some data has to become public. This says which.
 | A service's identity | `paymaster@dulybound.org` | Not personal. |
 | The sign-in email behind a handle | held by Dulybound's issuer | Personal. Never in an entry. |
 
-To check: that a Dulybound user's grant to their agent names the handle and
-not the sign-in email, so nothing in an entry's certificates leaks it.
+A Dulybound user's grant to their agent names the handle and not the sign-in
+email, and so do the certificates in an entry.
+
+**A known limit.** BrowserID gives each browser an id of its own, and puts it
+in the certificates of every identity used there. The person's certificate in a
+public entry carries it. So a website where the person signs in with another
+identity, in the same browser, can find the handle by that id in the public
+entries, and with it their public history. It gives no access to anything.
+Whoever must not be linked should use another browser. Changing it touches how
+BrowserID groups a person's browsers and removes a lost one, and is left for
+later (Dan, 2026-12-31).
 
 ## Entries
 
@@ -178,15 +187,27 @@ deadlines. The more deals there are, the less a line tells.
 
 ## Deletion
 
-What a request could reach, and what would happen to it. Not all of it is
-built: today a writer can take back content once the deal is over, an account
-can be removed, and what is listed as expiring does. Deleting a whole deal,
-with its key, and telling the other holders of a copy are being designed.
+**A deal's private data goes by itself** once the deal is over (Dan,
+2026-12-31), for both sides, with nobody asking:
+
+| The deal | Private data is kept |
+|---|---|
+| Expired, lapsed, withdrawn, declined, or ended with nothing charged | 30 days |
+| Paid, settled or refunded | 130 days: a card payment can be taken back for 120, and it takes some more to hear of it |
+| A debt nobody paid | 3 years |
+| Left lying by a service that should have gone on with it | 3 years |
+
+The time counts from the entry that ended the deal, or the deadline that did.
+`Deal::kept_until_ms` works it out, so everyone who holds a copy comes to the
+same moment, and deletes its own. Being built: the record does it
+(`RECORD_DELETE`); the services and the app are next.
+
+What a request could reach otherwise:
 
 | Data | Can be deleted | Effect |
 |---|---|---|
 | Content (terms, deliveries, notes, reasoning) | Yes, from the store | Entries keep the hash. The other party and named services may hold copies: the request is to be passed on (not built) |
-| Private entries | To be, with the deal's key (not built) | The log lines become unlinkable, but for what the times show |
+| Private entries, and the private halves of public ones | By themselves, with the deal's key | The log lines become unlinkable, but for what the times show |
 | Public entries | Yes, from where the record serves them, by its operator | The line stays, marked public, with nothing behind it. Indexers that already read it keep it unless asked |
 | The handle's link to a person | Yes, at the issuer | What stays public is then about a name nobody can tie to a person. The strongest single step |
 | Account and payment data | Subject to what the paymaster must keep by law | Outside the record |

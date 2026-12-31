@@ -469,6 +469,9 @@ impl Deals {
         // after this may be missed below.
         let stamps_until = self.sequencer.settled_until();
 
+        if entry.kind == Kind::Proposal && self.store().is_gone(&id).map_err(|e| down(&e))? {
+            return Err(refusal("wrong_state", "this deal is over, and its data was deleted"));
+        }
         let known = self.store().deal(&id).map_err(|e| down(&e))?;
         let (key, mut state) = match (entry.kind, known, key) {
             (Kind::Proposal, None, Some(key)) => (key, None),
@@ -699,7 +702,8 @@ impl Deals {
         }
         let entries: Vec<Value> = entries.iter().map(|e| self.item(e)).collect();
         let now = now_ms();
-        Ok(Some(json!({ "id": id, "key": BASE64_URL_SAFE_NO_PAD.encode(key), "time_ms": now, "status": state.status(now), "deal": state, "entries": entries })))
+        let kept_until = state.kept_until_ms(self.store().last_ms(id)?);
+        Ok(Some(json!({ "id": id, "key": BASE64_URL_SAFE_NO_PAD.encode(key), "time_ms": now, "kept_until_ms": kept_until, "status": state.status(now), "deal": state, "entries": entries })))
     }
 
     /// The deal's state now, with the log's pauses and stamped lines.
@@ -831,6 +835,51 @@ impl Deals {
         Ok(deals.len())
     }
 
+    /// Deletes the private data of every deal that is over for long enough
+    /// (`Deal::kept_until_ms`) by `now`, and says of which. If more than
+    /// `most` are due, or with `only_say`, it deletes nothing: a mistake here
+    /// cannot be taken back.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub async fn let_go(&self, now: u64, most: usize, only_say: bool) -> anyhow::Result<Vec<String>> {
+        let due = self.store().due(now)?;
+        anyhow::ensure!(due.len() <= most, "{} deals are due to be deleted, more than {most} at once: look why, and allow more", due.len());
+        if only_say {
+            return Ok(due);
+        }
+        let mut gone = Vec::new();
+        for id in due {
+            let _one_writer = self.lock_of(&id).lock_owned().await;
+            // As it stands now, with the pauses and the stamped lines.
+            let Some(state) = self.stands(&id)? else { continue };
+            let mut store = self.store();
+            if state.kept_until_ms(store.last_ms(&id)?) <= now && store.let_go(&id, now)? {
+                gone.push(id);
+            }
+        }
+        if !gone.is_empty() {
+            self.store().cut();
+        }
+        Ok(gone)
+    }
+
+    /// Lets go of what is due, for as long as the record runs.
+    pub async fn keep_letting_go(self: Arc<Self>, every: Duration, most: usize, only_say: bool) {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            match self.let_go(now_ms(), most, only_say).await {
+                Ok(deals) if deals.is_empty() => {}
+                Ok(deals) if only_say => tracing::info!(count = deals.len(), "the private data of these deals would be deleted: {}", deals.join(" ")),
+                Ok(deals) => tracing::info!(count = deals.len(), "the private data of deals that are over was deleted"),
+                Err(e) => tracing::error!("letting go of deals that are over: {e}"),
+            }
+        }
+    }
+
     /// The deals an identity was a party to, itself or through an agent.
     fn party_to(store: &Store, identity: &str) -> anyhow::Result<Vec<String>> {
         let mut deals = Vec::new();
@@ -845,6 +894,14 @@ impl Deals {
             }
             if party {
                 deals.push(l.deal);
+            }
+        }
+        // Of a deal that is gone the public entries still name the parties.
+        for (deal, actor, signed) in store.gone_with(identity)? {
+            let approval = serde_json::from_slice::<Signed>(&signed)?.entry()?;
+            let party = approval.carries.iter().filter_map(|s| s.entry().ok()).any(|e| matches!(e.kind, Kind::Proposal | Kind::Acceptance) && e.by == actor);
+            if party && !deals.contains(&deal) {
+                deals.push(deal);
             }
         }
         Ok(deals)

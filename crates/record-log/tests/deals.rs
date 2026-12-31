@@ -90,6 +90,7 @@ struct World {
     issuer: KeyPair,
     trust: Trust,
     sequencer: Sequencer,
+    deals: Arc<Deals>,
     dir: tempfile::TempDir,
 }
 
@@ -141,12 +142,13 @@ impl World {
         let verify = Verify::new(&Settings { audience: AUDIENCE.into(), accepted_fallbacks: vec![ISSUER.into()], trust_issuers: vec![(ISSUER.into(), issuer.public_key().to_typed())], dev: true }).unwrap();
         let deals = Arc::new(more(Deals::new(sequencer.clone(), Store::open(&dir.path().join("store.sqlite")).unwrap(), verify).with_retiring("retire-token".into())));
         deals.repair().unwrap();
+        let served = deals.clone();
         let app = App { sequencer: sequencer.clone(), countersigners: Vec::new(), admin_token: String::new(), gate_token: "gate-token".into() };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let public = dir.path().join("public");
-        tokio::spawn(async move { axum::serve(listener, router(app, Some(deals), public)).await.unwrap() });
-        Self { url, http: reqwest::Client::new(), issuer, trust, sequencer, dir }
+        tokio::spawn(async move { axum::serve(listener, router(app, Some(served), public)).await.unwrap() });
+        Self { url, http: reqwest::Client::new(), issuer, trust, sequencer, deals, dir }
     }
 
     async fn write(&self, by: &Agent, e: &Draft, key: Option<&[u8; 32]>) -> (u16, Value) {
@@ -1548,4 +1550,78 @@ async fn refusals_do_not_tell_a_stranger_the_private_state() {
     seen.push(ask().await);
     assert_eq!(w.public("").await["entries"].as_array().unwrap().len(), 1, "only the approval is public");
     assert!(seen[0] == seen[1] && seen[1] == seen[2], "the refusals differ with the private state: {seen:#?}");
+}
+
+/// What the store's files hold, read as bytes.
+fn on_disk(w: &World, needle: &[u8]) -> bool {
+    ["store.sqlite", "store.sqlite-wal"].iter().any(|f| std::fs::read(w.dir.path().join(f)).is_ok_and(|b| b.windows(needle.len()).any(|x| x == needle)))
+}
+
+/// A deal that is over loses its private data when its time has come, and
+/// not before; what is public stays, and still counts for its parties.
+#[tokio::test]
+async fn a_deal_that_is_over_loses_its_private_data_in_time() {
+    const DAY: u64 = 24 * 3600 * 1000;
+    let w = World::start().await;
+    let of = |name| Agent::new(name, &["record:write"]);
+    let (buyer, seller, pay) = (of(BUYER), of(SELLER), of(PAY));
+    let key: [u8; 32] = rand::random();
+    // One that is paid, one still under way, and one that was withdrawn.
+    let paid = approved(&w, &buyer, &seller, &pay, "paid").await;
+    let under_way = approved(&w, &buyer, &seller, &pay, "under way").await;
+    let offer = proposal("withdrawn");
+    let (_, opened) = w.write(&buyer, &offer, Some(&key)).await;
+    let withdrawn = opened["deal"].as_str().unwrap().to_owned();
+    assert_eq!(w.write(&buyer, &entry(Kind::Withdrawal, BUYER, Some(&withdrawn), json!({})), None).await.0, 200);
+    let work = b"ten pages on escrow, in full";
+    assert_eq!(w.put(&seller, &paid, work).await.0, 200);
+    let hash = record_core::signed::content_hash(work);
+    assert_eq!(w.write(&seller, &entry(Kind::Delivery, SELLER, Some(&paid), json!({ "commitment": hash })), None).await.0, 200);
+    assert_eq!(w.write(&buyer, &entry(Kind::Acknowledgement, BUYER, Some(&paid), json!({})), None).await.0, 200);
+    let done = entry(Kind::Paid, PAY, Some(&paid), json!({ "accepted": "acknowledged", "late": false, "value_band": "1-10", "currency": "USD" }));
+    let (status, got) = w.write(&pay, &done, None).await;
+    assert_eq!(status, 200, "{got}");
+
+    let (_, before) = w.get(&buyer, &format!("/v1/deals/{paid}")).await;
+    let (now, kept_until) = (before["time_ms"].as_u64().unwrap(), before["kept_until_ms"].as_u64().unwrap());
+    assert_eq!(kept_until, before["entries"].as_array().unwrap().last().unwrap()["time_ms"].as_u64().unwrap() + 130 * DAY);
+    let open_until = w.get(&buyer, &format!("/v1/deals/{under_way}")).await.1["kept_until_ms"].as_u64().unwrap();
+    assert!(open_until > now + 3 * 365 * DAY, "one that is not over stays");
+    let public = w.public("").await;
+    let keys: Vec<Vec<u8>> = {
+        use base64::prelude::*;
+        vec![BASE64_URL_SAFE_NO_PAD.decode(before["key"].as_str().unwrap()).unwrap(), key.to_vec()]
+    };
+    assert!(on_disk(&w, work) && keys.iter().all(|k| on_disk(&w, k)), "the test looks in the right place");
+
+    // Too early, too many at once, and only asked.
+    assert!(w.deals.let_go(now + 29 * DAY, 9, false).await.unwrap().is_empty());
+    assert!(w.deals.let_go(now + 31 * DAY, 0, false).await.is_err());
+    assert_eq!(w.deals.let_go(now + 31 * DAY, 9, true).await.unwrap(), [withdrawn.clone()]);
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{withdrawn}")).await.0, 200);
+
+    assert_eq!(w.deals.let_go(now + 31 * DAY, 9, false).await.unwrap(), [withdrawn.clone()]);
+    assert!(w.deals.let_go(kept_until - 1, 9, false).await.unwrap().is_empty());
+    assert_eq!(w.deals.let_go(kept_until, 9, false).await.unwrap(), [paid.clone()]);
+    for id in [&paid, &withdrawn] {
+        assert_eq!(w.get(&buyer, &format!("/v1/deals/{id}")).await.0, 404);
+        assert_eq!(w.write(&seller, &entry(Kind::Receipt, SELLER, Some(id), json!({})), None).await.1["error"], "no_deal");
+    }
+    assert_eq!(w.get(&seller, &format!("/v1/deals/{paid}/content/{hash}")).await.0, 404);
+    assert!(!on_disk(&w, work) && !keys.iter().any(|k| on_disk(&w, k)), "what is gone is gone from the file");
+    let (_, feed) = w.get(&buyer, "/v1/entries").await;
+    assert!(feed["entries"].as_array().unwrap().iter().all(|e| e["deal"] == under_way.as_str()), "{feed}");
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{under_way}")).await.0, 200);
+    // The same offer does not come back.
+    assert_eq!(w.write(&buyer, &offer, Some(&key)).await.1["error"], "wrong_state");
+
+    // What is public is as it was, also after a start, and in reach of its person.
+    assert_eq!(w.public("").await["entries"], public["entries"]);
+    let w = w.restart().await;
+    assert_eq!(w.public("").await["entries"], public["entries"]);
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{paid}")).await.0, 404);
+    assert_eq!(w.deals.retire("person@buyer.test").unwrap(), 2);
+    assert_eq!(w.public("").await["entries"], json!([]));
+    assert_eq!(w.deals.unretire("person@buyer.test").unwrap(), 2);
+    assert_eq!(w.public("").await["entries"], public["entries"]);
 }

@@ -13,6 +13,10 @@
 //!   (default 250).
 //! - `RECORD_ADMIN_TOKEN`: lets operators place a line as given. Unset: off.
 //! - `RECORD_RETIRE_TOKEN`: lets operators retire an identity. Unset: off.
+//! - `RECORD_DELETE`: whether the private data of a deal that is over goes
+//!   once its time has come (`Deal::kept_until_ms`): `yes`; `say` (the usual)
+//!   only writes in the log which deals it would be; `no`. With more than
+//!   `RECORD_DELETE_MOST` (200) due at once, none goes, and the log says so.
 //! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped. Each
 //!   must carry the signature of one of `RECORD_WITNESSES`.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),
@@ -140,7 +144,15 @@ async fn main() -> anyhow::Result<()> {
             let deals = if env("RECORD_GATE_TOKEN").is_some() { deals.with_gate() } else { deals };
             deals.repair()?;
             tracing::info!(audience, "taking entries");
-            Some(std::sync::Arc::new(deals))
+            let deals = std::sync::Arc::new(deals);
+            let at_once = usize::try_from(most("RECORD_DELETE_MOST", 200)?)?;
+            match env("RECORD_DELETE").as_deref() {
+                None | Some("say") => drop(tokio::spawn(deals.clone().keep_letting_go(Duration::from_secs(3600), at_once, true))),
+                Some("yes") => drop(tokio::spawn(deals.clone().keep_letting_go(Duration::from_secs(3600), at_once, false))),
+                Some("no") => {}
+                Some(other) => bail!("RECORD_DELETE is yes, say or no, not {other}"),
+            }
+            Some(deals)
         }
         None => {
             tracing::warn!("RECORD_AUDIENCE is not set: the log takes no entries");

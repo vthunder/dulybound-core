@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use record_core::deal::Deal;
+use record_core::deal::{Deal, KEPT_UNCHARGED_MS};
 use rusqlite::{named_params, params, Connection, OptionalExtension};
 
 use crate::signed::{mark, Signed};
@@ -199,7 +199,9 @@ impl Store {
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS spent (mark BLOB PRIMARY KEY) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS retired (who TEXT PRIMARY KEY);
-             CREATE TABLE IF NOT EXISTS withdrawn (deal TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS withdrawn (deal TEXT PRIMARY KEY);
+             -- Deals whose private data was deleted. Their ids are not used again.
+             CREATE TABLE IF NOT EXISTS gone (deal TEXT PRIMARY KEY, at_ms INTEGER NOT NULL) WITHOUT ROWID;",
         )?;
         // Added after the first deals were written.
         for (column, kind) in [("private", "TEXT"), ("public", "INTEGER NOT NULL DEFAULT 0")] {
@@ -230,10 +232,15 @@ impl Store {
             [],
         )?;
         // An entry that has its place in the log stays as it is, whatever
-        // the code above does.
+        // the code above does. Only of a deal that is gone may private ones
+        // go, and public ones lose their private halves.
         db.execute_batch(
-            "CREATE TRIGGER IF NOT EXISTS entries_stay BEFORE DELETE ON entries WHEN OLD.idx IS NOT NULL BEGIN SELECT RAISE(ABORT, 'a placed entry stays'); END;
-             CREATE TRIGGER IF NOT EXISTS entries_same BEFORE UPDATE OF deal, n, signed, person, private, public ON entries BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END;
+            "DROP TRIGGER IF EXISTS entries_stay;
+             DROP TRIGGER IF EXISTS entries_same;
+             CREATE TRIGGER entries_stay BEFORE DELETE ON entries WHEN OLD.idx IS NOT NULL AND (OLD.public = 1 OR NOT EXISTS (SELECT 1 FROM gone WHERE deal = OLD.deal)) BEGIN SELECT RAISE(ABORT, 'a placed entry stays'); END;
+             CREATE TRIGGER entries_same BEFORE UPDATE OF deal, n, signed, person, private, public ON entries
+               WHEN NOT (NEW.private IS NULL AND NEW.deal = OLD.deal AND NEW.n = OLD.n AND NEW.signed = OLD.signed AND NEW.person = OLD.person AND NEW.public = OLD.public AND EXISTS (SELECT 1 FROM gone WHERE deal = OLD.deal))
+               BEGIN SELECT RAISE(ABORT, 'an entry never changes'); END;
              CREATE TRIGGER IF NOT EXISTS entries_place BEFORE UPDATE OF idx, time_ms ON entries WHEN OLD.idx IS NOT NULL AND (NEW.idx IS NOT OLD.idx OR NEW.time_ms IS NOT OLD.time_ms) BEGIN SELECT RAISE(ABORT, 'a placed entry keeps its place'); END;",
         )?;
         Ok(Self { db })
@@ -341,6 +348,91 @@ impl Store {
             Some((Some(n), Some(state))) => serde_json::from_str(&state).ok().map(|s| (n as u64, s)),
             _ => None,
         })
+    }
+
+    /// The time of a deal's last placed entry.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn last_ms(&self, deal: &str) -> Result<u64> {
+        self.db.query_row("SELECT COALESCE(MAX(time_ms), 0) FROM entries WHERE deal = ?1", params![deal], |r| r.get::<_, i64>(0)).map(|t| t as u64)
+    }
+
+    /// The deals whose private data was to be kept no longer than `now_ms`.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn due(&self, now_ms: u64) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT id, state, updated_ms FROM deals WHERE state IS NOT NULL AND updated_ms < ?1")?;
+        let rows = st.query_map(params![int(now_ms.saturating_sub(KEPT_UNCHARGED_MS))], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)? as u64)))?;
+        let mut due = Vec::new();
+        for row in rows {
+            let (id, state, last_ms) = row?;
+            if serde_json::from_str::<Deal>(&state).is_ok_and(|s| s.kept_until_ms(last_ms) <= now_ms) {
+                due.push(id);
+            }
+        }
+        Ok(due)
+    }
+
+    /// Whether the deal's private data was deleted.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn is_gone(&self, deal: &str) -> Result<bool> {
+        self.db.query_row("SELECT EXISTS (SELECT 1 FROM gone WHERE deal = ?1)", params![deal], |r| r.get(0))
+    }
+
+    /// Deletes a deal's private data: its key, its state, its content, its
+    /// private entries and the private halves of the public ones. The public
+    /// entries stay, with who acted for whom in them. A deal with an entry
+    /// that has no place yet is left alone; says whether it went.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be written.
+    pub fn let_go(&mut self, deal: &str, now_ms: u64) -> Result<bool> {
+        let tx = self.db.transaction()?;
+        if tx.query_row("SELECT EXISTS (SELECT 1 FROM entries WHERE deal = ?1 AND idx IS NULL)", params![deal], |r| r.get(0))? {
+            return Ok(false);
+        }
+        tx.execute("INSERT OR IGNORE INTO gone (deal, at_ms) VALUES (?1, ?2)", params![deal, int(now_ms)])?;
+        for sql in [
+            "DELETE FROM entries WHERE deal = ?1 AND public = 0",
+            "UPDATE entries SET private = NULL WHERE deal = ?1 AND private IS NOT NULL",
+            "DELETE FROM content WHERE deal = ?1",
+            "DELETE FROM putters WHERE deal = ?1",
+            "DELETE FROM departed WHERE deal = ?1",
+            "DELETE FROM members WHERE deal = ?1",
+            "DELETE FROM acting WHERE deal = ?1 AND NOT EXISTS (SELECT 1 FROM entries e WHERE e.deal = ?1)",
+            "DELETE FROM deals WHERE id = ?1",
+        ] {
+            tx.execute(sql, params![deal])?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Cuts the write-ahead log, which holds what was deleted until then. If
+    /// a reader is in the way now, a later write does it.
+    pub fn cut(&self) {
+        let _ = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    }
+
+    /// The public entries of the deals that are gone in which `who` acted, or
+    /// somebody acted for it, with the identities that did.
+    ///
+    /// # Errors
+    ///
+    /// If the database cannot be read.
+    pub fn gone_with(&self, who: &str) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut st = self.db.prepare(
+            "SELECT a.deal, a.actor, e.signed FROM acting a JOIN gone g ON g.deal = a.deal JOIN entries e ON e.deal = a.deal AND e.public = 1 WHERE ?1 IN (a.actor, a.person)",
+        )?;
+        st.query_map(params![who], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect()
     }
 
     /// Whether any deal names `who` as its paymaster or its adjudicator.
@@ -684,9 +776,7 @@ impl Store {
         let gone = tx.execute("DELETE FROM content WHERE deal = ?1 AND hash = ?2 AND NOT EXISTS (SELECT 1 FROM putters p WHERE p.deal = ?1 AND p.hash = ?2)", params![deal, hash])?;
         tx.commit()?;
         if gone > 0 {
-            // It is still in the write-ahead log until that starts again. If
-            // a reader is in the way now, a later write does it.
-            let _ = self.db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            self.cut();
         }
         Ok(theirs > 0)
     }
