@@ -25,6 +25,7 @@ use axum::{Json, Router};
 use dulybound_identity::live::{NotTaken, Verify};
 use dulybound_identity::{mark, Signer};
 use record_core::deal::{is_hash, is_identity};
+use record_core::signed::content_hash;
 use relay_core::seal::SEALED_LEN;
 use relay_core::{Message, Object, Signed, Statement, StatementKind, KEEP_SECS, SCOPE, STATEMENT_SECS, TEXT_MAX};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -284,6 +285,7 @@ impl Relay {
             tx.execute("DELETE FROM sent WHERE time_ms <= ?1", params![int(now.saturating_sub(HOUR_MS))])?;
             tx.execute("DELETE FROM known WHERE time_ms <= ?1", params![int(now.saturating_sub(KNOWN_MS))])?;
             tx.execute("DELETE FROM spent WHERE until_ms <= ?1", params![int(now)])?;
+            spend(&tx, signed, now)?;
             let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| tx.query_row(sql, p, |r| r.get::<_, i64>(0)).map(|n| n as u64);
             if count("SELECT COUNT(*) FROM messages WHERE sender = ?1 AND id = ?2", &[&m.from, &m.id])? > 0 {
                 return Err(No(StatusCode::CONFLICT, "repeated", "the relay already has this message".into()));
@@ -318,7 +320,6 @@ impl Relay {
             }
             tx.execute("INSERT INTO known (reader, sender, time_ms) VALUES (?1, ?2, ?3) ON CONFLICT DO UPDATE SET time_ms = ?3", params![m.from, m.to, int(now)])?;
             tx.execute("INSERT INTO sent (sender, time_ms, reader, person) VALUES (?1, ?2, ?3, ?4)", params![m.from, int(now), m.to, who.person])?;
-            spend(&tx, &signed.presentation, now)?;
             tx.execute(
                 "INSERT INTO messages (sender, reader, id, time_ms, expires_ms, signed, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
                 params![m.from, m.to, m.id, int(now), int(expires_ms), weighs, who.person],
@@ -398,11 +399,21 @@ impl Relay {
         }
         tx.execute("INSERT INTO stated (person, time_ms) VALUES (?1, ?2)", params![who.person, int(now)])?;
         tx.execute("DELETE FROM statements WHERE expires_ms <= ?1", params![int(now)])?;
-        let others: i64 = tx.query_row("SELECT COUNT(*) FROM statements WHERE by = ?1 AND kind = ?2 AND name <> ?3", params![s.by, kind, name], |r| r.get(0))?;
-        if others as u64 >= STATEMENTS_MAX {
-            return Err(No(StatusCode::CONFLICT, "too_many", format!("at most {STATEMENTS_MAX} at a time; take one back first")));
+        if let Err(no) = spend(&tx, signed, now) {
+            // What stands is this very statement: it was left twice at once.
+            let stands: Option<(i64, String)> = tx.query_row("SELECT time_ms, signed FROM statements WHERE by = ?1 AND kind = ?2 AND name = ?3", params![s.by, kind, name], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            return match stands {
+                Some((time_ms, is)) if serde_json::from_str::<Signed>(&is).is_ok_and(|is| is.object == signed.object) => Ok(Json(json!({ "by": s.by, "kind": kind, "name": name, "time_ms": time_ms }))),
+                _ => Err(no),
+            };
         }
-        spend(&tx, &signed.presentation, now)?;
+        // The new one counts: whoever starts afresh each time leaves many
+        // behind, and must not end up with none that works.
+        tx.execute(
+            "DELETE FROM statements WHERE by = ?1 AND kind = ?2 AND name <> ?3 AND name NOT IN
+             (SELECT name FROM statements WHERE by = ?1 AND kind = ?2 AND name <> ?3 ORDER BY time_ms DESC, rowid DESC LIMIT ?4)",
+            params![s.by, kind, name, int(STATEMENTS_MAX - 1)],
+        )?;
         tx.execute(
             "INSERT INTO statements (by, kind, name, time_ms, expires_ms, signed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT (by, kind, name) DO UPDATE SET time_ms = ?4, expires_ms = ?5, signed = ?6",
@@ -425,11 +436,20 @@ impl Relay {
     }
 }
 
-/// Notes that a presentation signed something, for as long as it could still
-/// be shown.
-fn spend(tx: &rusqlite::Transaction<'_>, presentation: &str, now: u64) -> rusqlite::Result<()> {
-    let until = dulybound_identity::ends_at_ms(presentation).unwrap_or(now).max(now).saturating_add(SPENT_MS);
-    tx.execute("INSERT OR IGNORE INTO spent (mark, until_ms) VALUES (?1, ?2)", params![mark(presentation).as_slice(), int(until)]).map(|_| ())
+/// Notes what was handed in, for as long as it could be again: whoever reads
+/// it holds all of it. Its presentation opens no mailbox from now on, and the
+/// same thing under the same presentation is taken once. (The same words
+/// signed anew are something new. And a presentation may sign more than one
+/// thing: those made within one second read the same.)
+fn spend(tx: &rusqlite::Transaction<'_>, signed: &Signed, now: u64) -> Result<(), No> {
+    let until = int(dulybound_identity::ends_at_ms(&signed.presentation).unwrap_or(now).max(now).saturating_add(SPENT_MS));
+    let mut put = tx.prepare_cached("INSERT OR IGNORE INTO spent (mark, until_ms) VALUES (?1, ?2)")?;
+    let mark = mark(&signed.presentation);
+    put.execute(params![mark.as_slice(), until])?;
+    if put.execute(params![content_hash(&[&mark[..], signed.object.as_bytes()].concat()).as_bytes(), until])? == 0 {
+        return Err(No(StatusCode::CONFLICT, "repeated", "the relay has taken this before".into()));
+    }
+    Ok(())
 }
 
 fn kind_name(kind: StatementKind) -> &'static str {

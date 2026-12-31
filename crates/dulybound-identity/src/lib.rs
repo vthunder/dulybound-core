@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use browserid_core::chain::ChainPresentation;
+use browserid_core::device::ScopeEntry;
 use browserid_core::{identity::email_domain, IssuerKeys, PublicKey};
 use browserid_verifier::{parse_presentation, resolve_conformant_key, FallbackFetcher};
 
@@ -28,17 +29,39 @@ pub struct Signer {
     pub actor: String,
     /// The person it acts for (the same identity when nobody granted it).
     pub person: String,
+    /// All that the grant allows, a person's own to themself too.
     pub scopes: Vec<String>,
     /// The key that signs what the presentation came with.
     pub access_key: PublicKey,
 }
 
 impl Signer {
-    /// A person acting for themselves, or a holder of `scope` under a grant.
+    /// Whether the grant carries `scope`. Nobody may more than their grant
+    /// says, whoever gave it.
     #[must_use]
     pub fn may(&self, scope: &str) -> bool {
-        self.actor == self.person || self.scopes.iter().any(|s| s == scope)
+        self.scopes.iter().any(|s| s == scope)
     }
+}
+
+/// The scopes a presentation acts under, by name: of the last grant in it.
+///
+/// # Errors
+///
+/// If one carries a limit (`cap` and the like). Those are for whoever is
+/// shown the grant to enforce, and nothing here does: the name alone would
+/// say more than was granted.
+pub(crate) fn scopes(p: &ChainPresentation) -> Result<Vec<String>, String> {
+    let granted = p.links.last().map_or(&p.warrant.claims().scopes, |l| &l.record.claims().scopes);
+    let plain = |s: &ScopeEntry| match s {
+        ScopeEntry::Bare(_) => true,
+        // Asked of its JSON, so that a limit added later counts too.
+        ScopeEntry::Parameterized(p) => serde_json::to_value(p).is_ok_and(|v| v.as_object().is_some_and(|o| o.len() == 1)),
+    };
+    if let Some(s) = granted.iter().find(|s| !plain(s)) {
+        return Err(format!("the grant limits {}, and such limits are not known here", s.scope()));
+    }
+    Ok(granted.iter().map(|s| s.scope().to_owned()).collect())
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -189,7 +212,7 @@ impl Issuers {
         }
         let find = |iss: &str| issuers.get(iss).cloned().ok_or_else(|| browserid_core::Error::DiscoveryFailed { domain: iss.to_owned(), reason: "not looked up".into() });
         let chain = p.verify_at(audience, i64::try_from(at_ms / 1000).unwrap_or(i64::MAX), find, |host, _| find(host)).map_err(|e| bad(&e))?;
-        Ok(Signer { actor: chain.actor().to_owned(), person: chain.owner().to_owned(), scopes: chain.access.scopes.clone(), access_key: p.access_cert.claims().access_key.clone() })
+        Ok(Signer { actor: chain.actor().to_owned(), person: chain.owner().to_owned(), scopes: scopes(&p).map_err(Error::Invalid)?, access_key: p.access_cert.claims().access_key.clone() })
     }
 }
 

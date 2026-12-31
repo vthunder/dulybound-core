@@ -1477,3 +1477,14 @@ async fn strangers_who_read_hold_nobody_up() {
     assert_eq!(waiting.join_all().await.into_iter().sum::<usize>(), 0);
     assert!(started.elapsed() < Duration::from_secs(12));
 }
+
+/// A grant allows what it says, also one from a person to their own address:
+/// an agent that acts under it with leave to read signs nothing.
+#[tokio::test]
+async fn a_grant_to_read_does_not_write_even_for_the_person_themself() {
+    let w = World::start().await;
+    let mut me = Agent::new(BUYER, &["record:read"]);
+    me.person = BUYER.into();
+    let got = w.write(&me, &proposal("i4"), Some(&[4; 32])).await;
+    assert_eq!((got.0, got.1["error"].as_str()), (403, Some("no_scope")), "{got:?}");
+}

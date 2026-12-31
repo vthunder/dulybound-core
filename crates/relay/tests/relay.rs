@@ -11,7 +11,7 @@ use dulybound_identity::Issuers;
 use dulybound_relay::{router, Limits, Relay};
 use relay_client::{Client, Error};
 use relay_core::seal::SecretKey;
-use relay_core::{Message, Signed, Statement, StatementKind, Text};
+use relay_core::{Delivered, Message, Signed, Statement, StatementKind, Text};
 use serde_json::{json, Value};
 
 const RELAY: &str = "https://relay.test";
@@ -65,8 +65,16 @@ async fn start(limits: Limits) -> World {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router(relay)).await.unwrap() });
-    let client = Client::new(&url, RELAY, Issuers::pinned([(ISSUER.to_owned(), issuer.public_key())]));
+    let client = Client::new(&url, RELAY, issuers(&issuer));
     World { url, issuer, client, _dir: dir }
+}
+
+fn issuers(issuer: &KeyPair) -> Issuers {
+    Issuers::pinned([(ISSUER.to_owned(), issuer.public_key())])
+}
+
+fn text(words: &str) -> Text {
+    Text { kind: "text".into(), re: None, body: json!({ "text": words }) }
 }
 
 fn soon() -> u64 {
@@ -84,8 +92,7 @@ impl World {
 
     async fn say(&self, from: &Agent, to: &str, words: &str) -> Result<String, Error> {
         let keys = self.client.keys(to).await?;
-        let text = Text { kind: "text".into(), re: None, body: json!({ "text": words }) };
-        let m = Message::seal(&from.name, to, &keys, &text, soon())?;
+        let m = Message::seal(&from.name, to, &keys, &text(words), soon())?;
         self.client.send(&self.sign(from, &m)).await.map(|()| m.id)
     }
 }
@@ -337,9 +344,12 @@ async fn one_person_takes_so_much_room_and_no_more() {
     w.say(&ada, BOB, &long).await.unwrap();
     assert_eq!(w.say(&ada, BOB, &long).await.unwrap_err().rule(), Some("too_much"));
     w.say(&bob, ADA, &long).await.unwrap();
-    w.leave_key(&ada).await;
-    w.leave_key(&ada).await;
-    let again = w.client.state(&w.sign(&ada, &Statement::sealing_key(ADA, &ada.seal.public(), soon()))).await;
+    let key = |later: u64| w.sign(&ada, &Statement::sealing_key(ADA, &ada.seal.public(), soon() + later));
+    w.client.state(&key(10)).await.unwrap();
+    // The same once more is no new one.
+    let same = key(20);
+    w.client.state(&same).await.unwrap();
+    let again = w.client.state(&key(30)).await;
     assert_eq!(again.unwrap_err().rule(), Some("too_many"));
     // A disk that is nearly full takes nothing new.
     let w = start(Limits { free_bytes: u64::MAX, ..Limits::default() }).await;
@@ -385,6 +395,106 @@ async fn marks_go_when_they_mean_nothing_any_more() {
     db.execute("INSERT INTO spent (mark, until_ms) VALUES (x'00', 1)", []).unwrap();
     w.say(&ada, BOB, "hello").await.unwrap();
     let (marks, least): (i64, i64) = db.query_row("SELECT COUNT(*), MIN(until_ms) FROM spent", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
-    assert_eq!(marks, 2);
+    // Of the key's statement and of the message: the presentation, and all of it.
+    assert_eq!(marks, 4);
     assert!(least as u64 > soon() * 1000 + 20 * 3_600_000);
+}
+
+/// Whoever reads a message or a statement holds all it takes to hand it in
+/// again. It is taken once: not on its sender's account, nor over what
+/// replaced it.
+#[tokio::test]
+async fn what_was_handed_in_is_taken_once() {
+    let w = start(Limits { sent_per_hour: 4, ..Limits::default() }).await;
+    let (ada, bob, carol) = (Agent::new(ADA), Agent::new(BOB), Agent::new("carol-agent@carol.test"));
+    for a in [&bob, &carol] {
+        w.leave_key(a).await;
+    }
+    w.say(&ada, BOB, "hello").await.unwrap();
+    let m = w.client.read(&bob.present(&w.issuer, 4), 0, 0).await.unwrap().messages.remove(0);
+    w.client.done(&bob.present(&w.issuer, 4), m.place).await.unwrap();
+    for _ in 0..4 {
+        assert_eq!(w.client.send(&m.signed).await.unwrap_err().rule(), Some("repeated"));
+    }
+    assert!(w.client.read(&bob.present(&w.issuer, 4), 0, 0).await.unwrap().messages.is_empty());
+    w.say(&ada, "carol-agent@carol.test", "for carol").await.unwrap();
+
+    let card = |fee: &str| Statement { v: 1, by: ADA.into(), kind: StatementKind::Card, body: json!({ "fee": fee }), expires_at: soon() };
+    let old = w.sign(&ada, &card("1.00"));
+    w.client.state(&old).await.unwrap();
+    w.client.state(&w.sign(&ada, &card("0.50"))).await.unwrap();
+    assert_eq!(w.client.state(&old).await.unwrap_err().rule(), Some("repeated"));
+    let cards = w.client.statements(ADA, StatementKind::Card).await.unwrap();
+    assert_eq!(cards[0].0.body, json!({ "fee": "0.50" }));
+}
+
+/// One presentation, as made within one second, signs several messages, the
+/// same words among them: each is its own.
+#[tokio::test]
+async fn messages_signed_in_one_second_all_arrive() {
+    let w = start(Limits::default()).await;
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    w.leave_key(&bob).await;
+    let keys = w.client.keys(BOB).await.unwrap();
+    let one = ada.present(&w.issuer, 5);
+    for _ in 0..3 {
+        let m = Message::seal(ADA, BOB, &keys, &text("the same words"), soon()).unwrap();
+        w.client.send(&Signed::new(&m, &one, ada.access.secret_bytes()).unwrap()).await.unwrap();
+    }
+    assert_eq!(w.client.read(&bob.present(&w.issuer, 4), 0, 0).await.unwrap().messages.len(), 3);
+}
+
+/// The eleventh key takes the place of the oldest.
+#[tokio::test]
+async fn a_new_key_always_finds_room() {
+    let w = start(Limits::default()).await;
+    let mut bob = Agent::new(BOB);
+    let mut ids = Vec::new();
+    for _ in 0..12 {
+        bob.seal = SecretKey::generate();
+        ids.push(bob.seal.id());
+        w.leave_key(&bob).await;
+        tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    }
+    let mut left: Vec<String> = w.client.keys(BOB).await.unwrap().iter().map(|k| k.id()).collect();
+    left.reverse();
+    assert_eq!(left, ids[2..]);
+}
+
+/// A reader does not have to believe the relay about what still stands.
+#[tokio::test]
+async fn what_ran_out_or_stands_too_long_does_not_check() {
+    let issuer = KeyPair::generate();
+    let (ada, bob) = (Agent::new(ADA), Agent::new(BOB));
+    let now = soon() - 3600;
+    for (expires_at, good) in [(now + 3600, true), (now - 3600, false), (now + 8 * 24 * 3600, false)] {
+        let m = Message::seal(ADA, BOB, &[bob.seal.public()], &text("yes, go ahead"), expires_at).unwrap();
+        let d = Delivered { place: 1, time_ms: now * 1000, signed: Signed::new(&m, &ada.present(&issuer, 5), ada.access.secret_bytes()).unwrap() };
+        assert_eq!(d.check(BOB, RELAY, &issuers(&issuer)).await.is_ok(), good, "{expires_at}");
+    }
+    for (expires_at, good) in [(now + 90 * 24 * 3600, true), (now + 100 * 366 * 24 * 3600, false)] {
+        let s = Statement::sealing_key(BOB, &bob.seal.public(), expires_at);
+        let signed = Signed::new(&s, &bob.present(&issuer, 5), bob.access.secret_bytes()).unwrap();
+        assert_eq!(Statement::check(&signed, RELAY, &issuers(&issuer)).await.is_ok(), good, "{expires_at}");
+    }
+}
+
+/// A limit on a scope that nobody here enforces is not passed over: not by
+/// the service that is handed the grant, nor by a later reader.
+#[tokio::test]
+async fn a_grant_with_a_limit_is_refused() {
+    let w = start(Limits::default()).await;
+    let bob = Agent::new(BOB);
+    let entry = |v: Value| serde_json::from_value::<ScopeEntry>(v).unwrap();
+    for (scope, good) in [(json!("message"), true), (json!({ "scope": "message" }), true), (json!({ "scope": "message", "counterparties": ["*@friends.test"] }), false)] {
+        let mut parts: Vec<String> = bob.present(&w.issuer, 5).split('~').map(str::to_owned).collect();
+        let binding = Binding::Holder { matcher: HolderMatcher::new("ag.k1").unwrap() };
+        let status = StatusRef { uri: "https://idp.test/status".into(), idx: 1 };
+        parts[2] = Warrant::create_v2("person@bob.test", BOB, binding, RELAY, vec![entry(scope)], chrono::Duration::hours(1), &bob.owner, status).unwrap().encoded().to_owned();
+        let p = parts.join("~");
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        assert_eq!(w.client.read(&p, 0, 0).await.is_ok(), good);
+        let later = issuers(&w.issuer).signer_at(&p, RELAY, now).await;
+        assert_eq!(later.is_ok(), good, "{later:?}");
+    }
 }

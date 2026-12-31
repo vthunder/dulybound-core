@@ -79,7 +79,7 @@ to its envelope: moved to another sender, reader or time, it does not open.
 
 | Kind | Body | How many stand |
 |---|---|---|
-| `sealing_key` | `{"key": "mlkem768:…"}` | One for each device, at most ten |
+| `sealing_key` | `{"key": "mlkem768:…"}` | One for each device, ten at most: another takes the place of the oldest |
 | `card` | The service's card, an object | One |
 
 `expires_at` is at most 366 days ahead, and a body at most 16 KiB. A new
@@ -150,10 +150,18 @@ messages with none back, hence 10 and not less.
 - **A presentation that signed something opens no mailbox**
   (`spent_presentation`), as at the record: whoever reads a message or a
   statement holds its signer's presentation. Readers use a fresh one.
+- **What was handed in is taken once** (`repeated`), also after its reader
+  deleted it or a newer statement took its place: whoever holds it could hand
+  it in again for as long as its presentation is good. The same words signed
+  anew are a new message.
+- **A device leaves what is not sealed to its key**: it is another device's.
+  What it can open it deletes, so of two devices the first to read has it.
 - **The relay keeps a message until it is deleted or expires**, so a reader
   that stops halfway reads it again. Readers skip ids they have handled.
 - **An expired message is dropped without a word** to its sender. A sender
   that needs to know asks for an answer.
 - **Checked as of the presentation's own time**, which must be within ten
-  minutes of when the relay says the message came. The issuer's key is the
+  minutes of when the relay says the message came. A reader also checks for
+  itself that a message or statement has not run out, and does not stand for
+  longer than may be. The issuer's key is the
   one it has now, and no status list is asked.

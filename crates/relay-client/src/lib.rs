@@ -153,8 +153,8 @@ impl Client {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         let mut out = Vec::new();
         for left in all.statements {
-            match left.signed.check_relayed::<Statement>(&self.audience, &self.issuers).await {
-                Ok((s, who, _)) if s.by == identity && s.kind == kind && s.expires_at > now => out.push((s, who)),
+            match Statement::check(&left.signed, &self.audience, &self.issuers).await {
+                Ok((s, who)) if s.by == identity && s.kind == kind && s.expires_at > now => out.push((s, who)),
                 Ok(_) | Err(relay_core::Error::Invalid(_)) => {}
                 Err(e) => return Err(e.into()),
             }

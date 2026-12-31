@@ -3,13 +3,12 @@
 //! handed presentations (the record, the relay).
 
 use anyhow::{anyhow, ensure};
-use browserid_core::device::AccessCert;
 use browserid_core::discovery::SupportDocument;
 use browserid_core::PublicKey;
 pub use browserid_core::StatusRef;
 use browserid_rp::{Verifier, KEEP_ISSUERS_MAX};
 use browserid_verifier::verify::fetch_foreign_status_list;
-use browserid_verifier::{Discoverer, FallbackResult, StatusLists, VerifierError};
+use browserid_verifier::{parse_presentation, Discoverer, FallbackResult, StatusLists, VerifierError};
 
 use crate::Signer;
 
@@ -112,9 +111,10 @@ impl Verify {
             Some(dns) => self.verifier.verify_dnssec(presentation, dns).await,
             None => self.verifier.verify(presentation),
         }?;
-        // The presentation checked, so its first object is a good access cert.
-        let cert = AccessCert::parse(presentation.split('~').next().unwrap_or_default()).map_err(|e| NotTaken::False(e.to_string()))?;
-        Ok((Signer { actor: id.grantee, person: id.email, scopes: id.scopes, access_key: cert.claims().access_key.clone() }, id.status_refs))
+        // It checked: what it holds can be believed.
+        let p = parse_presentation(presentation).map_err(|e| NotTaken::False(e.to_string()))?;
+        let scopes = crate::scopes(&p).map_err(NotTaken::False)?;
+        Ok((Signer { actor: id.grantee, person: id.email, scopes, access_key: p.access_cert.claims().access_key.clone() }, id.status_refs))
     }
 
     /// Whether each of these is revoked now, by a list read now; `None` where

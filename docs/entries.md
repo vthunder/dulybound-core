@@ -123,6 +123,8 @@ comes, if it still fits.
 The signature is over the text `dulybound-record/v1/entry`, a newline, and
 the entry's bytes. The presentation's audience is the log's address. Its grant must carry the
 scope `record:write`. `by` must be the identity that acted (the grantee).
+That holds for a person's own agent under their own address too, and a scope
+with a limit on it is refused: no such limit is enforced here.
 The person it acts for (the grantor) is kept with the entry: a paymaster
 charges that person.
 

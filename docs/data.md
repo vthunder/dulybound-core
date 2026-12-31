@@ -139,6 +139,7 @@ two.
 | Stamps | gate | gate | No: a tag and a hash |
 | Who asked for a stamp (person, or address when not signed in) | gate, in memory, 1 day | gate | Yes |
 | Relay messages (cards, terms before a deal) | relay, until read or expired | sender and reader, once sealed | Who wrote to whom, and when, is visible to the relay |
+| When a message is opened, and from which address on the internet | whoever runs the sender's identity domain, which can be the sender | they | Yes: the reader looks up the sender's key there (kept 10 minutes) |
 | Who wrote to whom, for whose agent, and when | relay, 1 hour | the relay | Yes: identities |
 | Messages an agent on the MCP server sent and received, opened | the MCP server, 15 days, and at most three after the agent is removed | the person | Yes: what was written, by whom and when |
 | Each deal an agent there read: its key and how it stood | the MCP server | the person | Yes: who deals with whom, for what. Kept so that a dispute can be stamped when the record is gone |

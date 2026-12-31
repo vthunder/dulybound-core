@@ -25,6 +25,24 @@ pub const STATEMENT_SECS: u64 = 366 * 24 * 3600;
 /// How far from the time the relay took a message its signature may be.
 const SLACK_MS: u64 = 10 * 60 * 1000;
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Whether something signed at `at_ms` to stand until `expires_at` (seconds)
+/// stands now, and for no longer than `most` seconds in all. The relay holds
+/// to this; a reader does not have to believe that it did.
+fn stands(at_ms: u64, expires_at: u64, most: u64) -> Result<(), Error> {
+    let until = expires_at.saturating_mul(1000);
+    if until.saturating_add(SLACK_MS) < now_ms() {
+        return Err(invalid("it has run out"));
+    }
+    if until > at_ms.saturating_add(most * 1000 + SLACK_MS) {
+        return Err(invalid("it says it stands for longer than may be"));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum Error {
     /// An issuer's key could not be found for now. Worth trying again.
@@ -170,6 +188,12 @@ fn header(m: &Message) -> Vec<u8> {
 }
 
 impl Message {
+    /// Whether it is sealed to the key with this id.
+    #[must_use]
+    pub fn is_for(&self, key: &str) -> bool {
+        self.keys.iter().any(|w| w.key == key)
+    }
+
     /// Seals `text` to every one of `keys`, the reader's.
     ///
     /// # Errors
@@ -229,6 +253,7 @@ impl Delivered {
         if at.abs_diff(self.time_ms) > SLACK_MS {
             return Err(invalid("the message was not signed when the relay says it came"));
         }
+        stands(at, message.expires_at, KEEP_SECS)?;
         Ok((message, who))
     }
 }
@@ -262,6 +287,18 @@ impl Object for Statement {
 }
 
 impl Statement {
+    /// Checks a statement that came from the relay, back to its signer's
+    /// issuer, and that it stands.
+    ///
+    /// # Errors
+    ///
+    /// As [`Error`].
+    pub async fn check(signed: &Signed, audience: &str, issuers: &Issuers) -> Result<(Self, Signer), Error> {
+        let (s, who, at) = signed.check_relayed::<Self>(audience, issuers).await?;
+        stands(at, s.expires_at, STATEMENT_SECS)?;
+        Ok((s, who))
+    }
+
     /// "Seal to this key."
     #[must_use]
     pub fn sealing_key(by: &str, key: &SealingKey, expires_at: u64) -> Self {
