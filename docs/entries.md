@@ -282,6 +282,10 @@ presentation for the log's address; under a grant, it needs the scope
   as paymaster or adjudicator.
 - `GET /v1/entries?after=<cursor>&wait=<secs>`: new entries in all of those
   deals, in the log's order. What a service's hooks run from.
+- `POST /v1/gone` `{ "deals": [ids] }` (200 at most): `{ "gone": [ids] }`,
+  those whose private data was deleted. `GET /v1/deals/{id}` says in
+  `kept_until_ms` when that will be, as the deal stands now; from then on it
+  answers `no_deal`. For whoever keeps a copy.
 - `GET /v1/public?after=<place>&wait=<secs>` and `GET /v1/public/{place}`:
   public entries with their receipts, in the log's order. No sign-in.
 - `PUT`, `GET` and `DELETE /v1/deals/{id}/content/{hash}`: content, at most

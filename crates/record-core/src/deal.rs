@@ -482,6 +482,8 @@ impl Deal {
         }
         match self.phase {
             Phase::Withdrawn | Phase::Declined | Phase::Ended => ended.saturating_add(KEPT_UNCHARGED_MS),
+            // Nothing is paid for the work, but perhaps for the ruling.
+            Phase::Ruled { outcome: Outcome::Payer } => last_ms.saturating_add(KEPT_CHARGED_MS),
             // Over by itself when nobody goes on with it in time.
             Phase::Proposed | Phase::Accepted { .. } => self.deadline_ms().unwrap_or(last_ms).max(last_ms).saturating_add(KEPT_UNCHARGED_MS),
             // Somebody has a next step to take, and should.
@@ -1594,6 +1596,9 @@ mod tests {
         assert_eq!(until(&|d| { d.ended_ms = Some(T + 5 * DAY_MS); d.paid = Some(Accepted::Ruled); d.refunded = true }), 135);
         // An offer that runs out, from when it does.
         assert_eq!(until(&|d| { d.phase = Phase::Proposed; d.terms.expires_at = (T + 2 * DAY_MS) / 1000 }), 32);
+        // Ruled for the payer: at most the adjudicator's fee is charged.
+        assert_eq!(until(&|d| d.phase = Phase::Ruled { outcome: Outcome::Payer }), 130);
+        assert_eq!(until(&|d| d.phase = Phase::Ruled { outcome: Outcome::Payee }), 1095);
         // Somebody still has a step to take.
         assert!(until(&|_| ()) >= 1095);
         assert_eq!(until(&|d| d.phase = Phase::Acknowledged), 1095);

@@ -1612,6 +1612,9 @@ async fn a_deal_that_is_over_loses_its_private_data_in_time() {
     let (_, feed) = w.get(&buyer, "/v1/entries").await;
     assert!(feed["entries"].as_array().unwrap().iter().all(|e| e["deal"] == under_way.as_str()), "{feed}");
     assert_eq!(w.get(&buyer, &format!("/v1/deals/{under_way}")).await.0, 200);
+    // Whoever keeps a copy can ask which are gone.
+    let gone: Value = w.http.post(format!("{}/v1/gone", w.url)).json(&json!({ "deals": [paid, under_way, withdrawn, "agr_other"] })).send().await.unwrap().json().await.unwrap();
+    assert_eq!(gone["gone"], json!([paid, withdrawn]));
     // The same offer does not come back.
     assert_eq!(w.write(&buyer, &offer, Some(&key)).await.1["error"], "wrong_state");
 

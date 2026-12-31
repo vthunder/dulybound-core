@@ -193,7 +193,7 @@ deadlines. The more deals there are, the less a line tells.
 | The deal | Private data is kept |
 |---|---|
 | Expired, lapsed, withdrawn, declined, or ended with nothing charged | 30 days |
-| Paid, settled or refunded | 130 days: a card payment can be taken back for 120, and it takes some more to hear of it |
+| Paid, settled, refunded, or ruled for the payer | 130 days: a card payment can be taken back for 120, and it takes some more to hear of it |
 | A debt nobody paid | 3 years |
 | Left lying by a service that should have gone on with it | 3 years |
 

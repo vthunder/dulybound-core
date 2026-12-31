@@ -1000,6 +1000,7 @@ pub fn router(deals: Arc<Deals>) -> Router {
         .route("/v1/entries", post(write).get(entries))
         .route("/v1/public", get(public))
         .route("/v1/pauses", get(pauses))
+        .route("/v1/gone", post(gone))
         .route("/v1/public/{place}", get(public_at))
         .route("/v1/retired", post(retire))
         .route("/v1/deals", get(list))
@@ -1135,6 +1136,28 @@ async fn public(State(deals): State<Arc<Deals>>, headers: HeaderMap, Query(q): Q
 /// before that is the caller's own.
 fn address(headers: &HeaderMap) -> String {
     headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()).and_then(|v| v.rsplit(',').next()).map_or_else(|| "direct".into(), |a| a.trim().to_owned())
+}
+
+/// How many deals one question may be about.
+const GONE_AT_ONCE: usize = 200;
+
+#[derive(Deserialize)]
+struct Asked {
+    deals: Vec<String>,
+}
+
+/// Which of these deals had their private data deleted. For whoever keeps a
+/// copy and cannot read the deal: the ids are all it says anything about.
+async fn gone(State(deals): State<Arc<Deals>>, Json(asked): Json<Asked>) -> Response {
+    if asked.deals.len() > GONE_AT_ONCE {
+        return refuse(StatusCode::BAD_REQUEST, "too_many", format!("ask about {GONE_AT_ONCE} deals at most"));
+    }
+    let store = deals.store();
+    let gone: rusqlite::Result<Vec<String>> = asked.deals.into_iter().filter_map(|id| store.is_gone(&id).map(|g| g.then_some(id)).transpose()).collect();
+    match gone {
+        Ok(gone) => Json(json!({ "gone": gone, "time_ms": now_ms() })).into_response(),
+        Err(e) => refuse(StatusCode::SERVICE_UNAVAILABLE, "unavailable", e.to_string()),
+    }
 }
 
 async fn public_at(State(deals): State<Arc<Deals>>, Path(place): Path<u64>) -> Response {
