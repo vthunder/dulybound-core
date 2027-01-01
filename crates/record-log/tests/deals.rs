@@ -1557,6 +1557,39 @@ fn on_disk(w: &World, needle: &[u8]) -> bool {
     ["store.sqlite", "store.sqlite-wal"].iter().any(|f| std::fs::read(w.dir.path().join(f)).is_ok_and(|b| b.windows(needle.len()).any(|x| x == needle)))
 }
 
+/// More deals than go at a time: the longest due go first, the rest the next
+/// time, and one that cannot go does not keep the others.
+#[tokio::test]
+async fn deals_past_their_time_go_a_few_at_a_time() {
+    const DAY: u64 = 24 * 3600 * 1000;
+    let w = World::start().await;
+    let buyer = Agent::new(BUYER, &["record:write"]);
+    let mut ids = Vec::new();
+    for n in 0..4 {
+        let (_, opened) = w.write(&buyer, &proposal(&format!("offer {n}")), Some(&rand::random())).await;
+        let id = opened["deal"].as_str().unwrap().to_owned();
+        assert_eq!(w.write(&buyer, &entry(Kind::Withdrawal, BUYER, Some(&id), json!({})), None).await.0, 200);
+        ids.push(id);
+        // No two at the same moment.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let now = w.get(&buyer, &format!("/v1/deals/{}", ids[3])).await.1["time_ms"].as_u64().unwrap();
+    // The first cannot be deleted.
+    let db = rusqlite::Connection::open(w.dir.path().join("store.sqlite")).unwrap();
+    db.execute_batch(&format!("CREATE TRIGGER stuck BEFORE DELETE ON deals WHEN OLD.id = '{}' BEGIN SELECT RAISE(ABORT, 'stuck'); END", ids[0])).unwrap();
+
+    let then = now + 30 * DAY + 1000;
+    assert_eq!(w.deals.let_go(then, 9, true).await.unwrap(), ids, "the longest due first");
+    assert_eq!(w.deals.let_go(then, 2, false).await.unwrap(), ids[1..3]);
+    assert_eq!(w.deals.overdue(then).unwrap(), 0, "not a day late");
+    assert_eq!(w.deals.overdue(then + DAY).unwrap(), 2);
+    assert_eq!(w.deals.let_go(then, 2, false).await.unwrap(), ids[3..]);
+    assert_eq!(w.get(&buyer, &format!("/v1/deals/{}", ids[0])).await.0, 200, "what failed is whole");
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    assert_eq!(w.deals.let_go(then, 2, false).await.unwrap(), ids[..1]);
+    assert_eq!(w.deals.overdue(then + DAY).unwrap(), 0);
+}
+
 /// A deal that is over loses its private data when its time has come, and
 /// not before; what is public stays, and still counts for its parties.
 #[tokio::test]
@@ -1594,9 +1627,9 @@ async fn a_deal_that_is_over_loses_its_private_data_in_time() {
     };
     assert!(on_disk(&w, work) && keys.iter().all(|k| on_disk(&w, k)), "the test looks in the right place");
 
-    // Too early, too many at once, and only asked.
+    // Too early, none at a time, and only asked.
     assert!(w.deals.let_go(now + 29 * DAY, 9, false).await.unwrap().is_empty());
-    assert!(w.deals.let_go(now + 31 * DAY, 0, false).await.is_err());
+    assert!(w.deals.let_go(now + 31 * DAY, 0, false).await.unwrap().is_empty());
     assert_eq!(w.deals.let_go(now + 31 * DAY, 9, true).await.unwrap(), [withdrawn.clone()]);
     assert_eq!(w.get(&buyer, &format!("/v1/deals/{withdrawn}")).await.0, 200);
 

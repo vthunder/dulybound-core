@@ -15,8 +15,9 @@
 //! - `RECORD_RETIRE_TOKEN`: lets operators retire an identity. Unset: off.
 //! - `RECORD_DELETE`: whether the private data of a deal that is over goes
 //!   once its time has come (`Deal::kept_until_ms`): `yes`; `say` (the usual)
-//!   only writes in the log which deals it would be; `no`. With more than
-//!   `RECORD_DELETE_MOST` (200) due at once, none goes, and the log says so.
+//!   only writes in the log which deals it would be; `no`. Each
+//!   hour at most `RECORD_DELETE_MOST` (200) go, the longest due first. An
+//!   error in the log says if one is still here a day after its time.
 //! - `RECORD_GATE_TOKEN`: lets a gate hand in the lines it stamped. Each
 //!   must carry the signature of one of `RECORD_WITNESSES`.
 //! - `RECORD_AUDIENCE`: the record's address (`https://record.dulybound.org`),

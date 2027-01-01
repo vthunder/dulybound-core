@@ -359,7 +359,8 @@ impl Store {
         self.db.query_row("SELECT COALESCE(MAX(time_ms), 0) FROM entries WHERE deal = ?1", params![deal], |r| r.get::<_, i64>(0)).map(|t| t as u64)
     }
 
-    /// The deals whose private data was to be kept no longer than `now_ms`.
+    /// The deals whose private data was to be kept no longer than `now_ms`,
+    /// the one that waited longest first.
     ///
     /// # Errors
     ///
@@ -370,11 +371,12 @@ impl Store {
         let mut due = Vec::new();
         for row in rows {
             let (id, state, last_ms) = row?;
-            if serde_json::from_str::<Deal>(&state).is_ok_and(|s| s.kept_until_ms(last_ms) <= now_ms) {
-                due.push(id);
+            if let Some(until) = serde_json::from_str::<Deal>(&state).ok().map(|s| s.kept_until_ms(last_ms)).filter(|t| *t <= now_ms) {
+                due.push((until, id));
             }
         }
-        Ok(due)
+        due.sort_unstable();
+        Ok(due.into_iter().map(|(_, id)| id).collect())
     }
 
     /// Whether the deal's private data was deleted.

@@ -836,33 +836,52 @@ impl Deals {
     }
 
     /// Deletes the private data of every deal that is over for long enough
-    /// (`Deal::kept_until_ms`) by `now`, and says of which. If more than
-    /// `most` are due, or with `only_say`, it deletes nothing: a mistake here
-    /// cannot be taken back.
+    /// (`Deal::kept_until_ms`) by `now`, and says of which: of `most` of them,
+    /// the one that waited longest first; the rest is for the next time. One
+    /// that fails does not keep the others. With `only_say` it deletes
+    /// nothing, and says of all that are due.
     ///
     /// # Errors
     ///
     /// If the store fails.
     pub async fn let_go(&self, now: u64, most: usize, only_say: bool) -> anyhow::Result<Vec<String>> {
         let due = self.store().due(now)?;
-        anyhow::ensure!(due.len() <= most, "{} deals are due to be deleted, more than {most} at once: look why, and allow more", due.len());
         if only_say {
             return Ok(due);
         }
         let mut gone = Vec::new();
         for id in due {
-            let _one_writer = self.lock_of(&id).lock_owned().await;
-            // As it stands now, with the pauses and the stamped lines.
-            let Some(state) = self.stands(&id)? else { continue };
-            let mut store = self.store();
-            if state.kept_until_ms(store.last_ms(&id)?) <= now && store.let_go(&id, now)? {
-                gone.push(id);
+            if gone.len() == most {
+                break;
+            }
+            match self.let_go_of(&id, now).await {
+                Ok(true) => gone.push(id),
+                Ok(false) => {}
+                Err(e) => tracing::error!("letting go of {id}: {e}"),
             }
         }
         if !gone.is_empty() {
             self.store().cut();
         }
         Ok(gone)
+    }
+
+    async fn let_go_of(&self, id: &str, now: u64) -> anyhow::Result<bool> {
+        let _one_writer = self.lock_of(id).lock_owned().await;
+        // As it stands now, with the pauses and the stamped lines.
+        let Some(state) = self.stands(id)? else { return Ok(false) };
+        let mut store = self.store();
+        Ok(state.kept_until_ms(store.last_ms(id)?) <= now && store.let_go(id, now)?)
+    }
+
+    /// How many deals are still here a day after their time: that many more
+    /// fell due than go at a time, or they cannot be deleted.
+    ///
+    /// # Errors
+    ///
+    /// If the store fails.
+    pub fn overdue(&self, now: u64) -> anyhow::Result<usize> {
+        Ok(self.store().due(now.saturating_sub(24 * 3600 * 1000))?.len())
     }
 
     /// Lets go of what is due, for as long as the record runs.
@@ -876,6 +895,13 @@ impl Deals {
                 Ok(deals) if only_say => tracing::info!(count = deals.len(), "the private data of these deals would be deleted: {}", deals.join(" ")),
                 Ok(deals) => tracing::info!(count = deals.len(), "the private data of deals that are over was deleted"),
                 Err(e) => tracing::error!("letting go of deals that are over: {e}"),
+            }
+            if !only_say {
+                match self.overdue(now_ms()) {
+                    Ok(0) => {}
+                    Ok(late) => tracing::error!(late, "the private data of deals should have been deleted a day ago or more, and is still here"),
+                    Err(e) => tracing::error!("looking for deals that should be gone: {e}"),
+                }
             }
         }
     }
